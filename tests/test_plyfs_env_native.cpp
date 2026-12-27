@@ -388,7 +388,9 @@ int main() {
 
         std::error_code ec;
         fs::remove_all(tmp, ec);
-    // 14. WP1: O_DIRECT io_uring cold-chunk batch prefetch, double-buffer async ring & hot-path guardrail
+    }
+
+    // 15. WP1: O_DIRECT io_uring cold-chunk batch prefetch, double-buffer async ring & hot-path guardrail
     {
         fs::path tmp_store = fs::temp_directory_path() / ("plyfs-cas-io-" + random_hex(6));
         fs::create_directories(tmp_store);
