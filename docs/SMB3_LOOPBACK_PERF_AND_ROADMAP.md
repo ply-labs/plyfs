@@ -69,3 +69,29 @@ Phase 7.6 upgrades `HostDirReadonlySource` to lock-free `std::shared_ptr<OpenFd>
 | **64 MiB Seq Read (SHM Portal)** | `561.9 MB/s` | `1,674.6 MB/s` | **`6,537.1 MB/s`** (`9.79 ms`, setup `40.52 ms`) | **11.63x** (**3.90x** vs P7.5) |
 | **4 KiB Rand Read (SHM Portal)** | `19,432 IOPS` | `46,969 IOPS` | **`40,219,953 IOPS`** (`0.10 ms` / 4,096 ops) | **2,070x** (**856x** vs P7.5) |
 | **Unit & Wire Tests** | `4,133 / 4,133` | `4,200 / 4,200` | **`4,217 / 4,217 PASS`** (`-Wall -Wextra -Werror`) | +84 checks |
+
+## 6. Phase 8 Verified Results: Full Dual-OS Black-Tech Stack (`spark` Linux + `Win10`)
+
+Phase 8 adds four zero-external-dependency upgrades (`-lpthread` on Linux, `-lws2_32` only on Windows via dynamic `WSAIoctl(WSAID_TRANSMITFILE)`):
+1. **Zero-Copy Direct Portal (`PLYDIR01`)**: Opt-in via `kPortalReqDirectBacking` (`0x1`) on `FSCTL_PLYFS_QUERY_PORTAL` (`0x0009C003`); maps unmodified read-only files directly with 0 copy and 0 double-RAM, falling back seamlessly to `PLYSHM01` for CoW/virtual files.
+2. **Kernel Zero-Copy Wire Read (`sendfile()` / dynamic `TransmitFile()`)**: Enabled on tail-of-chain (`next_cmd == 0`) read-only reads `>= 64 KiB`, keeping 4 KiB random reads on the single-`send` fast path.
+3. **SHM Lock-Free SQ/CQ Ring-Buffer (`PLYRNG01`, `FSCTL_PLYFS_OPEN_RING = 0x0009C004`)**: 64-byte cacheline-isolated POD SPSC ring (`PING`, `STAT`, `READ_INTO_SHM`, `COW_WRITE`, `COW_ROLLBACK`) with hybrid adaptive spin-then-sleep wakeup and guaranteed worker-join before `shm_unlink`.
+4. **Prefetch Hints & Auto-Readahead (`FSCTL_PLYFS_PREFETCH_HINTS = 0x0009C005`)**: Virtual `ISmb3ReadonlySource::advise_read()` hook (`posix_fadvise` on Linux) + 3-streak sequential auto-prefetch.
+
+### Linux (`x86_64`, Kernel `6.12.105+`, ASan+UBSan Clean, `4,249/4,249 PASS`)
+| Metric | Phase 7 Baseline | Phase 7.5/7.6 | Phase 8 Full Stack | Speedup vs Baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| **64 MiB Seq Read (1-Ch Wire)** | `561.9 MB/s` | `1,674.6 MB/s` | **`2,645.1 MB/s`** (`sendfile()`) | **4.71x** |
+| **64 MiB Seq Read (4-Ch Wire)** | `561.9 MB/s` | `1,145.1 MB/s` | **`3,126.2 MB/s`** (4-Ch `sendfile()`) | **5.56x** (**2.73x** vs P7.6) |
+| **4 KiB Rand Read (4-Ch Wire)** | `19,432 IOPS` | `152,579 IOPS` | **`141,701 IOPS`** (lock-free `pread`) | **7.29x** |
+| **64 MiB Portal Setup Latency** | — | `40.52 ms` (`PLYSHM01`) | **`0.07 ms`** (`PLYDIR01`, 0-copy) | **579x faster setup** |
+| **64 MiB Direct Portal Seq Read** | `561.9 MB/s` | `6,537.1 MB/s` | **`5,948.5 MB/s`** (0 extra RAM) | **10.59x** |
+| **SHM Ring RPC (`PING` / `STAT`)** | `61.8 us/op` | `23.0 us/op` (1-RTT) | **`0.43 us` / `2.65 us`** (`PLYRNG01`) | **23.3x** (`STAT`) |
+
+### Windows 10 (`x86_64`, Unprivileged Sandbox, `-lws2_32` only, `HOST_POLLUTED=False`)
+| Metric | Phase 7 Baseline | Phase 8 Full Stack | Speedup vs Baseline |
+| :--- | :---: | :---: | :---: |
+| **64 MiB Seq Read (1-Ch Wire)** | `453.1 MB/s` | **`734.0 MB/s`** (dynamic `TransmitFile()`) | **1.62x** |
+| **4 KiB Rand Read (4-Ch Wire)** | `1,664 IOPS` | **`13,415 IOPS`** (beats WinFsp `4,606 IOPS` by 2.91x) | **8.06x** |
+| **64 MiB Direct Portal (`PLYDIR01`)** | `453.1 MB/s` | **`1,465.4 MB/s`** (`1.05 ms` setup, 0-copy `CreateFileMappingW`) | **3.23x** |
+| **SHM Ring RPC (`PING` / `STAT`)** | `1,009.5 us/op` | **`0.40 us`** (`PING`, 2.5M ops/s) / **`672.1 us`** (`STAT` NTFS) | **2,524x** transport / **1.50x** NTFS stat |
