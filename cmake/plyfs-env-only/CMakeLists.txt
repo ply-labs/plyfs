@@ -28,6 +28,7 @@ add_library(plyfs_env_core STATIC
     "${PLYFS_ROOT}/src/env/env_cas.cpp"
     "${PLYFS_ROOT}/src/env/env_cas_io.cpp"
     "${PLYFS_ROOT}/src/env/env_memo.cpp"
+    "${PLYFS_ROOT}/src/env/env_slab_merkle.cpp"
 )
 target_include_directories(plyfs_env_core PUBLIC "${PLYFS_ROOT}/src/env" "${PLYFS_ROOT}/include")
 target_link_libraries(plyfs_env_core PUBLIC Threads::Threads)
@@ -58,4 +59,11 @@ if(PLYFS_ENV_BUILD_TESTS)
         target_compile_options(test_plyfs_env_native PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
     add_test(NAME test_plyfs_env_native COMMAND test_plyfs_env_native)
+
+    add_executable(test_slab_merkle "${PLYFS_ROOT}/tests/test_slab_merkle.cpp")
+    target_link_libraries(test_slab_merkle PRIVATE plyfs_env_core)
+    if(NOT MSVC)
+        target_compile_options(test_slab_merkle PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME test_slab_merkle COMMAND test_slab_merkle)
 endif()
