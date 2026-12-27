@@ -26,6 +26,7 @@ add_library(plyfs_env_core STATIC
     "${PLYFS_ROOT}/src/env/env_idx02_c.cpp"
     "${PLYFS_ROOT}/src/env/env_fingerprint.cpp"
     "${PLYFS_ROOT}/src/env/env_cas.cpp"
+    "${PLYFS_ROOT}/src/env/env_cas_io.cpp"
     "${PLYFS_ROOT}/src/env/env_memo.cpp"
 )
 target_include_directories(plyfs_env_core PUBLIC "${PLYFS_ROOT}/src/env" "${PLYFS_ROOT}/include")
