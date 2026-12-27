@@ -56,3 +56,16 @@ The baseline Loopback SMB3 server handles single synchronous PDUs with 64 KiB re
 | **4 KiB Rand Read (1,024 ops)** | `19,432 IOPS` (`52.70 ms`) | **`46,969 IOPS`** (`21.80 ms`, LRU FD pool + 1-send) | **2.42x** |
 | **Metadata (1,000 ops)** | `61.8 us/op` (`CREATE+CLOSE`, 2 RTT) | **`23.0 us/op`** (`CREATE+QUERY_INFO+CLOSE`, 1-RTT Compound) | **2.69x** |
 | **Unit & Wire Tests** | `4,133 / 4,133 PASS` | **`4,200 / 4,200 PASS`** (`-Wall -Wextra -Werror`) | +67 checks |
+
+## 5. Phase 7.6 Verified Results: 4-Channel Multichannel + `.plyfs/portal` SHM Fast-Path (Linux `x86_64`)
+
+Phase 7.6 upgrades `HostDirReadonlySource` to lock-free `std::shared_ptr<OpenFd>` `pread()` for concurrent multi-channel reads, and adds a cross-platform OS-named shared-memory fast-path portal (POSIX `shm_open`/`mmap`, Win32 `CreateFileMappingW`/`MapViewOfFile`) discovered via virtual `.plyfs/portal` and `FSCTL_PLYFS_QUERY_PORTAL` (`0x0009C003`). Regions are 64 KiB-aligned (`PLYSHM01` header + FNV-1a digest), automatically invalidated on CoW writes, and unlinked on `rollback_cow()` / `stop()`.
+
+| Metric | Phase 7 Baseline | Phase 7.5 Turbo (1-Ch) | Phase 7.6 (4-Ch Multichannel / SHM Portal) | Total Speedup vs Baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| **64 MiB Seq Read (SMB Wire)** | `561.9 MB/s` | `1,674.6 MB/s` | `1,145.1 MB/s` (4-Ch 4×16 MiB burst) | **2.98x** (1-Ch) / **2.04x** (4-Ch) |
+| **4 KiB Rand Read (SMB Wire)** | `19,432 IOPS` | `46,969 IOPS` | **`152,579 IOPS`** (4-Ch lock-free `pread`) | **7.85x** (**3.25x** vs P7.5) |
+| **Metadata (1,000 ops)** | `61.8 us/op` | **`23.0 us/op`** | **`23.0 us/op`** (1-RTT Compound) | **2.69x** |
+| **64 MiB Seq Read (SHM Portal)** | `561.9 MB/s` | `1,674.6 MB/s` | **`6,537.1 MB/s`** (`9.79 ms`, setup `40.52 ms`) | **11.63x** (**3.90x** vs P7.5) |
+| **4 KiB Rand Read (SHM Portal)** | `19,432 IOPS` | `46,969 IOPS` | **`40,219,953 IOPS`** (`0.10 ms` / 4,096 ops) | **2,070x** (**856x** vs P7.5) |
+| **Unit & Wire Tests** | `4,133 / 4,133` | `4,200 / 4,200` | **`4,217 / 4,217 PASS`** (`-Wall -Wextra -Werror`) | +84 checks |

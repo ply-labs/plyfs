@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -102,6 +103,9 @@ constexpr uint32_t kFileOverwriteIf = 5;
 constexpr uint32_t kFileDirectoryFile = 0x00000001u;
 constexpr uint32_t kFileDeleteOnClose = 0x00001000u;
 
+// SHM Portal Header Magic (8 bytes)
+constexpr char kPortalMagic[8] = {'P', 'L', 'Y', 'S', 'H', 'M', '0', '1'};
+
 // Little-endian helpers
 uint16_t rd16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -129,6 +133,16 @@ void wr64(std::vector<uint8_t> &v, size_t off, uint64_t val) {
     wr32(v, off, static_cast<uint32_t>(val & 0xFFFFFFFFu));
     wr32(v, off + 4, static_cast<uint32_t>(val >> 32));
 }
+void wr32_raw(uint8_t *p, uint32_t val) {
+    p[0] = static_cast<uint8_t>(val & 0xFFu);
+    p[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((val >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((val >> 24) & 0xFFu);
+}
+void wr64_raw(uint8_t *p, uint64_t val) {
+    wr32_raw(p, static_cast<uint32_t>(val & 0xFFFFFFFFu));
+    wr32_raw(p + 4, static_cast<uint32_t>(val >> 32));
+}
 void push16(std::vector<uint8_t> &v, uint16_t val) {
     size_t off = v.size();
     v.resize(off + 2);
@@ -138,6 +152,15 @@ void push32(std::vector<uint8_t> &v, uint32_t val) {
     size_t off = v.size();
     v.resize(off + 4);
     wr32(v, off, val);
+}
+
+uint64_t fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 uint64_t unix_to_filetime(uint64_t unix_sec) {
@@ -185,6 +208,14 @@ std::string base_rel(const std::string &rel) {
     return (pos == std::string::npos) ? rel : rel.substr(pos + 1);
 }
 
+uint64_t current_pid() {
+#ifdef _WIN32
+    return static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
 void tune_loopback_socket(int64_t s, bool is_listener) {
     int buf_sz = 4 * 1024 * 1024;  // 4 MiB socket buffers
 #ifdef _WIN32
@@ -195,7 +226,6 @@ void tune_loopback_socket(int64_t s, bool is_listener) {
         int nodelay = 1;
         ::setsockopt(ws, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
     }
-    // Windows SIO_LOOPBACK_FAST_PATH (0x98000010): bypass unnecessary loopback WFP/TCP overhead
     constexpr DWORD kSioLoopbackFastPath = 0x98000010u;
     int fast_path = 1;
     DWORD bytes_ret = 0;
@@ -302,7 +332,6 @@ void init_smb2_reply_header(std::vector<uint8_t> &reply,
 }
 
 void append_smb2_error_body(std::vector<uint8_t> &reply) {
-    // SMB2 ERROR Response (StructureSize = 9, 8 bytes + 1 byte error data)
     push16(reply, 9);
     reply.push_back(0);
     reply.push_back(0);
@@ -362,29 +391,27 @@ void append_lease_response_context(std::vector<uint8_t> &reply,
                                    size_t create_body_base,
                                    const ParsedLeaseRequest &req,
                                    uint32_t granted_state) {
-    // Align CreateContextsOffset to 8-byte boundary from start of SMB2 PDU
     while ((reply.size() & 7u) != 0) reply.push_back(0);
     uint32_t ctx_off = static_cast<uint32_t>(reply.size());
     const uint32_t data_len = req.is_v2 ? 52u : 32u;
-    // Context header (16B) + Name "RqLs" (4B) + 4B pad -> Data at +24
     const size_t ctx_size = 24u + data_len;
     reply.resize(ctx_off + ctx_size, 0);
 
-    wr32(reply, ctx_off + 0, 0);   // Next = 0
-    wr16(reply, ctx_off + 4, 16);  // NameOffset
-    wr16(reply, ctx_off + 6, 4);   // NameLength
-    wr16(reply, ctx_off + 10, 24); // DataOffset
+    wr32(reply, ctx_off + 0, 0);
+    wr16(reply, ctx_off + 4, 16);
+    wr16(reply, ctx_off + 6, 4);
+    wr16(reply, ctx_off + 10, 24);
     wr32(reply, ctx_off + 12, data_len);
     std::memcpy(reply.data() + ctx_off + 16, "RqLs", 4);
 
     size_t d = ctx_off + 24;
     std::memcpy(reply.data() + d + 0, req.lease_key, 16);
     wr32(reply, d + 16, granted_state);
-    wr32(reply, d + 20, req.flags & 0x00000004u);  // preserve PARENT_LEASE_KEY_SET if any
-    wr64(reply, d + 24, 0);  // LeaseDuration = 0
+    wr32(reply, d + 20, req.flags & 0x00000004u);
+    wr64(reply, d + 24, 0);
     if (req.is_v2) {
         std::memcpy(reply.data() + d + 32, req.parent_lease_key, 16);
-        wr16(reply, d + 48, 1);  // Epoch = 1
+        wr16(reply, d + 48, 1);
         wr16(reply, d + 50, 0);
     }
 
@@ -395,7 +422,19 @@ void append_lease_response_context(std::vector<uint8_t> &reply,
 
 }  // namespace
 
-// ---- HostDirReadonlySource ----
+// ---- HostDirReadonlySource (Lock-Free POSIX / Thread-Safe Win32 LRU Handle Pool) ----
+
+HostDirReadonlySource::OpenFd::~OpenFd() {
+    if (raw_handle < 0) return;
+#ifdef _WIN32
+    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(raw_handle));
+    if (wh != INVALID_HANDLE_VALUE && wh != nullptr) {
+        ::CloseHandle(wh);
+    }
+#else
+    ::close(static_cast<int>(raw_handle));
+#endif
+}
 
 HostDirReadonlySource::HostDirReadonlySource(std::string root_dir, size_t max_open_handles)
     : root_dir_(std::move(root_dir)),
@@ -403,32 +442,22 @@ HostDirReadonlySource::HostDirReadonlySource(std::string root_dir, size_t max_op
 
 HostDirReadonlySource::~HostDirReadonlySource() {
     std::lock_guard<std::mutex> lk(pool_mu_);
-    for (auto &kv : pool_) {
-        close_raw_handle(kv.second.first.raw_handle);
-    }
     pool_.clear();
     lru_order_.clear();
 }
 
-void HostDirReadonlySource::close_raw_handle(int64_t h) {
-    if (h < 0) return;
-#ifdef _WIN32
-    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(h));
-    if (wh != INVALID_HANDLE_VALUE && wh != nullptr) {
-        ::CloseHandle(wh);
-    }
-#else
-    ::close(static_cast<int>(h));
-#endif
-}
-
-int64_t HostDirReadonlySource::acquire_handle_locked(const std::string &rel_path) const {
-    auto it = pool_.find(rel_path);
-    if (it != pool_.end()) {
-        lru_order_.splice(lru_order_.begin(), lru_order_, it->second.second);
-        return it->second.first.raw_handle;
+std::shared_ptr<HostDirReadonlySource::OpenFd>
+HostDirReadonlySource::acquire_handle(const std::string &rel_path) const {
+    {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        auto it = pool_.find(rel_path);
+        if (it != pool_.end()) {
+            lru_order_.splice(lru_order_.begin(), lru_order_, it->second.second);
+            return it->second.first;
+        }
     }
 
+    // Open outside pool_mu_ to avoid blocking concurrent threads on open()
     fs::path p = fs::path(root_dir_) / rel_path;
     int64_t raw = -1;
 #ifdef _WIN32
@@ -440,26 +469,29 @@ int64_t HostDirReadonlySource::acquire_handle_locked(const std::string &rel_path
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
-    if (wh == INVALID_HANDLE_VALUE) return -1;
+    if (wh == INVALID_HANDLE_VALUE) return nullptr;
     raw = static_cast<int64_t>(reinterpret_cast<intptr_t>(wh));
 #else
     int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
+    if (fd < 0) return nullptr;
     raw = static_cast<int64_t>(fd);
 #endif
+    auto guard = std::make_shared<OpenFd>(raw);
 
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    auto it = pool_.find(rel_path);
+    if (it != pool_.end()) {
+        lru_order_.splice(lru_order_.begin(), lru_order_, it->second.second);
+        return it->second.first;  // guard closes duplicate handle on scope exit
+    }
     if (pool_.size() >= max_open_handles_ && !lru_order_.empty()) {
         const std::string &victim = lru_order_.back();
-        auto vit = pool_.find(victim);
-        if (vit != pool_.end()) {
-            close_raw_handle(vit->second.first.raw_handle);
-            pool_.erase(vit);
-        }
+        pool_.erase(victim);
         lru_order_.pop_back();
     }
     lru_order_.push_front(rel_path);
-    pool_.emplace(rel_path, std::make_pair(CachedHandle{raw}, lru_order_.begin()));
-    return raw;
+    pool_.emplace(rel_path, std::make_pair(guard, lru_order_.begin()));
+    return guard;
 }
 
 bool HostDirReadonlySource::stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const {
@@ -499,15 +531,16 @@ int64_t HostDirReadonlySource::read_at(const std::string &rel_path,
                                        uint8_t *buf,
                                        size_t len) const {
     if (!buf) return -1;
-    std::lock_guard<std::mutex> lk(pool_mu_);
-    int64_t raw = acquire_handle_locked(rel_path);
-    if (raw < 0) return -1;
+    auto handle = acquire_handle(rel_path);
+    if (!handle) return -1;
 
 #ifndef _WIN32
-    ssize_t n = ::pread(static_cast<int>(raw), buf, len, static_cast<off_t>(offset));
+    // Lock-free atomic positioned read across all Multichannel threads!
+    ssize_t n = ::pread(static_cast<int>(handle->raw_handle), buf, len, static_cast<off_t>(offset));
     return (n < 0) ? -1 : static_cast<int64_t>(n);
 #else
-    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(raw));
+    std::lock_guard<std::mutex> iolk(handle->io_mu);
+    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(handle->raw_handle));
     size_t total = 0;
     while (total < len) {
         OVERLAPPED ov{};
@@ -541,6 +574,34 @@ uint64_t HostDirReadonlySource::total_virtual_bytes() const {
     return total;
 }
 
+// ---- ShmPortalRegion RAII ----
+
+Smb3LoopbackServer::ShmPortalRegion::~ShmPortalRegion() {
+#ifdef _WIN32
+    if (mapped_ptr) {
+        ::UnmapViewOfFile(mapped_ptr);
+        mapped_ptr = nullptr;
+    }
+    if (os_handle >= 0) {
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<intptr_t>(os_handle));
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        os_handle = -1;
+    }
+#else
+    if (mapped_ptr && mapped_ptr != MAP_FAILED && total_size > 0) {
+        ::munmap(mapped_ptr, static_cast<size_t>(total_size));
+        mapped_ptr = nullptr;
+    }
+    if (os_handle >= 0) {
+        ::close(static_cast<int>(os_handle));
+        os_handle = -1;
+    }
+    if (!shm_name.empty()) {
+        ::shm_unlink(shm_name.c_str());
+    }
+#endif
+}
+
 // ---- Smb3LoopbackServer ----
 
 Smb3LoopbackServer::Smb3LoopbackServer(std::shared_ptr<ISmb3ReadonlySource> source,
@@ -568,7 +629,7 @@ bool Smb3LoopbackServer::normalize_rel_path(const std::string &raw, std::string 
         if (i >= s.size()) break;
         size_t j = s.find('/', i);
         std::string seg = (j == std::string::npos) ? s.substr(i) : s.substr(i, j - i);
-        if (seg == "..") return false;  // reject path traversal
+        if (seg == "..") return false;
         if (seg != "." && !seg.empty()) {
             parts.push_back(std::move(seg));
         }
@@ -639,7 +700,10 @@ bool Smb3LoopbackServer::start() {
 }
 
 void Smb3LoopbackServer::stop() {
-    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        clear_shm_portals();
+        return;
+    }
     stop_requested_.store(true, std::memory_order_release);
     if (listen_sock_ >= 0) {
         close_sock(listen_sock_);
@@ -659,6 +723,7 @@ void Smb3LoopbackServer::stop() {
     for (auto &t : threads) {
         if (t.joinable()) t.join();
     }
+    clear_shm_portals();
 }
 
 std::string Smb3LoopbackServer::last_error() const {
@@ -666,12 +731,21 @@ std::string Smb3LoopbackServer::last_error() const {
     return last_error_;
 }
 
+void Smb3LoopbackServer::clear_shm_portals() {
+    std::lock_guard<std::mutex> lk(portal_mu_);
+    shm_portals_.clear();
+    ++portal_generation_;
+}
+
 void Smb3LoopbackServer::rollback_cow() {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    cow_files_.clear();
-    cow_dirs_.clear();
-    cow_whiteouts_.clear();
-    cow_bytes_used_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cow_files_.clear();
+        cow_dirs_.clear();
+        cow_whiteouts_.clear();
+        cow_bytes_used_ = 0;
+    }
+    clear_shm_portals();
 }
 
 Smb3ServerStats Smb3LoopbackServer::stats() const {
@@ -680,6 +754,7 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
     s.compound_chains_served = compound_chains_served_.load(std::memory_order_relaxed);
     s.leases_granted = leases_granted_.load(std::memory_order_relaxed);
     s.reflink_bytes_cloned = reflink_bytes_cloned_.load(std::memory_order_relaxed);
+    s.portal_grants = portal_grants_.load(std::memory_order_relaxed);
     s.bytes_read = bytes_read_.load(std::memory_order_relaxed);
     s.bytes_written = bytes_written_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(state_mu_);
@@ -687,6 +762,119 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
     s.cow_files_modified = cow_files_.size();
     s.cow_whiteouts = cow_whiteouts_.size();
     return s;
+}
+
+std::string Smb3LoopbackServer::build_virtual_portal_manifest() const {
+    return "protocol=plyfs-smb3-portal/1\n"
+           "ioctl_query_portal=0x0009C003\n"
+           "ioctl_cow_rollback=0x0009C001\n"
+           "ioctl_query_stats=0x0009C002\n"
+           "alignment=65536\n"
+           "data_offset=65536\n"
+           "multichannel=" + std::to_string(opts_.multichannel_count) + "\n";
+}
+
+uint32_t Smb3LoopbackServer::publish_shm_portal(const std::string &rel_path,
+                                                std::vector<uint8_t> *descriptor_out) {
+    if (!opts_.enable_shm_portal || !descriptor_out) return kStatusNotSupported;
+    Smb3EntryMeta meta{};
+    if (!merged_stat(rel_path, &meta) || meta.is_dir) return kStatusObjectNameNotFound;
+    if (meta.size > opts_.max_portal_bytes) return kStatusDiskFull;
+
+    auto encode_desc = [&](const ShmPortalRegion &reg) {
+        descriptor_out->assign(44u + reg.shm_name.size(), 0);
+        std::memcpy(descriptor_out->data(), kPortalMagic, 8);
+        wr32(*descriptor_out, 8, kSmb3PortalVersion);
+        wr32(*descriptor_out, 12, kSmb3PortalAlignment);
+        wr64(*descriptor_out, 16, kSmb3PortalDataOffset);
+        wr64(*descriptor_out, 24, reg.data_size);
+        wr64(*descriptor_out, 32, reg.generation);
+        wr32(*descriptor_out, 40, static_cast<uint32_t>(reg.shm_name.size()));
+        if (!reg.shm_name.empty()) {
+            std::memcpy(descriptor_out->data() + 44u, reg.shm_name.data(), reg.shm_name.size());
+        }
+    };
+
+    std::lock_guard<std::mutex> plk(portal_mu_);
+    auto existing = shm_portals_.find(rel_path);
+    if (existing != shm_portals_.end() && existing->second &&
+        existing->second->data_size == meta.size) {
+        encode_desc(*existing->second);
+        portal_grants_.fetch_add(1, std::memory_order_relaxed);
+        return kStatusSuccess;
+    }
+
+    uint64_t total_size = kSmb3PortalDataOffset + ((meta.size + 65535ULL) & ~65535ULL);
+    if (total_size < kSmb3PortalDataOffset + 65536ULL) {
+        total_size = kSmb3PortalDataOffset + 65536ULL;
+    }
+
+    auto reg = std::make_unique<ShmPortalRegion>();
+    reg->data_size = meta.size;
+    reg->total_size = total_size;
+    reg->generation = portal_generation_;
+    uint64_t seq = next_portal_seq_++;
+
+#ifdef _WIN32
+    reg->shm_name = "Local\\plyfs_smb3_p_" + std::to_string(current_pid()) + "_" + std::to_string(seq);
+    std::wstring wname(reg->shm_name.begin(), reg->shm_name.end());
+    DWORD hi = static_cast<DWORD>(total_size >> 32);
+    DWORD lo = static_cast<DWORD>(total_size & 0xFFFFFFFFULL);
+    HANDLE hmap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, wname.c_str());
+    if (!hmap) return kStatusAccessDenied;
+    void *ptr = ::MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(total_size));
+    if (!ptr) {
+        ::CloseHandle(hmap);
+        return kStatusAccessDenied;
+    }
+    reg->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(hmap));
+    reg->mapped_ptr = ptr;
+#else
+    reg->shm_name = "/plyfs_smb3_p_" + std::to_string(current_pid()) + "_" + std::to_string(seq);
+    ::shm_unlink(reg->shm_name.c_str());
+    int fd = ::shm_open(reg->shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return kStatusAccessDenied;
+    if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+        ::close(fd);
+        ::shm_unlink(reg->shm_name.c_str());
+        return kStatusDiskFull;
+    }
+    void *ptr = ::mmap(nullptr, static_cast<size_t>(total_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        ::close(fd);
+        ::shm_unlink(reg->shm_name.c_str());
+        return kStatusAccessDenied;
+    }
+    reg->os_handle = static_cast<int64_t>(fd);
+    reg->mapped_ptr = ptr;
+#endif
+
+    // Populate 64 KiB-aligned payload directly into SHM
+    uint8_t *base = static_cast<uint8_t *>(reg->mapped_ptr);
+    std::memset(base, 0, 64);
+    uint8_t *data_dst = base + kSmb3PortalDataOffset;
+    uint64_t copied = 0;
+    while (copied < meta.size) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(meta.size - copied, 4ULL * 1024ULL * 1024ULL));
+        int64_t n = merged_read_at(rel_path, copied, data_dst + copied, chunk);
+        if (n <= 0) break;
+        copied += static_cast<uint64_t>(n);
+    }
+    reg->data_size = copied;
+
+    // Write 64-byte portal header
+    std::memcpy(base + 0, kPortalMagic, 8);
+    wr32_raw(base + 8, kSmb3PortalVersion);
+    wr32_raw(base + 12, kSmb3PortalAlignment);
+    wr64_raw(base + 16, kSmb3PortalDataOffset);
+    wr64_raw(base + 24, copied);
+    wr64_raw(base + 32, reg->generation);
+    wr64_raw(base + 40, fnv1a_64(data_dst, static_cast<size_t>(std::min<uint64_t>(copied, 65536ULL))));
+
+    encode_desc(*reg);
+    shm_portals_[rel_path] = std::move(reg);
+    portal_grants_.fetch_add(1, std::memory_order_relaxed);
+    return kStatusSuccess;
 }
 
 void Smb3LoopbackServer::accept_loop() {
@@ -710,7 +898,6 @@ void Smb3LoopbackServer::handle_client(int64_t client_sock) {
     uint64_t conn_session_id = 0;
     uint32_t conn_tree_id = 0;
 
-    // Reusable per-connection buffers to eliminate per-frame heap churn
     std::vector<uint8_t> req_buf;
     std::vector<uint8_t> wire_reply;
     req_buf.reserve(64u * 1024u);
@@ -727,7 +914,7 @@ void Smb3LoopbackServer::handle_client(int64_t client_sock) {
         req_buf.resize(frame_len);
         if (!recv_all(client_sock, req_buf.data(), frame_len)) break;
 
-        wire_reply.resize(4);  // reserve 4-byte NetBIOS length prefix for single-send framing
+        wire_reply.resize(4);
         if (!dispatch_smb2_frame(req_buf.data(), req_buf.size(), &wire_reply,
                                  &conn_session_id, &conn_tree_id)) {
             break;
@@ -747,6 +934,22 @@ void Smb3LoopbackServer::handle_client(int64_t client_sock) {
 
 bool Smb3LoopbackServer::merged_stat(const std::string &rel_path, Smb3EntryMeta *out) const {
     if (!out) return false;
+    if (opts_.enable_shm_portal) {
+        if (rel_path == ".plyfs") {
+            out->name = ".plyfs";
+            out->is_dir = true;
+            out->size = 0;
+            out->mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+            return true;
+        }
+        if (rel_path == ".plyfs/portal") {
+            out->name = "portal";
+            out->is_dir = false;
+            out->size = build_virtual_portal_manifest().size();
+            out->mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+            return true;
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (rel_path.empty()) {
@@ -780,6 +983,15 @@ bool Smb3LoopbackServer::merged_list_dir(const std::string &rel_path,
                                          std::vector<Smb3EntryMeta> *out) const {
     if (!out) return false;
     out->clear();
+    if (opts_.enable_shm_portal && rel_path == ".plyfs") {
+        Smb3EntryMeta m;
+        m.name = "portal";
+        m.is_dir = false;
+        m.size = build_virtual_portal_manifest().size();
+        m.mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+        out->push_back(std::move(m));
+        return true;
+    }
     std::lock_guard<std::mutex> lk(state_mu_);
     std::unordered_map<std::string, Smb3EntryMeta> merged;
 
@@ -826,6 +1038,13 @@ int64_t Smb3LoopbackServer::merged_read_at(const std::string &rel_path,
                                            uint64_t offset,
                                            uint8_t *buf,
                                            size_t len) const {
+    if (opts_.enable_shm_portal && rel_path == ".plyfs/portal") {
+        std::string manifest = build_virtual_portal_manifest();
+        if (offset >= manifest.size()) return 0;
+        size_t avail = static_cast<size_t>(std::min<uint64_t>(len, manifest.size() - offset));
+        if (avail > 0) std::memcpy(buf, manifest.data() + offset, avail);
+        return static_cast<int64_t>(avail);
+    }
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (cow_whiteouts_.count(rel_path) > 0) return -1;
@@ -838,40 +1057,44 @@ int64_t Smb3LoopbackServer::merged_read_at(const std::string &rel_path,
             return static_cast<int64_t>(avail);
         }
     }
-    // Read-only source lookup executes outside state_mu_ for multi-connection parallelism
     return source_ ? source_->read_at(rel_path, offset, buf, len) : -1;
 }
 
 uint32_t Smb3LoopbackServer::cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
-    std::lock_guard<std::mutex> lk(state_mu_);
-    cow_whiteouts_.erase(rel_path);
-    if (is_dir) {
-        cow_dirs_.insert(rel_path);
-        return kStatusSuccess;
-    }
-    auto it = cow_files_.find(rel_path);
-    if (it != cow_files_.end()) {
-        if (truncate) {
-            cow_bytes_used_ -= it->second.size();
-            it->second.clear();
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cow_whiteouts_.erase(rel_path);
+        if (is_dir) {
+            cow_dirs_.insert(rel_path);
+            return kStatusSuccess;
         }
-        return kStatusSuccess;
-    }
-    // Copy-up from read-only source if not truncating and source file exists
-    std::vector<uint8_t> data;
-    Smb3EntryMeta meta;
-    if (!truncate && source_ && source_->stat_entry(rel_path, &meta) && !meta.is_dir && meta.size > 0) {
-        if (cow_bytes_used_ + meta.size > opts_.cow_budget_bytes) {
-            return kStatusDiskFull;
+        auto it = cow_files_.find(rel_path);
+        if (it != cow_files_.end()) {
+            if (truncate) {
+                cow_bytes_used_ -= it->second.size();
+                it->second.clear();
+            }
+            return kStatusSuccess;
         }
-        data.resize(static_cast<size_t>(meta.size));
-        int64_t n = source_->read_at(rel_path, 0, data.data(), data.size());
-        if (n < 0) return kStatusAccessDenied;
-        data.resize(static_cast<size_t>(n));
+        std::vector<uint8_t> data;
+        Smb3EntryMeta meta;
+        if (!truncate && source_ && source_->stat_entry(rel_path, &meta) && !meta.is_dir && meta.size > 0) {
+            if (cow_bytes_used_ + meta.size > opts_.cow_budget_bytes) {
+                return kStatusDiskFull;
+            }
+            data.resize(static_cast<size_t>(meta.size));
+            int64_t n = source_->read_at(rel_path, 0, data.data(), data.size());
+            if (n < 0) return kStatusAccessDenied;
+            data.resize(static_cast<size_t>(n));
+        }
+        cow_bytes_used_ += data.size();
+        cow_files_.emplace(rel_path, std::move(data));
     }
-    cow_bytes_used_ += data.size();
-    cow_files_.emplace(rel_path, std::move(data));
+    {
+        std::lock_guard<std::mutex> plk(portal_mu_);
+        shm_portals_.erase(rel_path);
+    }
     return kStatusSuccess;
 }
 
@@ -880,48 +1103,59 @@ uint32_t Smb3LoopbackServer::cow_write_at(const std::string &rel_path,
                                           const uint8_t *data,
                                           size_t len) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
-    std::lock_guard<std::mutex> lk(state_mu_);
-    auto it = cow_files_.find(rel_path);
-    if (it == cow_files_.end()) {
-        // Lazy copy-up on first write
-        std::vector<uint8_t> base;
-        Smb3EntryMeta meta;
-        if (cow_whiteouts_.count(rel_path) == 0 && source_ &&
-            source_->stat_entry(rel_path, &meta) && !meta.is_dir && meta.size > 0) {
-            if (cow_bytes_used_ + meta.size > opts_.cow_budget_bytes) return kStatusDiskFull;
-            base.resize(static_cast<size_t>(meta.size));
-            int64_t n = source_->read_at(rel_path, 0, base.data(), base.size());
-            if (n > 0) base.resize(static_cast<size_t>(n));
-            else base.clear();
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        auto it = cow_files_.find(rel_path);
+        if (it == cow_files_.end()) {
+            std::vector<uint8_t> base;
+            Smb3EntryMeta meta;
+            if (cow_whiteouts_.count(rel_path) == 0 && source_ &&
+                source_->stat_entry(rel_path, &meta) && !meta.is_dir && meta.size > 0) {
+                if (cow_bytes_used_ + meta.size > opts_.cow_budget_bytes) return kStatusDiskFull;
+                base.resize(static_cast<size_t>(meta.size));
+                int64_t n = source_->read_at(rel_path, 0, base.data(), base.size());
+                if (n > 0) base.resize(static_cast<size_t>(n));
+                else base.clear();
+            }
+            cow_bytes_used_ += base.size();
+            cow_whiteouts_.erase(rel_path);
+            it = cow_files_.emplace(rel_path, std::move(base)).first;
         }
-        cow_bytes_used_ += base.size();
-        cow_whiteouts_.erase(rel_path);
-        it = cow_files_.emplace(rel_path, std::move(base)).first;
-    }
 
-    uint64_t end_pos = offset + len;
-    if (end_pos > it->second.size()) {
-        uint64_t growth = end_pos - it->second.size();
-        if (cow_bytes_used_ + growth > opts_.cow_budget_bytes) return kStatusDiskFull;
-        it->second.resize(static_cast<size_t>(end_pos), 0);
-        cow_bytes_used_ += growth;
+        uint64_t end_pos = offset + len;
+        if (end_pos > it->second.size()) {
+            uint64_t growth = end_pos - it->second.size();
+            if (cow_bytes_used_ + growth > opts_.cow_budget_bytes) return kStatusDiskFull;
+            it->second.resize(static_cast<size_t>(end_pos), 0);
+            cow_bytes_used_ += growth;
+        }
+        if (len > 0) {
+            std::memcpy(it->second.data() + offset, data, len);
+        }
     }
-    if (len > 0) {
-        std::memcpy(it->second.data() + offset, data, len);
+    {
+        std::lock_guard<std::mutex> plk(portal_mu_);
+        shm_portals_.erase(rel_path);
     }
     return kStatusSuccess;
 }
 
 uint32_t Smb3LoopbackServer::cow_delete_entry(const std::string &rel_path) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
-    std::lock_guard<std::mutex> lk(state_mu_);
-    auto it = cow_files_.find(rel_path);
-    if (it != cow_files_.end()) {
-        cow_bytes_used_ -= it->second.size();
-        cow_files_.erase(it);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        auto it = cow_files_.find(rel_path);
+        if (it != cow_files_.end()) {
+            cow_bytes_used_ -= it->second.size();
+            cow_files_.erase(it);
+        }
+        cow_dirs_.erase(rel_path);
+        cow_whiteouts_.insert(rel_path);
     }
-    cow_dirs_.erase(rel_path);
-    cow_whiteouts_.insert(rel_path);
+    {
+        std::lock_guard<std::mutex> plk(portal_mu_);
+        shm_portals_.erase(rel_path);
+    }
     return kStatusSuccess;
 }
 
@@ -1000,7 +1234,6 @@ bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
         reply->insert(reply->end(), sub_reply.begin(), sub_reply.end());
 
         if (next_cmd != 0) {
-            // Pad to 8-byte boundary relative to start of SMB2 payload (reply offset 4)
             size_t smb_payload_len = reply->size() - 4u;
             size_t pad = (8u - (smb_payload_len & 7u)) & 7u;
             if (pad > 0) reply->resize(reply->size() + pad, 0);
@@ -1064,7 +1297,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
 
     switch (cmd) {
     case kCmdNegotiate: {
-        uint16_t chosen = 0x0302;  // SMB 3.0.2 default
+        uint16_t chosen = 0x0302;
         if (body_len >= 36) {
             uint16_t dcount = rd16(body + 2);
             uint16_t best = 0;
@@ -1085,11 +1318,10 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         }
         cstate->last_status = kStatusSuccess;
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, 0, 0, credit_grant, is_related);
-        // SMB2 NEGOTIATE Response (StructureSize = 65, 64 fixed bytes)
         size_t base = reply->size();
         reply->resize(base + 64, 0);
         wr16(*reply, base + 0, 65);
-        wr16(*reply, base + 2, 0x0001);  // Signing enabled (not required on loopback)
+        wr16(*reply, base + 2, 0x0001);
         wr16(*reply, base + 4, chosen);
         std::memcpy(reply->data() + base + 8, server_guid_, 16);
         wr32(*reply, base + 24, caps);
@@ -1099,7 +1331,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         wr64(*reply, base + 40, unix_to_filetime(0));
         wr64(*reply, base + 48, unix_to_filetime(0));
         wr16(*reply, base + 56, static_cast<uint16_t>(kSmb2HeaderSize + 64));
-        wr16(*reply, base + 58, 0);  // empty security buffer for loopback guest
+        wr16(*reply, base + 58, 0);
         return true;
     }
 
@@ -1113,9 +1345,8 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         cstate->session_id = sid;
         cstate->last_status = kStatusSuccess;
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, 0, sid, credit_grant, is_related);
-        // SMB2 SESSION_SETUP Response (StructureSize = 9, 8 fixed bytes)
         push16(*reply, 9);
-        push16(*reply, 0x0001);  // SMB2_SESSION_FLAG_IS_GUEST
+        push16(*reply, 0x0001);
         push16(*reply, static_cast<uint16_t>(kSmb2HeaderSize + 8));
         push16(*reply, 0);
         return true;
@@ -1138,7 +1369,6 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             return fail(kStatusInvalidParameter);
         }
         std::string unc = utf16le_to_utf8(pdu + path_off, path_len);
-        // Accept \\host\<share_name> or IPC$
         size_t last_sep = unc.find_last_of("\\/");
         std::string share = (last_sep == std::string::npos) ? unc : unc.substr(last_sep + 1);
         if (share != opts_.share_name && share != "IPC$") {
@@ -1154,14 +1384,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         cstate->last_status = kStatusSuccess;
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, tid, req_session_id,
                                credit_grant, is_related);
-        // SMB2 TREE_CONNECT Response (StructureSize = 16)
         size_t base = reply->size();
         reply->resize(base + 16, 0);
         wr16(*reply, base + 0, 16);
-        (*reply)[base + 2] = (share == "IPC$") ? 0x02 : 0x01;  // PIPE or DISK
-        // Allow volatile OS page-cache caching when leases are enabled; NO_CACHING (0x30) otherwise
+        (*reply)[base + 2] = (share == "IPC$") ? 0x02 : 0x01;
         wr32(*reply, base + 4, opts_.enable_leases ? 0x00000000u : 0x00000030u);
-        wr32(*reply, base + 12, 0x001F01FFu); // MaximalAccess
+        wr32(*reply, base + 12, 0x001F01FFu);
         return true;
     }
 
@@ -1197,7 +1425,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
 
         Smb3EntryMeta meta{};
         bool exists = merged_stat(rel, &meta);
-        uint32_t create_action = 1;  // FILE_OPENED
+        uint32_t create_action = 1;
 
         if (disposition == kFileOpen) {
             if (!exists) return fail(kStatusObjectNameNotFound);
@@ -1206,7 +1434,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             uint32_t st = cow_create_entry(rel, (create_opts & kFileDirectoryFile) != 0, true);
             if (st != kStatusSuccess) return fail(st);
             merged_stat(rel, &meta);
-            create_action = 2;  // FILE_CREATED
+            create_action = 2;
         } else if (disposition == kFileOpenIf || disposition == kFileOverwriteIf || disposition == kFileSupersede) {
             bool trunc = (disposition == kFileOverwriteIf || disposition == kFileSupersede);
             if (!exists || trunc) {
@@ -1242,7 +1470,6 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
 
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
                                credit_grant, is_related);
-        // SMB2 CREATE Response (StructureSize = 89, 88 fixed bytes)
         size_t base = reply->size();
         reply->resize(base + 88, 0);
         wr16(*reply, base + 0, 89);
@@ -1253,14 +1480,13 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         wr64(*reply, base + 16, ft);
         wr64(*reply, base + 24, ft);
         wr64(*reply, base + 32, ft);
-        wr64(*reply, base + 40, (meta.size + 4095ULL) & ~4095ULL);  // AllocationSize
-        wr64(*reply, base + 48, meta.size);                         // EndOfFile
+        wr64(*reply, base + 40, (meta.size + 4095ULL) & ~4095ULL);
+        wr64(*reply, base + 48, meta.size);
         uint32_t attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
         wr32(*reply, base + 56, attrs);
         wr64(*reply, base + 64, fid);
         wr64(*reply, base + 72, fid);
 
-        // Grant Lease V1/V2 when client requested RqLs and leasing is enabled
         if (opts_.enable_leases && ctx_len > 0) {
             ParsedLeaseRequest lreq = parse_create_lease_context(pdu, pdu_len, ctx_off, ctx_len);
             if (lreq.present) {
@@ -1322,13 +1548,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         }
         uint32_t capped = std::min(length, opts_.max_io_bytes);
 
-        // Zero-copy direct read into reply buffer (eliminates intermediate buffer + memcpy)
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
                                credit_grant, is_related);
         size_t base = reply->size();
         reply->resize(base + 16u + static_cast<size_t>(capped));
         wr16(*reply, base + 0, 17);
-        (*reply)[base + 2] = static_cast<uint8_t>(kSmb2HeaderSize + 16);  // DataOffset
+        (*reply)[base + 2] = static_cast<uint8_t>(kSmb2HeaderSize + 16);
         (*reply)[base + 3] = 0;
         wr32(*reply, base + 8, 0);
         wr32(*reply, base + 12, 0);
@@ -1406,16 +1631,15 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             uint32_t n_if = std::max<uint32_t>(1u, std::min<uint32_t>(opts_.multichannel_count, 8u));
             struct in_addr ipv4{};
             ::inet_pton(AF_INET, opts_.bind_address.c_str(), &ipv4);
-            // Each NETWORK_INTERFACE_INFO entry is 152 bytes (24B header + 128B SOCKADDR_STORAGE)
             constexpr size_t kEntrySz = 152u;
             out_payload.assign(n_if * kEntrySz, 0);
             for (uint32_t i = 0; i < n_if; ++i) {
                 size_t e = static_cast<size_t>(i) * kEntrySz;
                 wr32(out_payload, e + 0, (i + 1u < n_if) ? static_cast<uint32_t>(kEntrySz) : 0u);
-                wr32(out_payload, e + 4, i + 1u);     // IfIndex
-                wr32(out_payload, e + 8, 0x00000001u); // RSS_CAPABLE
-                wr64(out_payload, e + 16, 10000000000ULL); // 10 Gbps logical loopback speed
-                wr16(out_payload, e + 24, 2u);        // AF_INET
+                wr32(out_payload, e + 4, i + 1u);
+                wr32(out_payload, e + 8, 0x00000001u);
+                wr64(out_payload, e + 16, 10000000000ULL);
+                wr16(out_payload, e + 24, 2u);
                 out_payload[e + 26] = static_cast<uint8_t>((bound_port_ >> 8) & 0xFFu);
                 out_payload[e + 27] = static_cast<uint8_t>(bound_port_ & 0xFFu);
                 std::memcpy(out_payload.data() + e + 28, &ipv4, 4);
@@ -1435,6 +1659,16 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             wr64(out_payload, 24, st.cow_bytes_used);
             wr64(out_payload, 32, st.cow_files_modified);
             wr64(out_payload, 40, st.compound_chains_served);
+        } else if (ctl_code == kFsctlPlyfsQueryPortal) {
+            std::string rel;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                auto it = handles_.find(fid);
+                if (it == handles_.end()) return fail(kStatusFileClosed);
+                rel = it->second.rel_path;
+            }
+            uint32_t st = publish_shm_portal(rel, &out_payload);
+            if (st != kStatusSuccess) return fail(st);
         } else {
             return fail(kStatusNotSupported);
         }
@@ -1468,7 +1702,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
             if (it == handles_.end()) return fail(kStatusFileClosed);
-            if ((flags & 0x01u) != 0) it->second.enum_done = false;  // SMB2_RESTART_SCANS
+            if ((flags & 0x01u) != 0) it->second.enum_done = false;
             done = it->second.enum_done;
             rel = it->second.rel_path;
             it->second.enum_done = true;
@@ -1479,7 +1713,6 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         merged_list_dir(rel, &entries);
         if (entries.empty()) return fail(kStatusNoMoreFiles);
 
-        // Encode FileIdBothDirectoryInformation (class 0x25) records
         std::vector<uint8_t> dir_buf;
         for (size_t i = 0; i < entries.size(); ++i) {
             const auto &e = entries[i];
@@ -1508,7 +1741,6 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         cstate->last_status = kStatusSuccess;
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
                                credit_grant, is_related);
-        // SMB2 QUERY_DIRECTORY Response (StructureSize = 9, 8 fixed bytes + output)
         size_t base = reply->size();
         reply->resize(base + 8 + dir_buf.size(), 0);
         wr16(*reply, base + 0, 9);
@@ -1531,33 +1763,33 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             rel = it->second.rel_path;
         }
         std::vector<uint8_t> out_buf;
-        if (info_type == 1) {  // SMB2_0_INFO_FILE
+        if (info_type == 1) {
             Smb3EntryMeta meta{};
             if (!merged_stat(rel, &meta)) return fail(kStatusObjectNameNotFound);
             uint64_t ft = unix_to_filetime(meta.mtime_unix_sec);
             uint32_t attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
-            if (info_class == 4) {  // FileBasicInformation (40 bytes)
+            if (info_class == 4) {
                 out_buf.assign(40, 0);
                 wr64(out_buf, 0, ft);
                 wr64(out_buf, 8, ft);
                 wr64(out_buf, 16, ft);
                 wr64(out_buf, 24, ft);
                 wr32(out_buf, 32, attrs);
-            } else {  // FileStandardInformation (24 bytes) default
+            } else {
                 out_buf.assign(24, 0);
                 wr64(out_buf, 0, (meta.size + 4095ULL) & ~4095ULL);
                 wr64(out_buf, 8, meta.size);
                 wr32(out_buf, 16, 1);
                 out_buf[21] = meta.is_dir ? 1 : 0;
             }
-        } else if (info_type == 2) {  // SMB2_0_INFO_FILESYSTEM
+        } else if (info_type == 2) {
             uint64_t vbytes = source_ ? source_->total_virtual_bytes() : 0;
             uint64_t total_units = std::max<uint64_t>((vbytes + 4095ULL) / 4096ULL, 2621440ULL);
-            out_buf.assign(24, 0);  // FileFsSizeInformation
+            out_buf.assign(24, 0);
             wr64(out_buf, 0, total_units);
             wr64(out_buf, 8, opts_.read_only ? 0ULL : (opts_.cow_budget_bytes / 4096ULL));
-            wr32(out_buf, 16, 8);     // SectorsPerAllocationUnit
-            wr32(out_buf, 20, 512);   // BytesPerSector
+            wr32(out_buf, 16, 8);
+            wr32(out_buf, 20, 512);
         } else {
             return fail(kStatusNotImplemented);
         }
@@ -1591,12 +1823,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (it == handles_.end()) return fail(kStatusFileClosed);
             rel = it->second.rel_path;
         }
-        if (info_type == 1 && info_class == 13 && buf_len >= 1) {  // FileDispositionInformation
+        if (info_type == 1 && info_class == 13 && buf_len >= 1) {
             if (pdu[buf_off] != 0) {
                 uint32_t st = cow_delete_entry(rel);
                 if (st != kStatusSuccess) return fail(st);
             }
-        } else if (info_type == 1 && info_class == 20 && buf_len >= 8) {  // FileEndOfFileInformation
+        } else if (info_type == 1 && info_class == 20 && buf_len >= 8) {
             uint64_t new_eof = rd64(pdu + buf_off);
             uint32_t st = cow_set_eof(rel, new_eof);
             if (st != kStatusSuccess) return fail(st);

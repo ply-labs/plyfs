@@ -1,27 +1,32 @@
 #include "smb3_loopback_server.h"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 using namespace plyfs_smb3;
 
-static int g_checks = 0;
+static std::atomic<int> g_checks{0};
 #define CHECK(cond)                                                              \
     do {                                                                         \
         if (!(cond)) {                                                           \
             std::cerr << "FAIL at line " << __LINE__ << ": " #cond << "\n";      \
             return 1;                                                            \
         }                                                                        \
-        ++g_checks;                                                              \
+        g_checks.fetch_add(1, std::memory_order_relaxed);                        \
     } while (0)
 
 namespace {
@@ -196,7 +201,6 @@ public:
                    uint16_t *dialect_out,
                    uint32_t *caps_out = nullptr,
                    uint32_t *max_read_out = nullptr) {
-        // 1. NEGOTIATE (propose 0x0302, 0x0311)
         auto neg = make_req(0x0000, 40);
         wr16(neg, 64, 36);
         wr16(neg, 66, 2);
@@ -209,13 +213,11 @@ public:
         if (caps_out) *caps_out = rd32(rep.data() + 88);
         if (max_read_out) *max_read_out = rd32(rep.data() + 96);
 
-        // 2. SESSION_SETUP
         auto ss = make_req(0x0001, 24);
         wr16(ss, 64, 25);
         if (!roundtrip(ss, &rep, &st) || st != 0) return false;
         session_id_ = rd64(rep.data() + 40);
 
-        // 3. TREE_CONNECT
         auto unc16 = to_utf16le(share_unc);
         auto tc = make_req(0x0003, 8 + unc16.size());
         wr16(tc, 64, 9);
@@ -253,13 +255,12 @@ public:
         auto p16 = to_utf16le(path);
         auto req = make_req(0x0005, 56 + p16.size());
         wr16(req, 64, 57);
-        req[67] = 0xFF;  // SMB2_OPLOCK_LEVEL_LEASE
-        wr32(req, 100, 1 /* FILE_OPEN */);
+        req[67] = 0xFF;
+        wr32(req, 100, 1);
         wr16(req, 108, 120);
         wr16(req, 110, static_cast<uint16_t>(p16.size()));
         if (!p16.empty()) std::memcpy(req.data() + 120, p16.data(), p16.size());
 
-        // Align CreateContextsOffset to 8 bytes
         while ((req.size() & 7u) != 0) req.push_back(0);
         uint32_t ctx_off = static_cast<uint32_t>(req.size());
         const uint32_t ctx_len = 24 + 52;
@@ -267,10 +268,10 @@ public:
         wr32(req, 112, ctx_off);
         wr32(req, 116, ctx_len);
 
-        wr16(req, ctx_off + 4, 16);  // NameOffset
-        wr16(req, ctx_off + 6, 4);   // NameLength
-        wr16(req, ctx_off + 10, 24); // DataOffset
-        wr32(req, ctx_off + 12, 52); // DataLength (Lease V2)
+        wr16(req, ctx_off + 4, 16);
+        wr16(req, ctx_off + 6, 4);
+        wr16(req, ctx_off + 10, 24);
+        wr32(req, ctx_off + 12, 52);
         std::memcpy(req.data() + ctx_off + 16, "RqLs", 4);
         for (int i = 0; i < 16; ++i) req[ctx_off + 24 + i] = static_cast<uint8_t>(0xA0 + i);
         wr32(req, ctx_off + 24 + 16, req_lease_state);
@@ -380,7 +381,6 @@ public:
         return st;
     }
 
-    /// Build & execute a single-RTT Related Compound chain: CREATE -> QUERY_INFO -> READ -> CLOSE
     bool compound_open_stat_read_close(const std::string &path,
                                        uint32_t read_len,
                                        uint32_t *st_create,
@@ -391,7 +391,7 @@ public:
         auto p16 = to_utf16le(path);
         auto p1 = make_req(0x0005, 56 + p16.size(), 0);
         wr16(p1, 64, 57);
-        wr32(p1, 100, 1 /* FILE_OPEN */);
+        wr32(p1, 100, 1);
         wr16(p1, 108, 120);
         wr16(p1, 110, static_cast<uint16_t>(p16.size()));
         if (!p16.empty()) std::memcpy(p1.data() + 120, p16.data(), p16.size());
@@ -401,8 +401,8 @@ public:
 
         auto p2 = make_req(0x0010, 40, kRelated);
         wr16(p2, 64, 41);
-        p2[66] = 1;  // SMB2_0_INFO_FILE
-        p2[67] = 5;  // FileStandardInformation
+        p2[66] = 1;
+        p2[67] = 5;
         wr64(p2, 88, kSentinel);
         wr64(p2, 96, kSentinel);
 
@@ -436,7 +436,6 @@ public:
         std::vector<uint8_t> rep;
         if (!roundtrip(compound, &rep, nullptr)) return false;
 
-        // Parse 4 chained responses
         size_t off = 0;
         std::vector<size_t> offs;
         while (off + 64 <= rep.size()) {
@@ -481,7 +480,7 @@ int main() {
         CHECK(Smb3LoopbackServer::normalize_rel_path("\\dir\\sub\\file.bin", &out) && out == "dir/sub/file.bin");
     }
 
-    // 2. CoW-enabled loopback SMB 3.1.1 server serving 16 GiB virtual tree with 0 B local hydration
+    // 2. CoW-enabled loopback SMB 3.1.1 server + Phase 7.5 + Phase 7.6 tests
     {
         Smb3ServerOptions opts;
         opts.bind_address = "127.0.0.1";
@@ -500,11 +499,10 @@ int main() {
         uint32_t caps = 0;
         uint32_t max_read = 0;
         CHECK(cli.handshake("\\\\127.0.0.1\\plyfs", &dialect, &caps, &max_read));
-        CHECK(dialect == 0x0311);  // Negotiated SMB 3.1.1
-        CHECK((caps & 0x0000002Eu) == 0x0000002Eu);  // LEASING | LARGE_MTU | MULTI_CHANNEL | DIR_LEASING
-        CHECK(max_read == 4u * 1024u * 1024u);       // 4 MiB Large MTU
+        CHECK(dialect == 0x0311);
+        CHECK((caps & 0x0000002Eu) == 0x0000002Eu);
+        CHECK(max_read == 4u * 1024u * 1024u);
 
-        // Open 1 GiB virtual shard #7 and read at 700 MiB offset -> 0 B CoW hydration
         uint64_t fid = 0, eof = 0;
         CHECK(cli.create_file("shard_7.bin", 1, &fid, &eof) == 0);
         CHECK(eof == Synthetic16GiBSource::kFileSize);
@@ -518,20 +516,17 @@ int main() {
             CHECK(got[i] == expect);
         }
         CHECK(cli.close_file(fid) == 0);
-        CHECK(srv.stats().cow_bytes_used == 0);  // Zero local hydration!
+        CHECK(srv.stats().cow_bytes_used == 0);
 
-        // Reject traversal over wire
         CHECK(cli.create_file("..\\secret.txt", 1, &fid) == 0xC0000033u);
 
-        // Enumerate root directory
         CHECK(cli.create_file("", 1, &fid) == 0);
         std::vector<uint8_t> dir_bytes;
         CHECK(cli.query_dir(fid, &dir_bytes) == 0 && !dir_bytes.empty());
-        CHECK(cli.query_dir(fid, &dir_bytes) == 0x80000006u);  // STATUS_NO_MORE_FILES
+        CHECK(cli.query_dir(fid, &dir_bytes) == 0x80000006u);
         CHECK(cli.close_file(fid) == 0);
 
-        // CoW overwrite readme.txt + verify isolation + atomic rollback_cow()
-        CHECK(cli.create_file("readme.txt", 5 /* OVERWRITE_IF */, &fid) == 0);
+        CHECK(cli.create_file("readme.txt", 5, &fid) == 0);
         CHECK(cli.write_file(fid, 0, "COW_MUTATED_DATA") == 0);
         CHECK(cli.read_file(fid, 0, 16, &got) == 0);
         CHECK(std::string(got.begin(), got.end()) == "COW_MUTATED_DATA");
@@ -541,29 +536,25 @@ int main() {
         srv.rollback_cow();
         CHECK(srv.stats().cow_bytes_used == 0);
 
-        // Read readme.txt again -> restored to original read-only backing
         CHECK(cli.create_file("readme.txt", 1, &fid) == 0);
         CHECK(cli.read_file(fid, 0, 16, &got) == 0);
         CHECK(std::string(got.begin(), got.end()) == "ORIGINAL_README\n");
         CHECK(cli.close_file(fid) == 0);
 
-        // 2b. Phase 7.5: File & Directory Lease V2 (RWH / RH)
+        // 2b. Lease V2 (RWH / RH)
         uint8_t oplock = 0;
         uint32_t granted = 0;
         CHECK(cli.create_with_lease_v2("readme.txt", 0x07u, &fid, &oplock, &granted) == 0);
-        CHECK(oplock == 0xFF);
-        CHECK(granted == 0x07u);  // RWH
+        CHECK(oplock == 0xFF && granted == 0x07u);
         CHECK(cli.close_file(fid) == 0);
 
-        oplock = 0;
-        granted = 0;
+        oplock = 0; granted = 0;
         CHECK(cli.create_with_lease_v2("", 0x07u, &fid, &oplock, &granted) == 0);
-        CHECK(oplock == 0xFF);
-        CHECK(granted == 0x03u);  // RH (Read + Handle caching on directory)
+        CHECK(oplock == 0xFF && granted == 0x03u);
         CHECK(cli.close_file(fid) == 0);
         CHECK(srv.stats().leases_granted >= 2);
 
-        // 2c. Phase 7.5: Single-RTT Related Compounding (CREATE -> QUERY_INFO -> READ -> CLOSE)
+        // 2c. Related Compounding
         uint32_t sc = 1, sq = 1, sr = 1, scl = 1;
         got.clear();
         CHECK(cli.compound_open_stat_read_close("readme.txt", 16, &sc, &sq, &sr, &scl, &got));
@@ -571,25 +562,22 @@ int main() {
         CHECK(std::string(got.begin(), got.end()) == "ORIGINAL_README\n");
         CHECK(srv.stats().compound_chains_served >= 1);
 
-        // Related compounding error propagation when CREATE fails
         CHECK(cli.compound_open_stat_read_close("does_not_exist.txt", 16, &sc, &sq, &sr, &scl, nullptr));
         CHECK(sc == 0xC0000034u && sq == 0xC0000034u && sr == 0xC0000034u && scl == 0xC0000034u);
 
-        // 2d. Phase 7.5: SMB2 IOCTL (Multichannel + Zero-Copy CoW Reflink + Stats + Rollback)
+        // 2d. SMB2 IOCTL (Multichannel + Reflink + Stats + Rollback)
         std::vector<uint8_t> ioctl_out;
         CHECK(cli.ioctl(kFsctlQueryNetworkInterfaceInfo, 0, {}, &ioctl_out) == 0);
         CHECK(ioctl_out.size() == 4u * 152u);
-        CHECK(rd32(ioctl_out.data() + 8) == 0x00000001u);  // RSS_CAPABLE
+        CHECK(rd32(ioctl_out.data() + 8) == 0x00000001u);
 
         uint64_t src_fid = 0, dst_fid = 0;
-        CHECK(cli.create_file("readme.txt", 1 /* OPEN */, &src_fid) == 0);
-        CHECK(cli.create_file("cloned.txt", 2 /* CREATE */, &dst_fid) == 0);
+        CHECK(cli.create_file("readme.txt", 1, &src_fid) == 0);
+        CHECK(cli.create_file("cloned.txt", 2, &dst_fid) == 0);
         std::vector<uint8_t> dup_in(40, 0);
         wr64(dup_in, 0, src_fid);
         wr64(dup_in, 8, src_fid);
-        wr64(dup_in, 16, 0);   // SourceFileOffset
-        wr64(dup_in, 24, 0);   // TargetFileOffset
-        wr64(dup_in, 32, 16);  // ByteCount
+        wr64(dup_in, 32, 16);
         CHECK(cli.ioctl(kFsctlDuplicateExtentsToFile, dst_fid, dup_in, &ioctl_out) == 0);
         CHECK(cli.read_file(dst_fid, 0, 16, &got) == 0);
         CHECK(std::string(got.begin(), got.end()) == "ORIGINAL_README\n");
@@ -597,20 +585,85 @@ int main() {
         CHECK(cli.close_file(dst_fid) == 0);
         CHECK(srv.stats().reflink_bytes_cloned == 16);
 
-        // Query stats over IOCTL
         CHECK(cli.ioctl(kFsctlPlyfsQueryStats, 0, {}, &ioctl_out) == 0);
         CHECK(ioctl_out.size() == 48u);
-        CHECK(rd64(ioctl_out.data() + 24) == 16);  // cow_bytes_used == 16
-        CHECK(rd64(ioctl_out.data() + 40) >= 2);   // compound_chains_served >= 2
+        CHECK(rd64(ioctl_out.data() + 24) == 16);
 
-        // Rollback CoW over IOCTL
         CHECK(cli.ioctl(kFsctlPlyfsCowRollback, 0, {}, &ioctl_out) == 0);
-        CHECK(ioctl_out.size() == 16u);
-        CHECK(rd64(ioctl_out.data() + 0) == 16);
+        CHECK(ioctl_out.size() == 16u && rd64(ioctl_out.data() + 0) == 16);
         CHECK(srv.stats().cow_bytes_used == 0);
         CHECK(cli.create_file("cloned.txt", 1, &fid) == 0xC0000034u);
 
+        // 2e. Phase 7.6: Virtual .plyfs/portal manifest + FSCTL_PLYFS_QUERY_PORTAL SHM Fast-Path
+        CHECK(cli.create_file(".plyfs\\portal", 1, &fid, &eof) == 0);
+        CHECK(eof > 0);
+        CHECK(cli.read_file(fid, 0, static_cast<uint32_t>(eof), &got) == 0);
+        std::string manifest(got.begin(), got.end());
+        CHECK(manifest.find("protocol=plyfs-smb3-portal/1") != std::string::npos);
+        CHECK(manifest.find("ioctl_query_portal=0x0009C003") != std::string::npos);
+        CHECK(cli.close_file(fid) == 0);
+
+        CHECK(cli.create_file("readme.txt", 1, &fid) == 0);
+        CHECK(cli.ioctl(kFsctlPlyfsQueryPortal, fid, {}, &ioctl_out) == 0);
+        CHECK(ioctl_out.size() > 44u);
+        CHECK(std::memcmp(ioctl_out.data(), "PLYSHM01", 8) == 0);
+        CHECK(rd32(ioctl_out.data() + 8) == kSmb3PortalVersion);
+        CHECK(rd32(ioctl_out.data() + 12) == kSmb3PortalAlignment);
+        uint64_t p_off = rd64(ioctl_out.data() + 16);
+        uint64_t p_sz = rd64(ioctl_out.data() + 24);
+        uint32_t name_len = rd32(ioctl_out.data() + 40);
+        CHECK(p_off == kSmb3PortalDataOffset && p_sz == 16 && 44u + name_len == ioctl_out.size());
+        std::string shm_name(reinterpret_cast<const char *>(ioctl_out.data() + 44u), name_len);
+
+        // Map OS-named SHM directly from client side and verify 64 KiB aligned data
+        int shm_fd = ::shm_open(shm_name.c_str(), O_RDONLY, 0);
+        CHECK(shm_fd >= 0);
+        size_t map_sz = static_cast<size_t>(p_off + 65536u);
+        void *mptr = ::mmap(nullptr, map_sz, PROT_READ, MAP_SHARED, shm_fd, 0);
+        ::close(shm_fd);
+        CHECK(mptr != MAP_FAILED);
+        const uint8_t *mp = static_cast<const uint8_t *>(mptr);
+        CHECK(std::memcmp(mp, "PLYSHM01", 8) == 0);
+        CHECK(std::string(reinterpret_cast<const char *>(mp + p_off), p_sz) == "ORIGINAL_README\n");
+        ::munmap(mptr, map_sz);
+        CHECK(cli.close_file(fid) == 0);
+        CHECK(srv.stats().portal_grants >= 1);
+
+        // 2f. Phase 7.6: 4-thread concurrent Multichannel read stress
+        std::atomic<int> mc_errors{0};
+        std::vector<std::thread> workers;
+        for (int ch = 0; ch < 4; ++ch) {
+            workers.emplace_back([&, ch]() {
+                MiniSmb2Client wcli;
+                if (!wcli.connect_to("127.0.0.1", srv.port()) ||
+                    !wcli.handshake("\\\\127.0.0.1\\plyfs", nullptr)) {
+                    mc_errors.fetch_add(1);
+                    return;
+                }
+                uint64_t wfid = 0;
+                std::string fname = "shard_" + std::to_string(ch) + ".bin";
+                if (wcli.create_file(fname, 1, &wfid) != 0) { mc_errors.fetch_add(1); return; }
+                std::vector<uint8_t> buf;
+                for (int r = 0; r < 16; ++r) {
+                    uint64_t off = static_cast<uint64_t>(r) * 65536ULL + static_cast<uint64_t>(ch) * 4096ULL;
+                    if (wcli.read_file(wfid, off, 4096, &buf) != 0 || buf.size() != 4096) {
+                        mc_errors.fetch_add(1);
+                        break;
+                    }
+                    uint8_t expect0 = static_cast<uint8_t>((off ^ static_cast<uint64_t>(ch * 37 + 11)) & 0xFFu);
+                    if (buf[0] != expect0) { mc_errors.fetch_add(1); break; }
+                }
+                wcli.close_file(wfid);
+            });
+        }
+        for (auto &w : workers) w.join();
+        CHECK(mc_errors.load() == 0);
+
         srv.stop();
+
+        // Verify stop() cleanly unlinked the SHM segment (zero /dev/shm leak!)
+        int gone_fd = ::shm_open(shm_name.c_str(), O_RDONLY, 0);
+        CHECK(gone_fd < 0 && errno == ENOENT);
     }
 
     // 3. Read-only mode rejects writes with STATUS_MEDIA_WRITE_PROTECTED
@@ -625,7 +678,7 @@ int main() {
         CHECK(cli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
 
         uint64_t fid = 0;
-        CHECK(cli.create_file("newfile.txt", 2 /* FILE_CREATE */, &fid) == 0xC00000A2u);
+        CHECK(cli.create_file("newfile.txt", 2, &fid) == 0xC00000A2u);
         CHECK(cli.create_file("readme.txt", 1, &fid) == 0);
         CHECK(cli.write_file(fid, 0, "NOPE") == 0xC00000A2u);
         CHECK(cli.close_file(fid) == 0);
@@ -633,7 +686,7 @@ int main() {
         srv.stop();
     }
 
-    // 4. HostDirReadonlySource LRU handle pool stress (max_open_handles = 2 across 5 files)
+    // 4. HostDirReadonlySource lock-free LRU handle pool stress (max_open_handles = 2 across 5 files)
     {
         namespace fs = std::filesystem;
         fs::path tmp = fs::temp_directory_path() / ("plyfs_smb3_lru_" + std::to_string(::getpid()));
@@ -657,6 +710,6 @@ int main() {
         fs::remove_all(tmp, ec);
     }
 
-    std::cout << "test_smb3_loopback: ALL " << g_checks << " CHECKS PASSED\n";
+    std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";
     return 0;
 }

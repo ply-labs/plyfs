@@ -10,14 +10,15 @@
  * filter drivers and zero local file hydration. Portable across Linux, macOS,
  * and Windows for deterministic protocol and CoW verification.
  *
- * Phase 7.5 Turbo features:
+ * Phase 7.5 / 7.6 Turbo features:
  *  - SMB2 Related & Unrelated Compounding (single-RTT CREATE+QUERY+READ+CLOSE)
  *  - Large MTU (4 MiB default) + generous multi-credit window (512 credits)
  *  - File/Directory Lease V2 (RWH/RH) for zero-hydration OS page-cache hits
  *  - Loopback socket fast-path (SIO_LOOPBACK_FAST_PATH, 4 MiB buffers, 1-send framing)
- *  - Thread-safe read-only FD/HANDLE LRU pool in HostDirReadonlySource
+ *  - Lock-free POSIX / thread-safe Win32 bounded LRU FD/HANDLE pool (true Multichannel scaling)
  *  - SMB2 IOCTL: FSCTL_DUPLICATE_EXTENTS_TO_FILE (zero-copy CoW reflink),
- *    FSCTL_QUERY_NETWORK_INTERFACE_INFO (Multichannel), and vendor CoW control IOCTLs
+ *    FSCTL_QUERY_NETWORK_INTERFACE_INFO (Multichannel), vendor CoW control IOCTLs,
+ *    and FSCTL_PLYFS_QUERY_PORTAL (64 KiB-aligned OS-named SHM fast-path portal)
  */
 
 #include <atomic>
@@ -39,6 +40,12 @@ constexpr uint32_t kFsctlDuplicateExtentsToFile = 0x00098344u;
 constexpr uint32_t kFsctlQueryNetworkInterfaceInfo = 0x001401FCu;
 constexpr uint32_t kFsctlPlyfsCowRollback = 0x0009C001u;
 constexpr uint32_t kFsctlPlyfsQueryStats = 0x0009C002u;
+constexpr uint32_t kFsctlPlyfsQueryPortal = 0x0009C003u;
+
+// Hybrid SHM Fast-Path Portal layout constants (64 KiB aligned data region)
+constexpr uint32_t kSmb3PortalVersion = 1u;
+constexpr uint32_t kSmb3PortalAlignment = 65536u;
+constexpr uint64_t kSmb3PortalDataOffset = 65536ULL;
 
 struct Smb3EntryMeta {
     std::string name;
@@ -66,7 +73,8 @@ public:
 };
 
 /// Read-only source backed directly by a host directory (zero copy, zero hydration)
-/// with an internal bounded LRU file-handle pool to eliminate per-read open/close overhead.
+/// with a bounded LRU handle pool. On POSIX, pread() executes lock-free outside pool_mu_
+/// so Multichannel client threads scale across cores without contention.
 class HostDirReadonlySource : public ISmb3ReadonlySource {
 public:
     explicit HostDirReadonlySource(std::string root_dir, size_t max_open_handles = 64);
@@ -81,18 +89,26 @@ public:
     uint64_t total_virtual_bytes() const override;
 
 private:
-    struct CachedHandle {
-        int64_t raw_handle = -1;  // POSIX fd or Win32 HANDLE cast to int64_t
+    struct OpenFd {
+        int64_t raw_handle = -1;
+#ifdef _WIN32
+        std::mutex io_mu;
+#endif
+        explicit OpenFd(int64_t h) : raw_handle(h) {}
+        ~OpenFd();
+        OpenFd(const OpenFd &) = delete;
+        OpenFd &operator=(const OpenFd &) = delete;
     };
 
-    int64_t acquire_handle_locked(const std::string &rel_path) const;
-    static void close_raw_handle(int64_t h);
+    std::shared_ptr<OpenFd> acquire_handle(const std::string &rel_path) const;
 
     std::string root_dir_;
     size_t max_open_handles_ = 64;
     mutable std::mutex pool_mu_;
     mutable std::list<std::string> lru_order_;
-    mutable std::unordered_map<std::string, std::pair<CachedHandle, std::list<std::string>::iterator>> pool_;
+    mutable std::unordered_map<
+        std::string,
+        std::pair<std::shared_ptr<OpenFd>, std::list<std::string>::iterator>> pool_;
 };
 
 struct Smb3ServerOptions {
@@ -105,6 +121,8 @@ struct Smb3ServerOptions {
     bool enable_leases = true;          ///< Grant RWH/RH Lease V2 for volatile OS page cache
     uint16_t max_credits = 512u;        ///< Generous credit window for pipelined I/O
     uint32_t multichannel_count = 4u;   ///< Logical RSS interfaces advertised via FSCTL
+    bool enable_shm_portal = true;      ///< Expose .plyfs/portal + FSCTL_PLYFS_QUERY_PORTAL
+    uint64_t max_portal_bytes = 128ULL * 1024ULL * 1024ULL;  ///< Per-file SHM portal cap (128 MiB)
 };
 
 struct Smb3ServerStats {
@@ -112,6 +130,7 @@ struct Smb3ServerStats {
     uint64_t compound_chains_served = 0;
     uint64_t leases_granted = 0;
     uint64_t reflink_bytes_cloned = 0;
+    uint64_t portal_grants = 0;
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
     uint64_t cow_bytes_used = 0;
@@ -131,7 +150,7 @@ public:
     /// Bind loopback TCP socket and start serving MS-SMB2/3 frames.
     bool start();
 
-    /// Stop listener, close active sockets, and join worker threads.
+    /// Stop listener, close active sockets, unlink SHM portals, and join worker threads.
     void stop();
 
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -140,7 +159,7 @@ public:
     std::string share_name() const { return opts_.share_name; }
     std::string last_error() const;
 
-    /// Atomically discard all CoW modifications and whiteouts.
+    /// Atomically discard all CoW modifications, whiteouts, and published SHM portals.
     void rollback_cow();
 
     /// Snapshot current telemetry and CoW footprint.
@@ -167,11 +186,19 @@ private:
         uint32_t last_status = 0;
     };
 
+    struct ShmPortalRegion {
+        std::string shm_name;
+        uint64_t data_size = 0;
+        uint64_t total_size = 0;
+        uint64_t generation = 0;
+        void *mapped_ptr = nullptr;
+        int64_t os_handle = -1;
+        ~ShmPortalRegion();
+    };
+
     void accept_loop();
     void handle_client(int64_t client_sock);
 
-    /// Dispatch a single or compounded SMB2 frame; writes full wire reply into `reply`
-    /// starting after the 4-byte NetBIOS prefix.
     bool dispatch_smb2_frame(const uint8_t *req_data,
                              size_t req_len,
                              std::vector<uint8_t> *reply,
@@ -200,6 +227,10 @@ private:
                                    uint64_t dst_off,
                                    uint64_t byte_count);
 
+    std::string build_virtual_portal_manifest() const;
+    uint32_t publish_shm_portal(const std::string &rel_path, std::vector<uint8_t> *descriptor_out);
+    void clear_shm_portals();
+
     std::shared_ptr<ISmb3ReadonlySource> source_;
     Smb3ServerOptions opts_;
     uint8_t server_guid_[16]{};
@@ -226,10 +257,17 @@ private:
     std::set<std::string> cow_whiteouts_;
     uint64_t cow_bytes_used_ = 0;
 
+    // Hybrid SHM fast-path portal registry (cleaned up on rollback_cow() and stop())
+    mutable std::mutex portal_mu_;
+    uint64_t portal_generation_ = 1;
+    uint64_t next_portal_seq_ = 1;
+    std::unordered_map<std::string, std::unique_ptr<ShmPortalRegion>> shm_portals_;
+
     std::atomic<uint64_t> requests_served_{0};
     std::atomic<uint64_t> compound_chains_served_{0};
     std::atomic<uint64_t> leases_granted_{0};
     std::atomic<uint64_t> reflink_bytes_cloned_{0};
+    std::atomic<uint64_t> portal_grants_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<uint64_t> bytes_written_{0};
 
