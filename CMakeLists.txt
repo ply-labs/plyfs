@@ -200,10 +200,17 @@ if(PLYFS_BUILD_TESTS)
 endif()
 
 if(PLYFS_BUILD_BROKER)
-    add_library(plyfs-broker STATIC
+    set(_plyfs_broker_sources
         "${UNIONFS_ROOT}/src/broker/broker_protocol.cpp"
         "${UNIONFS_ROOT}/src/broker/broker_core.cpp"
     )
+    if(WIN32)
+        list(APPEND _plyfs_broker_sources "${UNIONFS_ROOT}/src/broker/broker_pipe_win.cpp")
+    endif()
+    add_library(plyfs-broker STATIC ${_plyfs_broker_sources})
+    if(WIN32)
+        target_link_libraries(plyfs-broker PUBLIC advapi32)
+    endif()
     target_include_directories(plyfs-broker PUBLIC
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/broker>
@@ -226,5 +233,18 @@ if(PLYFS_BUILD_BROKER)
             target_compile_options(test_plyfs_broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
         add_test(NAME test_plyfs_broker COMMAND test_plyfs_broker)
+
+        if(WIN32)
+            add_executable(test_plyfs_broker_pipe_win
+                "${UNIONFS_ROOT}/tests/test_plyfs_broker_pipe_win.cpp"
+            )
+            target_link_libraries(test_plyfs_broker_pipe_win PRIVATE plyfs::broker)
+            if(MSVC)
+                target_compile_options(test_plyfs_broker_pipe_win PRIVATE /W4 /WX)
+            else()
+                target_compile_options(test_plyfs_broker_pipe_win PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            endif()
+            add_test(NAME test_plyfs_broker_pipe_win COMMAND test_plyfs_broker_pipe_win)
+        endif()
     endif()
 endif()
