@@ -9,11 +9,21 @@
  * TCP (e.g. 127.0.0.2 or configurable non-445 port), requiring zero kernel
  * filter drivers and zero local file hydration. Portable across Linux, macOS,
  * and Windows for deterministic protocol and CoW verification.
+ *
+ * Phase 7.5 Turbo features:
+ *  - SMB2 Related & Unrelated Compounding (single-RTT CREATE+QUERY+READ+CLOSE)
+ *  - Large MTU (4 MiB default) + generous multi-credit window (512 credits)
+ *  - File/Directory Lease V2 (RWH/RH) for zero-hydration OS page-cache hits
+ *  - Loopback socket fast-path (SIO_LOOPBACK_FAST_PATH, 4 MiB buffers, 1-send framing)
+ *  - Thread-safe read-only FD/HANDLE LRU pool in HostDirReadonlySource
+ *  - SMB2 IOCTL: FSCTL_DUPLICATE_EXTENTS_TO_FILE (zero-copy CoW reflink),
+ *    FSCTL_QUERY_NETWORK_INTERFACE_INFO (Multichannel), and vendor CoW control IOCTLs
  */
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -23,6 +33,12 @@
 #include <vector>
 
 namespace plyfs_smb3 {
+
+// Public FSCTL control codes supported by SMB2 IOCTL (0x000B)
+constexpr uint32_t kFsctlDuplicateExtentsToFile = 0x00098344u;
+constexpr uint32_t kFsctlQueryNetworkInterfaceInfo = 0x001401FCu;
+constexpr uint32_t kFsctlPlyfsCowRollback = 0x0009C001u;
+constexpr uint32_t kFsctlPlyfsQueryStats = 0x0009C002u;
 
 struct Smb3EntryMeta {
     std::string name;
@@ -49,10 +65,12 @@ public:
     virtual uint64_t total_virtual_bytes() const = 0;
 };
 
-/// Read-only source backed directly by a host directory (zero copy, zero hydration).
+/// Read-only source backed directly by a host directory (zero copy, zero hydration)
+/// with an internal bounded LRU file-handle pool to eliminate per-read open/close overhead.
 class HostDirReadonlySource : public ISmb3ReadonlySource {
 public:
-    explicit HostDirReadonlySource(std::string root_dir);
+    explicit HostDirReadonlySource(std::string root_dir, size_t max_open_handles = 64);
+    ~HostDirReadonlySource() override;
 
     bool stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const override;
     bool list_dir(const std::string &rel_path, std::vector<Smb3EntryMeta> *out) const override;
@@ -63,7 +81,18 @@ public:
     uint64_t total_virtual_bytes() const override;
 
 private:
+    struct CachedHandle {
+        int64_t raw_handle = -1;  // POSIX fd or Win32 HANDLE cast to int64_t
+    };
+
+    int64_t acquire_handle_locked(const std::string &rel_path) const;
+    static void close_raw_handle(int64_t h);
+
     std::string root_dir_;
+    size_t max_open_handles_ = 64;
+    mutable std::mutex pool_mu_;
+    mutable std::list<std::string> lru_order_;
+    mutable std::unordered_map<std::string, std::pair<CachedHandle, std::list<std::string>::iterator>> pool_;
 };
 
 struct Smb3ServerOptions {
@@ -71,12 +100,18 @@ struct Smb3ServerOptions {
     uint16_t port = 0;  ///< 0 = ephemeral non-445 port
     std::string share_name = "plyfs";
     bool read_only = true;
-    uint32_t max_io_bytes = 1024u * 1024u;  ///< 1 MiB
+    uint32_t max_io_bytes = 4u * 1024u * 1024u;  ///< 4 MiB Large MTU default
     uint64_t cow_budget_bytes = 50ULL * 1024ULL * 1024ULL;  ///< 50 MiB default CoW cap
+    bool enable_leases = true;          ///< Grant RWH/RH Lease V2 for volatile OS page cache
+    uint16_t max_credits = 512u;        ///< Generous credit window for pipelined I/O
+    uint32_t multichannel_count = 4u;   ///< Logical RSS interfaces advertised via FSCTL
 };
 
 struct Smb3ServerStats {
     uint64_t requests_served = 0;
+    uint64_t compound_chains_served = 0;
+    uint64_t leases_granted = 0;
+    uint64_t reflink_bytes_cloned = 0;
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;
     uint64_t cow_bytes_used = 0;
@@ -124,12 +159,32 @@ private:
         bool delete_on_close = false;
     };
 
+    struct CompoundState {
+        uint64_t session_id = 0;
+        uint32_t tree_id = 0;
+        uint64_t file_id = 0;
+        bool has_file_id = false;
+        uint32_t last_status = 0;
+    };
+
     void accept_loop();
     void handle_client(int64_t client_sock);
-    bool dispatch_smb2_frame(const std::vector<uint8_t> &req,
+
+    /// Dispatch a single or compounded SMB2 frame; writes full wire reply into `reply`
+    /// starting after the 4-byte NetBIOS prefix.
+    bool dispatch_smb2_frame(const uint8_t *req_data,
+                             size_t req_len,
                              std::vector<uint8_t> *reply,
                              uint64_t *conn_session_id,
                              uint32_t *conn_tree_id);
+
+    bool dispatch_single_pdu(const uint8_t *pdu,
+                             size_t pdu_len,
+                             bool is_related,
+                             std::vector<uint8_t> *out_pdu,
+                             uint64_t *conn_session_id,
+                             uint32_t *conn_tree_id,
+                             CompoundState *cstate);
 
     // Merged read-only + CoW overlay helpers
     bool merged_stat(const std::string &rel_path, Smb3EntryMeta *out) const;
@@ -139,6 +194,11 @@ private:
     uint32_t cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate);
     uint32_t cow_delete_entry(const std::string &rel_path);
     uint32_t cow_set_eof(const std::string &rel_path, uint64_t new_size);
+    uint32_t cow_duplicate_extents(const std::string &src_path,
+                                   uint64_t src_off,
+                                   const std::string &dst_path,
+                                   uint64_t dst_off,
+                                   uint64_t byte_count);
 
     std::shared_ptr<ISmb3ReadonlySource> source_;
     Smb3ServerOptions opts_;
@@ -167,6 +227,9 @@ private:
     uint64_t cow_bytes_used_ = 0;
 
     std::atomic<uint64_t> requests_served_{0};
+    std::atomic<uint64_t> compound_chains_served_{0};
+    std::atomic<uint64_t> leases_granted_{0};
+    std::atomic<uint64_t> reflink_bytes_cloned_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<uint64_t> bytes_written_{0};
 
