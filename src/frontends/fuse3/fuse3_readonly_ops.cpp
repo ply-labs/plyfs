@@ -22,6 +22,7 @@ namespace {
 
 struct OpenFileHandle {
     int fd = -1;
+    uint32_t backing_id = 0;
 };
 
 struct OpenDirHandle {
@@ -63,12 +64,26 @@ void write_ready_file_atomic(const std::string &path) {
 }
 
 void *op_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
-    (void)conn;
     FuseReadonlyContext *ctx = current_ctx();
     if (cfg) {
         apply_fuse_kernel_cache_config(
             cfg, ctx ? ctx->kernel_cache_timeout_sec : -1.0);
         cfg->use_ino = 0;
+    }
+    if (ctx && ctx->passthrough_mode != PassthroughMode::Off) {
+        const PassthroughProbeResult probe = probe_fuse_passthrough();
+#if defined(FUSE_CAP_PASSTHROUGH)
+        if (conn && probe.highlevel_ready && (conn->capable & FUSE_CAP_PASSTHROUGH) != 0) {
+            conn->want |= FUSE_CAP_PASSTHROUGH;
+            ctx->passthrough_active.store(true, std::memory_order_release);
+        } else {
+            ctx->passthrough_active.store(false, std::memory_order_release);
+        }
+#else
+        (void)conn;
+        (void)probe;
+        ctx->passthrough_active.store(false, std::memory_order_release);
+#endif
     }
     if (ctx && !ctx->ready_file_path.empty() &&
         !ctx->ready_written.exchange(true)) {
@@ -78,7 +93,10 @@ void *op_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
 }
 
 void op_destroy(void *private_data) {
-    (void)private_data;
+    auto *ctx = static_cast<FuseReadonlyContext *>(private_data);
+    if (ctx) {
+        ctx->passthrough_registry.close_all(ctx->fuse_dev_fd);
+    }
 }
 
 int op_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
@@ -171,7 +189,16 @@ int op_open(const char *path, struct fuse_file_info *fi) {
     int fd = -1;
     const int r = ctx->lower->open_readonly_file(path, fi->flags, &fd);
     if (r != 0) return r;
-    auto *fh = new OpenFileHandle{fd};
+    uint32_t backing_id = 0;
+    if (ctx->passthrough_active.load(std::memory_order_acquire) && ctx->fuse_dev_fd >= 0) {
+        backing_id = ctx->passthrough_registry.open_backing(ctx->fuse_dev_fd, fd);
+#if defined(FUSE_CAP_PASSTHROUGH)
+        if (backing_id > 0) {
+            fi->backing_id = backing_id;
+        }
+#endif
+    }
+    auto *fh = new OpenFileHandle{fd, backing_id};
     fi->fh = reinterpret_cast<uint64_t>(fh);
     return 0;
 }
@@ -197,8 +224,12 @@ int op_read(const char *path,
 
 int op_release(const char *path, struct fuse_file_info *fi) {
     (void)path;
+    FuseReadonlyContext *ctx = current_ctx();
     if (fi && fi->fh != 0) {
         auto *fh = reinterpret_cast<OpenFileHandle *>(fi->fh);
+        if (ctx && fh->backing_id > 0 && ctx->fuse_dev_fd >= 0) {
+            ctx->passthrough_registry.close_backing(ctx->fuse_dev_fd, fh->backing_id);
+        }
         if (fh->fd >= 0) {
             ::close(fh->fd);
         }

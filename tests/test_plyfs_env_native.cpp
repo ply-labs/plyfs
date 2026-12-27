@@ -9,6 +9,7 @@
 #include "env_store.h"
 #include "env_fingerprint.h"
 #include "env_cas.h"
+#include "env_cas_io.h"
 #include "env_memo.h"
 #include "plyfs/plyidx02_c.h"
 
@@ -387,6 +388,89 @@ int main() {
 
         std::error_code ec;
         fs::remove_all(tmp, ec);
+    }
+
+    // 15. WP1: O_DIRECT io_uring cold-chunk batch prefetch, double-buffer async ring & hot-path guardrail
+    {
+        fs::path tmp_store = fs::temp_directory_path() / ("plyfs-cas-io-" + random_hex(6));
+        fs::create_directories(tmp_store);
+
+        constexpr size_t kChunkSize = 65536;  // 64 KiB aligned slab
+        constexpr size_t kNumChunks = 16;
+        std::vector<std::string> payloads(kNumChunks);
+        std::vector<plyfs_cas_prefetch_item_t> items(kNumChunks);
+
+        for (size_t i = 0; i < kNumChunks; ++i) {
+            payloads[i].resize(kChunkSize);
+            for (size_t b = 0; b < kChunkSize; ++b) {
+                payloads[i][b] = static_cast<char>((i * 31 + b * 17) & 0xFF);
+            }
+            std::string hex = cas_put_bytes(tmp_store, payloads[i].data(), payloads[i].size());
+            CHECK(hex_to_cid32(hex, items[i].cid));
+            items[i].offset = 0;
+            items[i].length = kChunkSize;
+            items[i].dst_offset = i * kChunkSize;
+        }
+
+        // Allocate 4 KiB-aligned destination buffers
+        const size_t total_bytes = kNumChunks * kChunkSize;
+        std::vector<uint8_t> raw_buf_a(total_bytes + 4096, 0);
+        std::vector<uint8_t> raw_buf_b(total_bytes + 4096, 0);
+        auto align4k = [](uint8_t *p) -> uint8_t * {
+            uintptr_t v = reinterpret_cast<uintptr_t>(p);
+            return reinterpret_cast<uint8_t *>((v + 4095ULL) & ~4095ULL);
+        };
+        uint8_t *buf_a = align4k(raw_buf_a.data());
+        uint8_t *buf_b = align4k(raw_buf_b.data());
+
+        // (a) One-shot COLD_DIRECT_URING with SHA-256 verification
+        plyfs_cas_prefetch_receipt_t rcpt{};
+        int rc = cas_prefetch_batch_cpp(tmp_store, items, buf_a, total_bytes, 32,
+                                        PLYFS_IO_MODE_COLD_DIRECT_URING, true, &rcpt);
+        CHECK(rc == 0);
+        CHECK(rcpt.submitted == kNumChunks);
+        CHECK(rcpt.completed == kNumChunks);
+        CHECK(rcpt.failed == 0 && rcpt.verify_failures == 0);
+        CHECK(rcpt.bytes_read == total_bytes);
+        for (size_t i = 0; i < kNumChunks; ++i) {
+            CHECK(std::memcmp(buf_a + i * kChunkSize, payloads[i].data(), kChunkSize) == 0);
+        }
+
+        // (b) Double-buffered async submit_batch(A) + submit_batch(B) + wait_batch(A) + wait_batch(B)
+        plyfs_cas_prefetch_ring_t *ring = nullptr;
+        CHECK(plyfs_cas_prefetch_ring_open(path_utf8(tmp_store).c_str(), 16,
+                                           PLYFS_IO_MODE_AUTO, &ring) == 0);
+        uint64_t bid_a = 0, bid_b = 0;
+        std::memset(buf_a, 0, total_bytes);
+        std::memset(buf_b, 0, total_bytes);
+        CHECK(plyfs_cas_prefetch_submit_batch(ring, items.data(), kNumChunks / 2, buf_a, total_bytes, &bid_a) == 0);
+        CHECK(plyfs_cas_prefetch_submit_batch(ring, items.data() + kNumChunks / 2, kNumChunks / 2, buf_b, total_bytes, &bid_b) == 0);
+        plyfs_cas_prefetch_receipt_t ra{}, rb{};
+        CHECK(plyfs_cas_prefetch_wait_batch(ring, bid_a, 1, &ra) == 0);
+        CHECK(plyfs_cas_prefetch_wait_batch(ring, bid_b, 1, &rb) == 0);
+        CHECK(ra.completed == kNumChunks / 2 && rb.completed == kNumChunks / 2);
+        plyfs_cas_prefetch_ring_close(ring);
+
+        // (c) Hard guardrail: HOT_BUFFERED_PREAD MUST NEVER use io_uring
+        plyfs_cas_prefetch_receipt_t rhot{};
+        CHECK(cas_prefetch_batch_cpp(tmp_store, items, buf_a, total_bytes, 32,
+                                     PLYFS_IO_MODE_HOT_BUFFERED_PREAD, true, &rhot) == 0);
+        CHECK(rhot.effective_path == PLYFS_IO_PATH_PREAD_BUFFERED);
+        CHECK(rhot.page_cache_bypassed == 0);
+
+        // (d) Tamper detection fail-closed (-EBADMSG)
+        std::string hex0 = to_hex(items[0].cid, 32);
+        fs::path blob0 = cas_blob_path(tmp_store, hex0);
+        std::string corrupted = payloads[0];
+        corrupted[123] ^= 0x5A;
+        write_file_bytes(blob0, corrupted.data(), corrupted.size());
+        plyfs_cas_prefetch_receipt_t rbad{};
+        int rc_bad = cas_prefetch_batch_cpp(tmp_store, items, buf_a, total_bytes, 32,
+                                            PLYFS_IO_MODE_DIRECT_PREAD, true, &rbad);
+        CHECK(rc_bad != 0 && rbad.verify_failures == 1);
+
+        std::error_code ec;
+        fs::remove_all(tmp_store, ec);
     }
 
     std::cout << "test_plyfs_env_native: ALL " << g_passed << " CHECKS PASSED\n";
