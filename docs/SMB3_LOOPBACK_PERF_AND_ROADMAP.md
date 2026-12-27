@@ -96,16 +96,29 @@ Phase 8 adds four zero-external-dependency upgrades (`-lpthread` on Linux, `-lws
 | **64 MiB Direct Portal (`PLYDIR01`)** | `453.1 MB/s` | **`1,465.4 MB/s`** (`1.05 ms` setup, 0-copy `CreateFileMappingW`) | **3.23x** |
 | **SHM Ring RPC (`PING` / `STAT`)** | `1,009.5 us/op` | **`0.40 us`** (`PING`, 2.5M ops/s) / **`672.1 us`** (`STAT` NTFS) | **2,524x** transport / **1.50x** NTFS stat |
 
-## Cross-Platform Auto Frontend Router (`--probe` / `--backend auto`)
+## 7. Frontend Tier Matrix & Cross-Platform Auto Router (`--probe` / `--backend auto`)
 
-To unify the user-facing CLI across operating systems without sacrificing native kernel VFS speed on Linux or macOS, `src/frontends/frontend_auto_router.{h,cpp}` provides a zero-dependency capability probe and deterministic backend router integrated into `plyfs-smb-loopback --probe [--json] [--prefer-direct-portal] [--backend <name>]`:
+| Platform | Tier-1 Default (Zero Third-Party Drivers) | Co-Located Ultra-Fast Path | Tier-2 / Legacy Optional |
+| :--- | :--- | :--- | :--- |
+| **Linux** | `fuse-passthrough` (kernel `>= 6.9`) -> `fuse3` -> `smb-loopback` | `direct-shm-portal` (`PLYDIR01` / `PLYRNG01`) | — |
+| **macOS** | `fskit` (macOS `>= 15.4`) -> `smb-loopback` | `direct-shm-portal` (`PLYDIR01` / `PLYRNG01`) | macFUSE (kext) |
+| **Windows** | **`smb-loopback`** (SMB3 Turbo) | `direct-shm-portal` (`PLYDIR01` / `PLYRNG01`) | WinFsp (GPLv3), Dokany (LGPLv3) |
 
-- **Linux (`auto`)**:
-  1. `direct-shm-portal` (only when co-located client explicitly sets `--prefer-direct-portal` and does not require a kernel VFS mountpoint)
-  2. `fuse-passthrough` (kernel `>= 6.9` with `/dev/fuse` read/write access)
-  3. `fuse3` (kernel `< 6.9` with `/dev/fuse`)
-  4. `smb-loopback` (driverless universal fallback, e.g. unprivileged containers without `/dev/fuse`)
-- **Windows (`auto`)**: `smb-loopback` (+ `PLYDIR01` / `PLYSHM01` / `PLYRNG01` portal for co-located clients).
-- **macOS (`auto`)**: `fskit` (macOS `>= 15.4` / Darwin `>= 24.4`) -> `smb-loopback`.
+`src/frontends/frontend_auto_router.{h,cpp}` provides a zero-dependency capability probe and deterministic router integrated into `plyfs-smb-loopback --probe [--json] [--prefer-direct-portal] [--backend <name>]`.
 
-Verified on Linux (`6.12`, `test_frontend_auto_router` `58/58 PASS`, `-Wall -Wextra -Werror`, live `--probe` selects `fuse-passthrough` with fallback chain `fuse3 -> smb-loopback`) and Windows 10 (MinGW-w64 `-lws2_32`).
+## 8. Drive-Letter & Directory Mounting + Privileged Delegation Service (`PLYMNT01`)
+
+`src/frontends/smb3/smb3_mount_helper.{h,cpp}` extends `plyfs-smb-loopback --mount <Z:|dir>` to support both drive letters and directory mountpoints without requiring manual administrator commands from end users:
+
+- **Windows 11 24H2+ (build `>= 26100`)**:
+  - Drive letter (`--mount Z:`): uses native `net use Z: \\127.0.0.1\plyfs /TCPPORT:<port> /persistent:no` (zero Admin, zero port 445 conflict).
+  - Directory (`--mount C:\work\plyfs`): establishes a drive-letter-less SMB session (`net use \\127.0.0.1\plyfs /TCPPORT:<port>`) + NTFS directory symlink (`mklink /D`); zero Admin when Developer Mode is enabled, or automatically delegated when disabled.
+- **Windows 10 (build `< 26100`)**:
+  - Because `mrxsmb20.sys` requires TCP port `445` and `mklink /D` requires either Admin or Developer Mode, unprivileged clients automatically delegate to the `plyfs` mount service (`--mount-service \\.\pipe\plyfs-mount-svc`) over the `PLYMNT01` Named Pipe protocol.
+  - The service atomically configures loopback `portproxy` (`127.0.0.2:445 -> 127.0.0.1:<port>`), runs `net use` and `mklink /D`, and tears down all three on unmount with zero host residue.
+- **macOS & Linux**:
+  - macOS mounts directories directly without Admin via `mount_smbfs //guest@127.0.0.1:<port>/<share> <dir>`.
+  - Linux mounts directories via `mount -t cifs` (direct when root, or delegated over Unix Domain Socket `--mount-service /tmp/plyfs-mount-svc.sock`).
+- **Diagnostics & Service CLI**:
+  - `plyfs-smb-loopback --mount-plan --mount <Z:|dir> [--port <n>] [--mount-service <ep>] [--json]`
+  - `plyfs-smb-loopback --mount-service-serve <pipe_or_sock> [--dry-run]`

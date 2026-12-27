@@ -5,13 +5,16 @@
  *
  * Usage:
  *   plyfs-smb-loopback --probe [--json] [--prefer-direct-portal]
+ *   plyfs-smb-loopback --mount-plan --mount <Z:|dir> [--port <n>] [--mount-service <ep>] [--json]
+ *   plyfs-smb-loopback --mount-service-serve <pipe_or_sock> [--dry-run]
  *   plyfs-smb-loopback --lower <dir> [--backend auto|smb-loopback]
- *                      [--bind 127.0.0.2] [--port 445]
- *                      [--share plyfs] [--rw] [--mount Z:] [--ready-file <path>]
+ *                      [--bind 127.0.0.1] [--port 0] [--share plyfs] [--rw]
+ *                      [--mount <Z:|dir>] [--mount-service <ep>] [--ready-file <path>]
  */
 
 #include "../frontend_auto_router.h"
 #include "smb3_loopback_server.h"
+#include "smb3_mount_helper.h"
 
 #include <atomic>
 #include <chrono>
@@ -54,13 +57,17 @@ void write_ready_file(const std::string &path,
 }
 
 void print_usage(const char *prog) {
+    const char *p = prog ? prog : "plyfs-smb-loopback";
     std::fprintf(stderr,
                  "Usage: %s --probe [--json] [--prefer-direct-portal]\n"
+                 "       %s --mount-plan --mount <Z:|dir> [--bind <ip>] [--port <n>] [--share <name>]\n"
+                 "          [--mount-service <pipe_or_sock>] [--proxy-bind <ip>] [--json]\n"
+                 "       %s --mount-service-serve <pipe_or_sock> [--dry-run]\n"
                  "       %s --lower <dir> [--backend auto|smb-loopback] [--bind <ip>] [--port <n>]\n"
-                 "          [--share <name>] [--rw] [--cow-budget-mb <mb>] [--mount <drive:>]\n"
-                 "          [--ready-file <path>]\n",
-                 prog ? prog : "plyfs-smb-loopback",
-                 prog ? prog : "plyfs-smb-loopback");
+                 "          [--share <name>] [--rw] [--cow-budget-mb <mb>]\n"
+                 "          [--mount <Z:|dir>] [--mount-service <pipe_or_sock>] [--proxy-bind <ip>]\n"
+                 "          [--dry-run] [--ready-file <path>]\n",
+                 p, p, p, p);
 }
 
 }  // namespace
@@ -68,9 +75,14 @@ void print_usage(const char *prog) {
 int main(int argc, char **argv) {
     std::string lower_dir;
     std::string ready_file;
-    std::string mount_drive;
+    std::string mount_target;
+    std::string mount_service_ep;
+    std::string mount_service_serve_ep;
+    std::string proxy_bind_address = "127.0.0.2";
     std::string backend_arg = "auto";
     bool probe_only = false;
+    bool mount_plan_only = false;
+    bool dry_run = false;
     bool json_output = false;
     bool prefer_direct_portal = false;
     plyfs_smb3::Smb3ServerOptions opts;
@@ -83,6 +95,10 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (std::strcmp(a, "--probe") == 0) {
             probe_only = true;
+        } else if (std::strcmp(a, "--mount-plan") == 0) {
+            mount_plan_only = true;
+        } else if (std::strcmp(a, "--dry-run") == 0) {
+            dry_run = true;
         } else if (std::strcmp(a, "--json") == 0) {
             json_output = true;
         } else if (std::strcmp(a, "--prefer-direct-portal") == 0) {
@@ -102,7 +118,13 @@ int main(int argc, char **argv) {
         } else if (std::strcmp(a, "--cow-budget-mb") == 0 && i + 1 < argc) {
             opts.cow_budget_bytes = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10)) * 1024ULL * 1024ULL;
         } else if (std::strcmp(a, "--mount") == 0 && i + 1 < argc) {
-            mount_drive = argv[++i];
+            mount_target = argv[++i];
+        } else if (std::strcmp(a, "--mount-service") == 0 && i + 1 < argc) {
+            mount_service_ep = argv[++i];
+        } else if (std::strcmp(a, "--mount-service-serve") == 0 && i + 1 < argc) {
+            mount_service_serve_ep = argv[++i];
+        } else if (std::strcmp(a, "--proxy-bind") == 0 && i + 1 < argc) {
+            proxy_bind_address = argv[++i];
         } else if (std::strcmp(a, "--ready-file") == 0 && i + 1 < argc) {
             ready_file = argv[++i];
         } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
@@ -113,6 +135,46 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (!mount_service_serve_ep.empty()) {
+        std::signal(SIGINT, handle_signal);
+        std::signal(SIGTERM, handle_signal);
+        plyfs_smb3::MountDelegationServer svc(mount_service_serve_ep, dry_run);
+        if (!svc.start()) {
+            std::fprintf(stderr, "Failed to start mount delegation service on %s: %s\n",
+                         mount_service_serve_ep.c_str(), svc.last_error().c_str());
+            return 1;
+        }
+        std::printf("plyfs-mount-svc listening on %s (dry_run=%s)\n",
+                    svc.endpoint().c_str(), dry_run ? "true" : "false");
+        std::fflush(stdout);
+        while (!g_stop.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        svc.stop();
+        return 0;
+    }
+
+    if (mount_plan_only) {
+        if (mount_target.empty()) {
+            std::fprintf(stderr, "--mount-plan requires --mount <Z:|dir>\n");
+            return 2;
+        }
+        plyfs_smb3::MountRequest mreq;
+        mreq.bind_address = opts.bind_address;
+        mreq.port = (opts.port == 0) ? 44500 : opts.port;
+        mreq.share_name = opts.share_name;
+        mreq.mount_target = mount_target;
+        mreq.delegation_endpoint = mount_service_ep;
+        mreq.proxy_bind_address = proxy_bind_address;
+        mreq.dry_run = dry_run;
+        const auto menv = plyfs_smb3::probe_mount_host_env(mount_service_ep);
+        const auto mplan = plyfs_smb3::plan_smb_mount(menv, mreq);
+        const std::string out = plyfs_smb3::format_mount_plan(menv, mplan, json_output);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fflush(stdout);
+        return mplan.ok ? 0 : 1;
     }
 
     plyfs_frontend::MountBackend requested_backend = plyfs_frontend::MountBackend::kAuto;
@@ -168,30 +230,41 @@ int main(int argc, char **argv) {
                 plyfs_frontend::backend_name(route.selected));
     std::fflush(stdout);
 
-#ifdef _WIN32
     bool mounted = false;
-    if (!mount_drive.empty()) {
-        std::string cmd = "net use " + mount_drive + " \\\\" + srv.bind_address() + "\\" +
-                          srv.share_name() + " /persistent:no";
-        int rc = std::system(cmd.c_str());
-        if (rc != 0) {
-            std::fprintf(stderr, "warning: net use exited with code %d\n", rc);
+    plyfs_smb3::MountRequest mount_req;
+    plyfs_smb3::MountHostEnv mount_env;
+    if (!mount_target.empty()) {
+        mount_req.bind_address = srv.bind_address();
+        mount_req.port = srv.port();
+        mount_req.share_name = srv.share_name();
+        mount_req.mount_target = mount_target;
+        mount_req.delegation_endpoint = mount_service_ep;
+        mount_req.proxy_bind_address = proxy_bind_address;
+        mount_req.dry_run = dry_run;
+        mount_env = plyfs_smb3::probe_mount_host_env(mount_service_ep);
+        const auto mres = plyfs_smb3::execute_smb_mount(mount_req, mount_env);
+        if (!mres.ok) {
+            std::fprintf(stderr, "warning: mount failed (%s)\n", mres.message.c_str());
         } else {
             mounted = true;
+            std::printf("mounted %s -> %s (delegated=%s)\n",
+                        mount_target.c_str(),
+                        mres.unc_path.c_str(),
+                        mres.delegated ? "true" : "false");
+            std::fflush(stdout);
         }
     }
-#endif
 
     while (!g_stop.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-#ifdef _WIN32
-    if (mounted && !mount_drive.empty()) {
-        std::string cmd = "net use " + mount_drive + " /delete /y";
-        (void)std::system(cmd.c_str());
+    if (mounted && !mount_target.empty()) {
+        const auto ures = plyfs_smb3::execute_smb_unmount(mount_req, mount_env);
+        if (!ures.ok) {
+            std::fprintf(stderr, "warning: unmount failed (%s)\n", ures.message.c_str());
+        }
     }
-#endif
 
     srv.stop();
     return 0;
