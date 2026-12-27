@@ -10,6 +10,7 @@
 #  define FUSE_USE_VERSION 31
 #endif
 
+#include "fuse3_passthrough.h"
 #include "readonly_lower.h"
 #include <plyfs/plyfs_c.h>
 
@@ -28,6 +29,10 @@ struct FuseReadonlyContext {
     std::atomic<bool> ready_written{false};
     // < 0 表示由环境变量 PLYFS_FUSE_CACHE_TIMEOUT_SEC 决定（默认 0.0 保持外部变更立即可见）
     double kernel_cache_timeout_sec = -1.0;
+    PassthroughMode passthrough_mode = PassthroughMode::Auto;
+    std::atomic<bool> passthrough_active{false};
+    int fuse_dev_fd = -1;
+    PassthroughBackingRegistry passthrough_registry;
 };
 
 /// 根据显式配置或环境变量设置 FUSE3 内核 dentry/attr/negative 缓存 TTL。

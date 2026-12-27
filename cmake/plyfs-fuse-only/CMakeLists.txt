@@ -101,6 +101,7 @@ endif()
 set(PLYFS_FUSE_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/readonly_lower.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_readonly_ops.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_passthrough.cpp"
 )
 
 set(PLYFS_FUSE_POSIX_SOURCES
@@ -135,6 +136,7 @@ target_link_libraries(plyfs_fuse_ro PUBLIC
     plyfs::plyfs
     plyfs_fuse3_dep
     Threads::Threads
+    ${CMAKE_DL_LIBS}
 )
 
 add_library(plyfs_fuse_posix STATIC ${PLYFS_FUSE_POSIX_SOURCES})
@@ -451,4 +453,15 @@ if(EXISTS "${UNIONFS_ROOT}/tools/posix/plyfs-env")
     install(PROGRAMS "${UNIONFS_ROOT}/tools/posix/plyfs-env"
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
+endif()
+
+if(PLYFS_FUSE_BUILD_TESTS)
+    add_executable(test_fuse3_passthrough
+        "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_passthrough.cpp"
+        "${UNIONFS_ROOT}/tests/test_fuse3_passthrough.cpp"
+    )
+    target_include_directories(test_fuse3_passthrough PRIVATE "${UNIONFS_ROOT}/src/frontends/fuse3")
+    target_compile_options(test_fuse3_passthrough PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_fuse3_passthrough PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME test_fuse3_passthrough COMMAND test_fuse3_passthrough)
 endif()

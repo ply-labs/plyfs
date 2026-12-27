@@ -23,7 +23,7 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir> --mount <dir> [--ready-file <path>] "
         "[--symlink-policy raw|reject-escape] [--cache-timeout <sec>] "
-        "[--allow-other] [--single-thread] [--debug]\n",
+        "[--passthrough auto|on|off] [--probe-passthrough] [--allow-other] [--single-thread] [--debug]\n",
         prog ? prog : "plyfs-fuse-ro");
 }
 
@@ -35,6 +35,8 @@ int main(int argc, char **argv) {
     std::string ready_file;
     plyfs_fuse::SymlinkPolicy symlink_policy = plyfs_fuse::SymlinkPolicy::RejectEscape;
     double cache_timeout_sec = -1.0;
+    plyfs_fuse::PassthroughMode passthrough_mode = plyfs_fuse::PassthroughMode::Auto;
+    bool probe_passthrough_only = false;
     bool allow_other = false;
     bool single_thread = false;
     bool debug = false;
@@ -66,6 +68,20 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cache_timeout_sec = parsed;
+        } else if (std::strcmp(arg, "--passthrough") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            if (std::strcmp(val, "auto") == 0) {
+                passthrough_mode = plyfs_fuse::PassthroughMode::Auto;
+            } else if (std::strcmp(val, "on") == 0) {
+                passthrough_mode = plyfs_fuse::PassthroughMode::On;
+            } else if (std::strcmp(val, "off") == 0) {
+                passthrough_mode = plyfs_fuse::PassthroughMode::Off;
+            } else {
+                std::fprintf(stderr, "Invalid --passthrough: %s (expected auto|on|off)\n", val);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--probe-passthrough") == 0) {
+            probe_passthrough_only = true;
         } else if (std::strcmp(arg, "--allow-other") == 0) {
             allow_other = true;
         } else if (std::strcmp(arg, "--single-thread") == 0) {
@@ -80,6 +96,21 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Unknown or incomplete argument: %s\n", arg);
             print_usage(argv[0]);
             return 2;
+        }
+    }
+
+    if (probe_passthrough_only) {
+        const auto probe = plyfs_fuse::probe_fuse_passthrough();
+        std::fputs(plyfs_fuse::format_passthrough_probe_json(probe).c_str(), stdout);
+        return 0;
+    }
+
+    if (passthrough_mode == plyfs_fuse::PassthroughMode::On) {
+        const auto probe = plyfs_fuse::probe_fuse_passthrough();
+        if (!probe.highlevel_ready) {
+            std::fprintf(stderr, "FUSE passthrough required (--passthrough on) but unavailable: %s\n",
+                         probe.reason.c_str());
+            return 1;
         }
     }
 
@@ -148,6 +179,7 @@ int main(int argc, char **argv) {
     ctx.lower = &lower;
     ctx.ready_file_path = ready_file;
     ctx.kernel_cache_timeout_sec = cache_timeout_sec;
+    ctx.passthrough_mode = passthrough_mode;
 
     struct fuse_operations ops{};
     plyfs_fuse::fill_readonly_fuse_operations(&ops);
