@@ -95,3 +95,17 @@ Phase 8 adds four zero-external-dependency upgrades (`-lpthread` on Linux, `-lws
 | **4 KiB Rand Read (4-Ch Wire)** | `1,664 IOPS` | **`13,415 IOPS`** (beats WinFsp `4,606 IOPS` by 2.91x) | **8.06x** |
 | **64 MiB Direct Portal (`PLYDIR01`)** | `453.1 MB/s` | **`1,465.4 MB/s`** (`1.05 ms` setup, 0-copy `CreateFileMappingW`) | **3.23x** |
 | **SHM Ring RPC (`PING` / `STAT`)** | `1,009.5 us/op` | **`0.40 us`** (`PING`, 2.5M ops/s) / **`672.1 us`** (`STAT` NTFS) | **2,524x** transport / **1.50x** NTFS stat |
+
+## Cross-Platform Auto Frontend Router (`--probe` / `--backend auto`)
+
+To unify the user-facing CLI across operating systems without sacrificing native kernel VFS speed on Linux or macOS, `src/frontends/frontend_auto_router.{h,cpp}` provides a zero-dependency capability probe and deterministic backend router integrated into `plyfs-smb-loopback --probe [--json] [--prefer-direct-portal] [--backend <name>]`:
+
+- **Linux (`auto`)**:
+  1. `direct-shm-portal` (only when co-located client explicitly sets `--prefer-direct-portal` and does not require a kernel VFS mountpoint)
+  2. `fuse-passthrough` (kernel `>= 6.9` with `/dev/fuse` read/write access)
+  3. `fuse3` (kernel `< 6.9` with `/dev/fuse`)
+  4. `smb-loopback` (driverless universal fallback, e.g. unprivileged containers without `/dev/fuse`)
+- **Windows (`auto`)**: `smb-loopback` (+ `PLYDIR01` / `PLYSHM01` / `PLYRNG01` portal for co-located clients).
+- **macOS (`auto`)**: `fskit` (macOS `>= 15.4` / Darwin `>= 24.4`) -> `smb-loopback`.
+
+Verified on Linux (`6.12`, `test_frontend_auto_router` `58/58 PASS`, `-Wall -Wextra -Werror`, live `--probe` selects `fuse-passthrough` with fallback chain `fuse3 -> smb-loopback`) and Windows 10 (MinGW-w64 `-lws2_32`).

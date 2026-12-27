@@ -44,7 +44,7 @@ std::string json_escape(const std::string &s) {
     return out;
 }
 
-bool is_kernel_at_least(int major, int minor, int req_major, int req_minor) noexcept {
+[[maybe_unused]] bool is_kernel_at_least(int major, int minor, int req_major, int req_minor) noexcept {
     if (major > req_major) return true;
     if (major < req_major) return false;
     return minor >= req_minor;
