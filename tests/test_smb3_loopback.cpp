@@ -707,6 +707,163 @@ int main() {
                 CHECK(std::string(reinterpret_cast<char *>(buf), static_cast<size_t>(n)) == expect);
             }
         }
+        // 5. Phase 8: Zero-Copy Direct Portal (PLYDIR01), sendfile() wire read,
+        //    SHM Lock-Free Ring (PLYRNG01), and FSCTL_PLYFS_PREFETCH_HINTS
+        {
+            std::vector<uint8_t> big(256u * 1024u);
+            for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+            {
+                std::ofstream out(tmp / "big_ro.bin", std::ios::binary);
+                out.write(reinterpret_cast<const char *>(big.data()), static_cast<std::streamsize>(big.size()));
+            }
+            auto hsrc = std::make_shared<HostDirReadonlySource>(tmp.string(), 16);
+            Smb3ServerOptions popts;
+            popts.read_only = false;
+            popts.enable_shm_portal = true;
+            popts.enable_zero_copy_wire = true;
+            popts.zero_copy_wire_threshold = 65536u;
+            Smb3LoopbackServer psrv(hsrc, popts);
+            CHECK(psrv.start());
+
+            MiniSmb2Client pcli;
+            CHECK(pcli.connect_to("127.0.0.1", psrv.port()));
+            CHECK(pcli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+            // 5a. Tech 2: sendfile() zero-copy wire read (>= 64 KiB)
+            uint64_t bfid = 0;
+            CHECK(pcli.create_file("big_ro.bin", 1, &bfid) == 0);
+            std::vector<uint8_t> got_big;
+            CHECK(pcli.read_file(bfid, 0, static_cast<uint32_t>(big.size()), &got_big) == 0);
+            CHECK(got_big == big);
+            CHECK(psrv.stats().zero_copy_wire_bytes == big.size());
+
+            // 5b. Tech 1: PLYDIR01 Zero-Copy Direct Portal
+            std::vector<uint8_t> req_dir(4, 0);
+            wr32(req_dir, 0, kPortalReqDirectBacking);
+            std::vector<uint8_t> dir_out;
+            CHECK(pcli.ioctl(kFsctlPlyfsQueryPortal, bfid, req_dir, &dir_out) == 0);
+            CHECK(dir_out.size() > 56u);
+            CHECK(std::memcmp(dir_out.data(), "PLYDIR01", 8) == 0);
+            uint64_t d_sz = rd64(dir_out.data() + 24);
+            uint32_t d_plen = rd32(dir_out.data() + 52);
+            CHECK(d_sz == big.size() && 56u + d_plen == dir_out.size());
+            std::string d_path(reinterpret_cast<const char *>(dir_out.data() + 56u), d_plen);
+            int dfd = ::open(d_path.c_str(), O_RDONLY);
+            CHECK(dfd >= 0);
+            void *dmap = ::mmap(nullptr, static_cast<size_t>(d_sz), PROT_READ, MAP_SHARED, dfd, 0);
+            ::close(dfd);
+            CHECK(dmap != MAP_FAILED);
+            CHECK(std::memcmp(dmap, big.data(), big.size()) == 0);
+            ::munmap(dmap, static_cast<size_t>(d_sz));
+            CHECK(psrv.stats().direct_portal_grants >= 1);
+
+            // 5c. Tech 4: FSCTL_PLYFS_PREFETCH_HINTS
+            std::vector<uint8_t> pf_in(8u + 16u, 0);
+            wr32(pf_in, 0, 1u);
+            wr64(pf_in, 8, 0ULL);
+            wr32(pf_in, 16, 65536u);
+            wr32(pf_in, 20, 1u);
+            std::vector<uint8_t> pf_out;
+            CHECK(pcli.ioctl(kFsctlPlyfsPrefetchHints, bfid, pf_in, &pf_out) == 0);
+            CHECK(pf_out.size() == 16u && rd32(pf_out.data() + 0) == 1u && rd64(pf_out.data() + 8) == 65536ULL);
+            CHECK(psrv.stats().prefetch_hints_accepted >= 1);
+            CHECK(pcli.close_file(bfid) == 0);
+
+            // 5d. Tech 3: SHM Lock-Free SQ/CQ Ring-Buffer (PLYRNG01)
+            std::vector<uint8_t> ring_out;
+            CHECK(pcli.ioctl(kFsctlPlyfsOpenRing, 0, {}, &ring_out) == 0);
+            CHECK(ring_out.size() > 44u && std::memcmp(ring_out.data(), "PLYRNG01", 8) == 0);
+            uint32_t r_entries = rd32(ring_out.data() + 12);
+            uint64_t r_doff = rd64(ring_out.data() + 16);
+            uint64_t r_dcap = rd64(ring_out.data() + 24);
+            uint32_t r_nlen = rd32(ring_out.data() + 40);
+            std::string r_name(reinterpret_cast<const char *>(ring_out.data() + 44u), r_nlen);
+            int rfd = ::shm_open(r_name.c_str(), O_RDWR, 0);
+            CHECK(rfd >= 0);
+            size_t r_tot = static_cast<size_t>(r_doff + r_dcap);
+            void *rmap = ::mmap(nullptr, r_tot, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+            ::close(rfd);
+            CHECK(rmap != MAP_FAILED);
+
+            auto *rbase = static_cast<uint8_t *>(rmap);
+            auto *rhdr = reinterpret_cast<ShmRingHeader *>(rbase);
+            auto *sqes = reinterpret_cast<ShmRingSqe *>(rbase + kSmb3RingSqOffset);
+            auto *cqes = reinterpret_cast<ShmRingCqe *>(rbase + kSmb3RingSqOffset + r_entries * sizeof(ShmRingSqe));
+            uint8_t *arena = rbase + r_doff;
+            const uint32_t rmask = r_entries - 1u;
+
+            auto ring_call = [&](const ShmRingSqe &sqe) -> ShmRingCqe {
+                uint32_t t = rhdr->sq_tail.load(std::memory_order_relaxed);
+                uint32_t ch = rhdr->cq_head.load(std::memory_order_relaxed);
+                sqes[t & rmask] = sqe;
+                rhdr->sq_tail.store(t + 1u, std::memory_order_release);
+                while (rhdr->cq_tail.load(std::memory_order_acquire) == ch) {}
+                ShmRingCqe cqe = cqes[ch & rmask];
+                rhdr->cq_head.store(ch + 1u, std::memory_order_release);
+                return cqe;
+            };
+
+            // PING
+            ShmRingSqe s{};
+            s.user_data = 101;
+            s.opcode = kRingOpPing;
+            ShmRingCqe c = ring_call(s);
+            CHECK(c.user_data == 101 && c.status == 0);
+
+            // STAT big_ro.bin
+            const std::string pstr = "big_ro.bin";
+            std::memcpy(arena, pstr.data(), pstr.size());
+            s = ShmRingSqe{};
+            s.user_data = 102;
+            s.opcode = kRingOpStat;
+            s.shm_path_off = 0;
+            s.path_len = static_cast<uint16_t>(pstr.size());
+            c = ring_call(s);
+            CHECK(c.user_data == 102 && c.status == 0 && c.file_size == big.size());
+
+            // READ_INTO_SHM 4096 bytes at offset 4096
+            s = ShmRingSqe{};
+            s.user_data = 103;
+            s.opcode = kRingOpReadIntoShm;
+            s.shm_path_off = 0;
+            s.path_len = static_cast<uint16_t>(pstr.size());
+            s.file_offset = 4096;
+            s.length = 4096;
+            s.shm_data_off = 4096;
+            c = ring_call(s);
+            CHECK(c.user_data == 103 && c.status == 0 && c.bytes_xfer == 4096);
+            CHECK(std::memcmp(arena + 4096, big.data() + 4096, 4096) == 0);
+
+            // COW_WRITE + COW_ROLLBACK via SHM Ring
+            const char *wmsg = "RING_COW_PAYLOAD";
+            std::memcpy(arena + 8192, wmsg, 16);
+            s = ShmRingSqe{};
+            s.user_data = 104;
+            s.opcode = kRingOpCowWrite;
+            s.shm_path_off = 0;
+            s.path_len = static_cast<uint16_t>(pstr.size());
+            s.file_offset = 0;
+            s.length = 16;
+            s.shm_data_off = 8192;
+            c = ring_call(s);
+            CHECK(c.user_data == 104 && c.status == 0 && c.bytes_xfer == 16);
+            CHECK(psrv.stats().cow_bytes_used >= big.size());
+
+            s = ShmRingSqe{};
+            s.user_data = 105;
+            s.opcode = kRingOpCowRollback;
+            c = ring_call(s);
+            CHECK(c.user_data == 105 && c.status == 0 && psrv.stats().cow_bytes_used == 0);
+            CHECK(psrv.stats().shm_ring_ops_served >= 5);
+
+            ::munmap(rmap, r_tot);
+            psrv.stop();
+
+            // Verify zero /dev/shm leak after stop()
+            int rgone = ::shm_open(r_name.c_str(), O_RDONLY, 0);
+            CHECK(rgone < 0 && errno == ENOENT);
+        }
+
         fs::remove_all(tmp, ec);
     }
 

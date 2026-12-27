@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <new>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,6 +15,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 #else
 #include <arpa/inet.h>
@@ -23,6 +26,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
 #endif
 
 namespace plyfs_smb3 {
@@ -103,8 +112,18 @@ constexpr uint32_t kFileOverwriteIf = 5;
 constexpr uint32_t kFileDirectoryFile = 0x00000001u;
 constexpr uint32_t kFileDeleteOnClose = 0x00001000u;
 
-// SHM Portal Header Magic (8 bytes)
+// SHM Portal & Ring Header Magics (8 bytes)
 constexpr char kPortalMagic[8] = {'P', 'L', 'Y', 'S', 'H', 'M', '0', '1'};
+constexpr char kDirectPortalMagic[8] = {'P', 'L', 'Y', 'D', 'I', 'R', '0', '1'};
+constexpr char kRingMagic[8] = {'P', 'L', 'Y', 'R', 'N', 'G', '0', '1'};
+
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 // Little-endian helpers
 uint16_t rd16(const uint8_t *p) {
@@ -574,9 +593,168 @@ uint64_t HostDirReadonlySource::total_virtual_bytes() const {
     return total;
 }
 
+bool HostDirReadonlySource::resolve_direct_backing(const std::string &rel_path,
+                                                   Smb3DirectBacking *out) const {
+    if (!out || rel_path.empty()) return false;
+    fs::path p = fs::path(root_dir_) / rel_path;
+#ifdef _WIN32
+    auto handle = acquire_handle(rel_path);
+    if (!handle) return false;
+    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(handle->raw_handle));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(wh, &info)) return false;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    uint64_t sz = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) |
+                  static_cast<uint64_t>(info.nFileSizeLow);
+    if (sz == 0) return false;
+    out->host_path = p.string();
+    out->byte_offset = 0;
+    out->byte_length = sz;
+    out->file_seal = (static_cast<uint64_t>(info.dwVolumeSerialNumber) << 32) ^
+                     ((static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+                      static_cast<uint64_t>(info.nFileIndexLow));
+    out->mtime_ns = ((static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                     static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime)) * 100ULL;
+    return true;
+#else
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    out->host_path = p.string();
+    out->byte_offset = 0;
+    out->byte_length = static_cast<uint64_t>(st.st_size);
+    out->file_seal = (static_cast<uint64_t>(st.st_dev) << 32) ^ static_cast<uint64_t>(st.st_ino);
+#ifdef __APPLE__
+    out->mtime_ns = static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ULL +
+                    static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+#else
+    out->mtime_ns = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
+                    static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#endif
+    return true;
+#endif
+}
+
+bool HostDirReadonlySource::advise_read(const std::string &rel_path,
+                                        uint64_t offset,
+                                        size_t len,
+                                        uint32_t /*flags*/) const {
+    if (len == 0) return false;
+    auto handle = acquire_handle(rel_path);
+    if (!handle) return false;
+#ifdef __linux__
+    return ::posix_fadvise(static_cast<int>(handle->raw_handle),
+                           static_cast<off_t>(offset),
+                           static_cast<off_t>(len),
+                           POSIX_FADV_WILLNEED) == 0;
+#else
+    (void)offset;
+    return true;
+#endif
+}
+
+bool HostDirReadonlySource::supports_zero_copy_sendfile() const {
+#if defined(__linux__) || defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool HostDirReadonlySource::sendfile_to_socket(const std::string &rel_path,
+                                               uint64_t offset,
+                                               size_t len,
+                                               int64_t client_sock,
+                                               const uint8_t *hdr,
+                                               size_t hdr_len) const {
+    auto handle = acquire_handle(rel_path);
+    if (!handle) return false;
+#ifdef __linux__
+    // Send NetBIOS + SMB2 READ header with MSG_MORE so kernel coalesces with sendfile()
+    size_t hsent = 0;
+    while (hsent < hdr_len) {
+        int sflags = MSG_NOSIGNAL;
+        if (len > 0) sflags |= MSG_MORE;
+        ssize_t n = ::send(static_cast<int>(client_sock), hdr + hsent, hdr_len - hsent, sflags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        hsent += static_cast<size_t>(n);
+    }
+    off_t sf_off = static_cast<off_t>(offset);
+    size_t rem = len;
+    int fd = static_cast<int>(handle->raw_handle);
+    int sfd = static_cast<int>(client_sock);
+    while (rem > 0) {
+        ssize_t n = ::sendfile(sfd, fd, &sf_off, rem);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        rem -= static_cast<size_t>(n);
+    }
+    return true;
+#elif defined(_WIN32)
+    SOCKET ws = static_cast<SOCKET>(client_sock);
+    static std::atomic<LPFN_TRANSMITFILE> cached_tx{nullptr};
+    LPFN_TRANSMITFILE fn_tx = cached_tx.load(std::memory_order_acquire);
+    if (!fn_tx) {
+        GUID guid = WSAID_TRANSMITFILE;
+        DWORD bytes_ret = 0;
+        if (::WSAIoctl(ws, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
+                       &fn_tx, sizeof(fn_tx), &bytes_ret, nullptr, nullptr) == 0 && fn_tx) {
+            cached_tx.store(fn_tx, std::memory_order_release);
+        }
+    }
+    if (!fn_tx || len > 0x7FFFFFFEu) return false;
+    std::lock_guard<std::mutex> iolk(handle->io_mu);
+    HANDLE wh = reinterpret_cast<HANDLE>(static_cast<intptr_t>(handle->raw_handle));
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!::SetFilePointerEx(wh, li, nullptr, FILE_BEGIN)) return false;
+    TRANSMIT_FILE_BUFFERS tfb{};
+    tfb.Head = const_cast<uint8_t *>(hdr);
+    tfb.HeadLength = static_cast<DWORD>(hdr_len);
+    return fn_tx(ws, wh, static_cast<DWORD>(len), 0, nullptr, &tfb, 0) != FALSE;
+#else
+    (void)offset;
+    (void)len;
+    (void)client_sock;
+    (void)hdr;
+    (void)hdr_len;
+    return false;
+#endif
+}
+
 // ---- ShmPortalRegion RAII ----
 
 Smb3LoopbackServer::ShmPortalRegion::~ShmPortalRegion() {
+#ifdef _WIN32
+    if (mapped_ptr) {
+        ::UnmapViewOfFile(mapped_ptr);
+        mapped_ptr = nullptr;
+    }
+    if (os_handle >= 0) {
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<intptr_t>(os_handle));
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        os_handle = -1;
+    }
+#else
+    if (mapped_ptr && mapped_ptr != MAP_FAILED && total_size > 0) {
+        ::munmap(mapped_ptr, static_cast<size_t>(total_size));
+        mapped_ptr = nullptr;
+    }
+    if (os_handle >= 0) {
+        ::close(static_cast<int>(os_handle));
+        os_handle = -1;
+    }
+    if (!shm_name.empty()) {
+        ::shm_unlink(shm_name.c_str());
+    }
+#endif
+}
+
+Smb3LoopbackServer::ShmRingRegion::~ShmRingRegion() {
+    stop_flag.store(true, std::memory_order_release);
+    if (worker.joinable()) {
+        worker.join();
+    }
 #ifdef _WIN32
     if (mapped_ptr) {
         ::UnmapViewOfFile(mapped_ptr);
@@ -701,6 +879,7 @@ bool Smb3LoopbackServer::start() {
 
 void Smb3LoopbackServer::stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        stop_shm_rings();
         clear_shm_portals();
         return;
     }
@@ -723,6 +902,7 @@ void Smb3LoopbackServer::stop() {
     for (auto &t : threads) {
         if (t.joinable()) t.join();
     }
+    stop_shm_rings();
     clear_shm_portals();
 }
 
@@ -735,6 +915,26 @@ void Smb3LoopbackServer::clear_shm_portals() {
     std::lock_guard<std::mutex> lk(portal_mu_);
     shm_portals_.clear();
     ++portal_generation_;
+}
+
+void Smb3LoopbackServer::stop_shm_rings() {
+    std::vector<std::unique_ptr<ShmRingRegion>> rings;
+    {
+        std::lock_guard<std::mutex> lk(portal_mu_);
+        rings.swap(shm_rings_);
+    }
+    for (auto &r : rings) {
+        if (!r) continue;
+        r->stop_flag.store(true, std::memory_order_release);
+        if (r->mapped_ptr) {
+            auto *hdr = reinterpret_cast<ShmRingHeader *>(r->mapped_ptr);
+            hdr->flags |= 1u;
+        }
+        if (r->worker.joinable()) {
+            r->worker.join();
+        }
+    }
+    // Destruction of `rings` unmaps and unlinks each SHM object safely after worker join.
 }
 
 void Smb3LoopbackServer::rollback_cow() {
@@ -755,6 +955,10 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
     s.leases_granted = leases_granted_.load(std::memory_order_relaxed);
     s.reflink_bytes_cloned = reflink_bytes_cloned_.load(std::memory_order_relaxed);
     s.portal_grants = portal_grants_.load(std::memory_order_relaxed);
+    s.direct_portal_grants = direct_portal_grants_.load(std::memory_order_relaxed);
+    s.zero_copy_wire_bytes = zero_copy_wire_bytes_.load(std::memory_order_relaxed);
+    s.shm_ring_ops_served = shm_ring_ops_served_.load(std::memory_order_relaxed);
+    s.prefetch_hints_accepted = prefetch_hints_accepted_.load(std::memory_order_relaxed);
     s.bytes_read = bytes_read_.load(std::memory_order_relaxed);
     s.bytes_written = bytes_written_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(state_mu_);
@@ -767,19 +971,58 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
 std::string Smb3LoopbackServer::build_virtual_portal_manifest() const {
     return "protocol=plyfs-smb3-portal/1\n"
            "ioctl_query_portal=0x0009C003\n"
+           "ioctl_open_ring=0x0009C004\n"
+           "ioctl_prefetch_hints=0x0009C005\n"
            "ioctl_cow_rollback=0x0009C001\n"
            "ioctl_query_stats=0x0009C002\n"
+           "direct_portal=1\n"
            "alignment=65536\n"
            "data_offset=65536\n"
            "multichannel=" + std::to_string(opts_.multichannel_count) + "\n";
 }
 
+bool Smb3LoopbackServer::is_cow_untouched(const std::string &rel_path) const {
+    if (rel_path.empty() || rel_path == ".plyfs" || rel_path == ".plyfs/portal") return false;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cow_files_.find(rel_path) == cow_files_.end() &&
+           cow_whiteouts_.find(rel_path) == cow_whiteouts_.end();
+}
+
 uint32_t Smb3LoopbackServer::publish_shm_portal(const std::string &rel_path,
+                                                uint32_t req_flags,
                                                 std::vector<uint8_t> *descriptor_out) {
     if (!opts_.enable_shm_portal || !descriptor_out) return kStatusNotSupported;
     Smb3EntryMeta meta{};
     if (!merged_stat(rel_path, &meta) || meta.is_dir) return kStatusObjectNameNotFound;
     if (meta.size > opts_.max_portal_bytes) return kStatusDiskFull;
+
+    // Tech 1: Zero-Copy Direct Backing Portal (PLYDIR01) when caller opts in and file is RO & untouched
+    if ((req_flags & kPortalReqDirectBacking) != 0 && source_ && is_cow_untouched(rel_path)) {
+        Smb3DirectBacking db{};
+        if (source_->resolve_direct_backing(rel_path, &db) &&
+            db.byte_length > 0 && db.byte_length <= opts_.max_portal_bytes &&
+            !db.host_path.empty()) {
+            uint64_t gen = 1;
+            {
+                std::lock_guard<std::mutex> plk(portal_mu_);
+                gen = portal_generation_;
+            }
+            descriptor_out->assign(56u + db.host_path.size(), 0);
+            std::memcpy(descriptor_out->data(), kDirectPortalMagic, 8);
+            wr32(*descriptor_out, 8, kSmb3PortalVersion);
+            wr32(*descriptor_out, 12, kSmb3PortalAlignment);
+            wr64(*descriptor_out, 16, db.byte_offset);
+            wr64(*descriptor_out, 24, db.byte_length);
+            wr64(*descriptor_out, 32, gen);
+            wr64(*descriptor_out, 40, db.file_seal);
+            wr32(*descriptor_out, 48, kPortalReqDirectBacking);
+            wr32(*descriptor_out, 52, static_cast<uint32_t>(db.host_path.size()));
+            std::memcpy(descriptor_out->data() + 56u, db.host_path.data(), db.host_path.size());
+            direct_portal_grants_.fetch_add(1, std::memory_order_relaxed);
+            portal_grants_.fetch_add(1, std::memory_order_relaxed);
+            return kStatusSuccess;
+        }
+    }
 
     auto encode_desc = [&](const ShmPortalRegion &reg) {
         descriptor_out->assign(44u + reg.shm_name.size(), 0);
@@ -877,6 +1120,214 @@ uint32_t Smb3LoopbackServer::publish_shm_portal(const std::string &rel_path,
     return kStatusSuccess;
 }
 
+uint32_t Smb3LoopbackServer::open_shm_ring(std::vector<uint8_t> *descriptor_out) {
+    if (!opts_.enable_shm_portal || !descriptor_out) return kStatusNotSupported;
+    std::lock_guard<std::mutex> plk(portal_mu_);
+    if (shm_rings_.size() >= opts_.max_shm_rings) return kStatusDiskFull;
+
+    uint32_t entries = opts_.shm_ring_entries;
+    if (entries < 16u) entries = 16u;
+    if (entries > 256u) entries = 256u;
+    // Round down to power of two
+    uint32_t pow2 = 16u;
+    while ((pow2 << 1) <= entries) pow2 <<= 1;
+    entries = pow2;
+
+    uint64_t arena_cap = std::max<uint64_t>(opts_.shm_ring_arena_bytes, 256ULL * 1024ULL);
+    arena_cap = (arena_cap + 65535ULL) & ~65535ULL;
+    uint64_t total_size = kSmb3RingDataOffset + arena_cap;
+
+    auto reg = std::make_unique<ShmRingRegion>();
+    reg->total_size = total_size;
+    reg->generation = portal_generation_;
+    reg->entries = entries;
+    reg->data_capacity = arena_cap;
+    uint64_t seq = next_portal_seq_++;
+
+#ifdef _WIN32
+    reg->shm_name = "Local\\plyfs_smb3_r_" + std::to_string(current_pid()) + "_" + std::to_string(seq);
+    std::wstring wname(reg->shm_name.begin(), reg->shm_name.end());
+    DWORD hi = static_cast<DWORD>(total_size >> 32);
+    DWORD lo = static_cast<DWORD>(total_size & 0xFFFFFFFFULL);
+    HANDLE hmap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, wname.c_str());
+    if (!hmap) return kStatusAccessDenied;
+    void *ptr = ::MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(total_size));
+    if (!ptr) {
+        ::CloseHandle(hmap);
+        return kStatusAccessDenied;
+    }
+    reg->os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(hmap));
+    reg->mapped_ptr = ptr;
+#else
+    reg->shm_name = "/plyfs_smb3_r_" + std::to_string(current_pid()) + "_" + std::to_string(seq);
+    ::shm_unlink(reg->shm_name.c_str());
+    int fd = ::shm_open(reg->shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return kStatusAccessDenied;
+    if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+        ::close(fd);
+        ::shm_unlink(reg->shm_name.c_str());
+        return kStatusDiskFull;
+    }
+    void *ptr = ::mmap(nullptr, static_cast<size_t>(total_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        ::close(fd);
+        ::shm_unlink(reg->shm_name.c_str());
+        return kStatusAccessDenied;
+    }
+    reg->os_handle = static_cast<int64_t>(fd);
+    reg->mapped_ptr = ptr;
+#endif
+
+    auto *hdr = new (reg->mapped_ptr) ShmRingHeader();
+    std::memcpy(hdr->magic, kRingMagic, 8);
+    hdr->version = kSmb3RingVersion;
+    hdr->ring_entries = entries;
+    hdr->generation = reg->generation;
+    hdr->data_offset = kSmb3RingDataOffset;
+    hdr->data_capacity = arena_cap;
+    hdr->flags = 0;
+    hdr->reserved0 = 0;
+    hdr->sq_head.store(0, std::memory_order_relaxed);
+    hdr->sq_tail.store(0, std::memory_order_relaxed);
+    hdr->cq_head.store(0, std::memory_order_relaxed);
+    hdr->cq_tail.store(0, std::memory_order_relaxed);
+    hdr->srv_sleeping.store(0, std::memory_order_relaxed);
+    hdr->sq_doorbell.store(0, std::memory_order_relaxed);
+    hdr->last_active_ns.store(0, std::memory_order_relaxed);
+
+    descriptor_out->assign(44u + reg->shm_name.size(), 0);
+    std::memcpy(descriptor_out->data(), kRingMagic, 8);
+    wr32(*descriptor_out, 8, kSmb3RingVersion);
+    wr32(*descriptor_out, 12, entries);
+    wr64(*descriptor_out, 16, kSmb3RingDataOffset);
+    wr64(*descriptor_out, 24, arena_cap);
+    wr64(*descriptor_out, 32, reg->generation);
+    wr32(*descriptor_out, 40, static_cast<uint32_t>(reg->shm_name.size()));
+    std::memcpy(descriptor_out->data() + 44u, reg->shm_name.data(), reg->shm_name.size());
+
+    ShmRingRegion *raw_reg = reg.get();
+    reg->worker = std::thread(&Smb3LoopbackServer::ring_worker_loop, this, raw_reg);
+    shm_rings_.push_back(std::move(reg));
+    return kStatusSuccess;
+}
+
+void Smb3LoopbackServer::ring_worker_loop(ShmRingRegion *reg) {
+    auto *base = static_cast<uint8_t *>(reg->mapped_ptr);
+    auto *hdr = reinterpret_cast<ShmRingHeader *>(base);
+    const uint32_t mask = reg->entries - 1u;
+    auto *sqes = reinterpret_cast<ShmRingSqe *>(base + kSmb3RingSqOffset);
+    auto *cqes = reinterpret_cast<ShmRingCqe *>(base + kSmb3RingSqOffset + static_cast<size_t>(reg->entries) * sizeof(ShmRingSqe));
+    uint8_t *arena = base + kSmb3RingDataOffset;
+
+    uint32_t idle_spins = 0;
+    while (!reg->stop_flag.load(std::memory_order_acquire) &&
+           !stop_requested_.load(std::memory_order_acquire)) {
+        uint32_t h = hdr->sq_head.load(std::memory_order_relaxed);
+        uint32_t t = hdr->sq_tail.load(std::memory_order_acquire);
+        if (h == t) {
+            if (idle_spins < 4000u) {
+                ++idle_spins;
+                cpu_relax();
+                continue;
+            }
+            hdr->srv_sleeping.store(1u, std::memory_order_seq_cst);
+            if (hdr->sq_tail.load(std::memory_order_seq_cst) == h &&
+                !reg->stop_flag.load(std::memory_order_acquire) &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            hdr->srv_sleeping.store(0u, std::memory_order_release);
+            idle_spins = 0;
+            continue;
+        }
+        idle_spins = 0;
+
+        ShmRingSqe sqe = sqes[h & mask];
+        ShmRingCqe cqe{};
+        cqe.user_data = sqe.user_data;
+        cqe.status = kStatusSuccess;
+        cqe.generation = static_cast<uint32_t>(reg->generation & 0xFFFFFFFFULL);
+
+        auto extract_path = [&](std::string *rel_out) -> bool {
+            if (sqe.path_len == 0) {
+                rel_out->clear();
+                return true;
+            }
+            if (static_cast<uint64_t>(sqe.shm_path_off) + sqe.path_len > reg->data_capacity) {
+                return false;
+            }
+            std::string raw(reinterpret_cast<const char *>(arena + sqe.shm_path_off), sqe.path_len);
+            return normalize_rel_path(raw, rel_out);
+        };
+
+        switch (sqe.opcode) {
+        case kRingOpPing:
+            cqe.status = kStatusSuccess;
+            break;
+        case kRingOpStat: {
+            std::string rel;
+            Smb3EntryMeta meta{};
+            if (!extract_path(&rel)) {
+                cqe.status = kStatusObjectNameInvalid;
+            } else if (!merged_stat(rel, &meta)) {
+                cqe.status = kStatusObjectNameNotFound;
+            } else {
+                cqe.file_size = meta.size;
+                cqe.attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
+            }
+            break;
+        }
+        case kRingOpReadIntoShm: {
+            std::string rel;
+            if (!extract_path(&rel)) {
+                cqe.status = kStatusObjectNameInvalid;
+            } else if (sqe.shm_data_off > reg->data_capacity ||
+                       sqe.length > reg->data_capacity - sqe.shm_data_off) {
+                cqe.status = kStatusInvalidParameter;
+            } else {
+                int64_t n = merged_read_at(rel, sqe.file_offset, arena + sqe.shm_data_off, sqe.length);
+                if (n < 0) {
+                    cqe.status = kStatusObjectNameNotFound;
+                } else {
+                    cqe.bytes_xfer = static_cast<uint32_t>(n);
+                    bytes_read_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                }
+            }
+            break;
+        }
+        case kRingOpCowWrite: {
+            std::string rel;
+            if (!extract_path(&rel)) {
+                cqe.status = kStatusObjectNameInvalid;
+            } else if (sqe.shm_data_off > reg->data_capacity ||
+                       sqe.length > reg->data_capacity - sqe.shm_data_off) {
+                cqe.status = kStatusInvalidParameter;
+            } else {
+                cqe.status = cow_write_at(rel, sqe.file_offset, arena + sqe.shm_data_off, sqe.length);
+                if (cqe.status == kStatusSuccess) {
+                    cqe.bytes_xfer = sqe.length;
+                    bytes_written_.fetch_add(sqe.length, std::memory_order_relaxed);
+                }
+            }
+            break;
+        }
+        case kRingOpCowRollback:
+            rollback_cow();
+            cqe.status = kStatusSuccess;
+            break;
+        default:
+            cqe.status = kStatusNotSupported;
+            break;
+        }
+
+        uint32_t ct = hdr->cq_tail.load(std::memory_order_relaxed);
+        cqes[ct & mask] = cqe;
+        hdr->sq_head.store(h + 1u, std::memory_order_release);
+        hdr->cq_tail.store(ct + 1u, std::memory_order_release);
+        shm_ring_ops_served_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void Smb3LoopbackServer::accept_loop() {
     while (!stop_requested_.load(std::memory_order_acquire)) {
         struct sockaddr_in peer{};
@@ -915,18 +1366,28 @@ void Smb3LoopbackServer::handle_client(int64_t client_sock) {
         if (!recv_all(client_sock, req_buf.data(), frame_len)) break;
 
         wire_reply.resize(4);
+        ZeroCopyReadSpan zc{};
         if (!dispatch_smb2_frame(req_buf.data(), req_buf.size(), &wire_reply,
-                                 &conn_session_id, &conn_tree_id)) {
+                                 &conn_session_id, &conn_tree_id, &zc)) {
             break;
         }
 
-        uint32_t rlen = static_cast<uint32_t>(wire_reply.size() - 4u);
+        uint32_t rlen = static_cast<uint32_t>(wire_reply.size() - 4u) + (zc.active ? zc.length : 0u);
         wire_reply[0] = 0x00;
         wire_reply[1] = static_cast<uint8_t>((rlen >> 16) & 0xFFu);
         wire_reply[2] = static_cast<uint8_t>((rlen >> 8) & 0xFFu);
         wire_reply[3] = static_cast<uint8_t>(rlen & 0xFFu);
-        if (!send_all(client_sock, wire_reply.data(), wire_reply.size())) {
-            break;
+
+        if (zc.active) {
+            if (!source_->sendfile_to_socket(zc.rel_path, zc.offset, zc.length,
+                                             client_sock, wire_reply.data(), wire_reply.size())) {
+                break;  // Prevent stream desync if zero-copy send fails mid-frame
+            }
+            zero_copy_wire_bytes_.fetch_add(zc.length, std::memory_order_relaxed);
+        } else {
+            if (!send_all(client_sock, wire_reply.data(), wire_reply.size())) {
+                break;
+            }
         }
     }
     close_sock(client_sock);
@@ -1203,7 +1664,8 @@ bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
                                              size_t req_len,
                                              std::vector<uint8_t> *reply,
                                              uint64_t *conn_session_id,
-                                             uint32_t *conn_tree_id) {
+                                             uint32_t *conn_tree_id,
+                                             ZeroCopyReadSpan *zc_out) {
     if (!req_data || req_len < kSmb2HeaderSize || std::memcmp(req_data, kSmb2Magic, 4) != 0) {
         return false;
     }
@@ -1224,9 +1686,10 @@ bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
         if (pdu_len < kSmb2HeaderSize || off + pdu_len > req_len) return false;
 
         bool is_related = (pdu_count > 0) && ((rd32(pdu + 16) & kFlagRelatedOperations) != 0);
+        bool is_tail = (next_cmd == 0);
         sub_reply.clear();
-        if (!dispatch_single_pdu(pdu, pdu_len, is_related, &sub_reply,
-                                 conn_session_id, conn_tree_id, &cstate)) {
+        if (!dispatch_single_pdu(pdu, pdu_len, is_related, is_tail, &sub_reply,
+                                 conn_session_id, conn_tree_id, &cstate, zc_out)) {
             return false;
         }
 
@@ -1256,10 +1719,12 @@ bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
 bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                                              size_t pdu_len,
                                              bool is_related,
+                                             bool is_tail_pdu,
                                              std::vector<uint8_t> *reply,
                                              uint64_t *conn_session_id,
                                              uint32_t *conn_tree_id,
-                                             CompoundState *cstate) {
+                                             CompoundState *cstate,
+                                             ZeroCopyReadSpan *zc_out) {
     requests_served_.fetch_add(1, std::memory_order_relaxed);
 
     const uint16_t cmd = rd16(pdu + 12);
@@ -1539,14 +2004,62 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         uint32_t length = rd32(body + 4);
         uint64_t offset = rd64(body + 8);
         uint64_t fid = resolve_fid(rd64(body + 16));
+        uint32_t capped = std::min(length, opts_.max_io_bytes);
+
         std::string rel;
+        bool trigger_prefetch = false;
+        uint64_t pf_off = 0;
+        size_t pf_len = 0;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
             if (it == handles_.end()) return fail(kStatusFileClosed);
             rel = it->second.rel_path;
+            if (opts_.enable_auto_prefetch && capped > 0 &&
+                cow_files_.find(rel) == cow_files_.end() && rel != ".plyfs/portal") {
+                if (offset == it->second.seq_expected_off) {
+                    ++it->second.seq_streak;
+                } else {
+                    it->second.seq_streak = 1;
+                }
+                it->second.seq_expected_off = offset + capped;
+                if (it->second.seq_streak >= 3u && it->second.seq_expected_off >= it->second.seq_prefetched_end) {
+                    pf_off = it->second.seq_expected_off;
+                    pf_len = std::min<size_t>(static_cast<size_t>(capped) * 2u, opts_.max_io_bytes);
+                    it->second.seq_prefetched_end = pf_off + pf_len;
+                    trigger_prefetch = true;
+                }
+            }
         }
-        uint32_t capped = std::min(length, opts_.max_io_bytes);
+        if (trigger_prefetch && source_) {
+            source_->advise_read(rel, pf_off, pf_len, 0u);
+        }
+
+        // Tech 2: Kernel zero-copy sendfile() / TransmitFile() on large tail-of-chain RO reads
+        if (opts_.enable_zero_copy_wire && is_tail_pdu && zc_out &&
+            capped >= opts_.zero_copy_wire_threshold && source_ &&
+            source_->supports_zero_copy_sendfile() && is_cow_untouched(rel)) {
+            Smb3EntryMeta meta{};
+            if (source_->stat_entry(rel, &meta) && !meta.is_dir) {
+                if (offset >= meta.size) return fail(kStatusEndOfFile);
+                uint32_t actual = static_cast<uint32_t>(
+                    std::min<uint64_t>(capped, meta.size - offset));
+                init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
+                                       credit_grant, is_related);
+                size_t base = reply->size();
+                reply->resize(base + 16u, 0);
+                wr16(*reply, base + 0, 17);
+                (*reply)[base + 2] = static_cast<uint8_t>(kSmb2HeaderSize + 16);
+                wr32(*reply, base + 4, actual);
+                zc_out->active = true;
+                zc_out->rel_path = std::move(rel);
+                zc_out->offset = offset;
+                zc_out->length = actual;
+                bytes_read_.fetch_add(actual, std::memory_order_relaxed);
+                cstate->last_status = kStatusSuccess;
+                return true;
+            }
+        }
 
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
                                credit_grant, is_related);
@@ -1667,8 +2180,50 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 if (it == handles_.end()) return fail(kStatusFileClosed);
                 rel = it->second.rel_path;
             }
-            uint32_t st = publish_shm_portal(rel, &out_payload);
+            uint32_t req_flags = (in_len >= 4u) ? rd32(pdu + in_off) : 0u;
+            uint32_t st = publish_shm_portal(rel, req_flags, &out_payload);
             if (st != kStatusSuccess) return fail(st);
+        } else if (ctl_code == kFsctlPlyfsOpenRing) {
+            uint32_t st = open_shm_ring(&out_payload);
+            if (st != kStatusSuccess) return fail(st);
+        } else if (ctl_code == kFsctlPlyfsPrefetchHints) {
+            if (in_len < 8u) return fail(kStatusInvalidParameter);
+            uint32_t count = rd32(pdu + in_off);
+            if (count > 64u || in_len < 8u + static_cast<size_t>(count) * 16u) {
+                return fail(kStatusInvalidParameter);
+            }
+            std::string rel;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                auto it = handles_.find(fid);
+                if (it == handles_.end()) return fail(kStatusFileClosed);
+                rel = it->second.rel_path;
+            }
+            uint32_t accepted = 0;
+            uint64_t bytes_hinted = 0;
+            if (source_ && is_cow_untouched(rel)) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint8_t *hp = pdu + in_off + 8u + static_cast<size_t>(i) * 16u;
+                    uint64_t hoff = rd64(hp + 0);
+                    uint32_t hlen = std::min(rd32(hp + 8), opts_.max_io_bytes);
+                    uint32_t hflg = rd32(hp + 12);
+                    if (hlen > 0 && source_->advise_read(rel, hoff, hlen, hflg)) {
+                        ++accepted;
+                        bytes_hinted += hlen;
+                    }
+                }
+            }
+            prefetch_hints_accepted_.fetch_add(accepted, std::memory_order_relaxed);
+            out_payload.assign(16, 0);
+            wr32(out_payload, 0, accepted);
+#ifdef __linux__
+            wr32(out_payload, 4, accepted > 0 ? 1u : 0u);
+#elif defined(_WIN32)
+            wr32(out_payload, 4, accepted > 0 ? 2u : 0u);
+#else
+            wr32(out_payload, 4, 0u);
+#endif
+            wr64(out_payload, 8, bytes_hinted);
         } else {
             return fail(kStatusNotSupported);
         }
