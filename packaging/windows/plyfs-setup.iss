@@ -2273,6 +2273,64 @@ begin
     Log('Upgrade rollback restore failed (robocopy exit=' + IntToStr(ResultCode) + ')');
 end;
 
+procedure MergeThirdPartyPluginManifest(const BinDir, BackupDir: string);
+var
+  OldPath, NewPath, PlugDir, Line, DllName, LowerKey, OutText: string;
+  OldLines, NewLines: TArrayOfString;
+  I, J, TabPos, AddedCount: Integer;
+  Found: Boolean;
+begin
+  if (BackupDir = '') or (not DirExists(BackupDir)) then
+    Exit;
+  PlugDir := BinDir + '\plugins';
+  OldPath := BackupDir + '\plugins\plugins.manifest';
+  NewPath := PlugDir + '\plugins.manifest';
+  if (not FileExists(OldPath)) or (not FileExists(NewPath)) then
+    Exit;
+  if (not LoadStringsFromFile(OldPath, OldLines)) or (not LoadStringsFromFile(NewPath, NewLines)) then
+    Exit;
+  if (GetArrayLength(OldLines) < 2) or (GetArrayLength(NewLines) < 1) then
+    Exit;
+  if Trim(OldLines[0]) <> 'unionfs-plugin-manifest-v1' then
+    Exit;
+  if Trim(NewLines[0]) <> 'unionfs-plugin-manifest-v1' then
+    Exit;
+
+  AddedCount := 0;
+  for I := 1 to GetArrayLength(OldLines) - 1 do begin
+    Line := Trim(OldLines[I]);
+    if Line = '' then
+      Continue;
+    TabPos := Pos(#9, Line);
+    if TabPos <= 1 then
+      Continue;
+    DllName := Copy(Line, 1, TabPos - 1);
+    LowerKey := Lowercase(DllName) + #9;
+    Found := False;
+    for J := 1 to GetArrayLength(NewLines) - 1 do begin
+      if Pos(LowerKey, Lowercase(Trim(NewLines[J]))) = 1 then begin
+        Found := True;
+        Break;
+      end;
+    end;
+    if (not Found) and FileExists(PlugDir + '\' + DllName) then begin
+      SetArrayLength(NewLines, GetArrayLength(NewLines) + 1);
+      NewLines[GetArrayLength(NewLines) - 1] := Line;
+      AddedCount := AddedCount + 1;
+      Log('Preserved external plugin manifest entry across upgrade: ' + DllName);
+    end;
+  end;
+
+  if AddedCount > 0 then begin
+    OutText := '';
+    for I := 0 to GetArrayLength(NewLines) - 1 do begin
+      if Trim(NewLines[I]) <> '' then
+        OutText := OutText + Trim(NewLines[I]) + #10;
+    end;
+    SaveStringToFile(NewPath, OutText, False);
+  end;
+end;
+
 procedure EnsureSystemAutoUpdateConfig();
 var
   ProgDataDir, SysCfgPath: string;
@@ -2412,6 +2470,9 @@ begin
       SW_HIDE,
       False);
   end;
+
+  if GUpgradeBackupCreated then
+    MergeThirdPartyPluginManifest(BinDir, GUpgradeBackupDir);
 
   if IsAdminInstallMode and WizardIsTaskSelected('installservice') then begin
     WizardForm.StatusLabel.Caption := CustomMessage('StepVerifySvcRoot');

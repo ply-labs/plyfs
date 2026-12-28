@@ -174,6 +174,55 @@ int main() {
               "reloaded system config matches all applied fields");
     }
 
+    // 4. Update check JSON parser & runtime summary probe
+    {
+        UpdateCheckResult r1;
+        const std::string j_up =
+            "warning: something\n"
+            "{\"ok\":true,\"command\":\"update\",\"decision\":\"up_to_date\","
+            "\"current_version\":\"0.5.8\",\"latest_version\":\"0.5.8\","
+            "\"verified_key_id\":\"release-2026\",\"requires_driver_upgrade\":false,"
+            "\"release_notes_url\":\"https://github.com/plyfs/plyfs/releases/tag/v0.5.8\"}\n";
+        check(parse_update_check_json(j_up, &r1) &&
+              r1.ok && r1.decision == "up_to_date" &&
+              r1.current_version == "0.5.8" &&
+              r1.verified_key_id == "release-2026" &&
+              !r1.requires_driver_upgrade,
+              "parse_update_check_json handles up_to_date with leading warning");
+
+        UpdateCheckResult r2;
+        const std::string j_avail =
+            "{\"ok\":true,\"command\":\"update\",\"decision\":\"update_available\","
+            "\"current_version\":\"0.5.8\",\"latest_version\":\"0.5.9\","
+            "\"verified_key_id\":\"release-2026\",\"requires_driver_upgrade\":true,"
+            "\"release_notes_url\":\"https://github.com/plyfs/plyfs/releases/tag/v0.5.9\"}";
+        check(parse_update_check_json(j_avail, &r2) &&
+              r2.ok && r2.decision == "update_available" &&
+              r2.latest_version == "0.5.9" &&
+              r2.requires_driver_upgrade &&
+              r2.release_notes_url == "https://github.com/plyfs/plyfs/releases/tag/v0.5.9",
+              "parse_update_check_json parses update_available and driver flag");
+
+        UpdateCheckResult r3;
+        const std::string j_rej =
+            "{\"ok\":false,\"command\":\"update\",\"decision\":\"rejected\","
+            "\"reason\":\"signature mismatch\"}";
+        check(parse_update_check_json(j_rej, &r3) &&
+              !r3.ok && r3.decision == "rejected" && r3.reason == "signature mismatch",
+              "parse_update_check_json parses rejected decision and reason");
+
+        const fs::path fake_root = tmp / "fake-install";
+        const fs::path fake_bin = fake_root / "bin";
+        fs::create_directories(fake_bin, ec);
+        {
+            std::ofstream mf(fake_root / "install-meta.json");
+            mf << "{\"schema_version\":1,\"elevated_updater_registered\":true}\n";
+        }
+        const auto rt = probe_settings_runtime_summary(fake_bin.wstring());
+        check(rt.autoupdate_task_registered,
+              "probe_settings_runtime_summary detects elevated_updater_registered from install-meta.json");
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("==== Summary: %d passed, %d failed ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
