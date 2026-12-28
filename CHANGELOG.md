@@ -4,6 +4,20 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-27
+
+### Added
+- **Unified `plyfs-svc` Privileged Broker & Extension Host (#67, #68, #69)**:
+  - Introduced the `PLYBRK01` privileged broker core, Windows ACL-hardened named pipe transport, `plyfs-svc` Windows SCM host, and C11 dynamic broker extension ABI (`plyfs_broker_ext_abi.h`).
+  - Added opt-in extension load policy (`extensions.conf` auto-discovery) with FIPS 180-4 SHA-256 binary pinning and fail-closed verification.
+  - Enrolled `plyfs-svc.exe` into the Windows MIT & Full-GPL release bundles, Inno Setup service-aware upgrade lifecycle (preserving `{app}\brokers\extensions.conf` and user extension DLLs across upgrades), and Ed25519-signed zero-UAC auto-update manifests.
+- **Cross-Platform Auto Frontend Router, Loopback SMB3 Turbo & Privileged Mount Delegation (#63, #64, #65, #66)**:
+  - Added cross-platform `--probe` frontend capability router, O_DIRECT `io_uring` CAS prefetch, FUSE passthrough, 64 KiB Merkle slab snapshots, and Loopback SMB3 Turbo (compounding, leases, `sendfile`/`TransmitFile`, SHM portal & lock-free ring).
+  - Added Windows drive/directory mount planner and `PLYMNT01` privileged mount delegation service.
+- **FUSE3 Multi-Mount Daemon & `plyfs-env` Enhancements (#60, #61, #62)**:
+  - Added single-process multi-mount FUSE3 daemon mode with thread caps, 1+N control-socket folding, and cache-coherent TTL/splice support.
+  - Upgraded `plyfs-env` with default `zstd` level 3 compression, active-build guard, and `prune-inc`.
+
 ## [0.5.7] - 2026-12-23
 
 ### Added
