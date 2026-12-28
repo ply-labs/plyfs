@@ -43,9 +43,43 @@ public:
         ++unmount_calls;
         return true;
     }
+    bool add_portproxy(const std::string& listen_ip, uint16_t listen_port,
+                       const std::string& /*connect_ip*/, uint16_t /*connect_port*/,
+                       std::string& out_err) override {
+        const std::string k = listen_ip + ":" + std::to_string(listen_port);
+        if (proxies.count(k)) { out_err = "proxy exists"; return false; }
+        proxies.insert(k);
+        ++proxy_add_calls;
+        return true;
+    }
+    bool delete_portproxy(const std::string& listen_ip, uint16_t listen_port,
+                          std::string& out_err) override {
+        const std::string k = listen_ip + ":" + std::to_string(listen_port);
+        if (!proxies.erase(k)) { out_err = "proxy missing"; return false; }
+        ++proxy_del_calls;
+        return true;
+    }
+    bool create_dir_symlink(const std::string& link_path, const std::string& /*target_unc*/,
+                            std::string& out_err) override {
+        if (symlinks.count(link_path)) { out_err = "symlink exists"; return false; }
+        symlinks.insert(link_path);
+        ++sym_add_calls;
+        return true;
+    }
+    bool remove_dir_symlink(const std::string& link_path, std::string& out_err) override {
+        if (!symlinks.erase(link_path)) { out_err = "symlink missing"; return false; }
+        ++sym_del_calls;
+        return true;
+    }
     std::set<std::string> mounted;
+    std::set<std::string> proxies;
+    std::set<std::string> symlinks;
     int mount_calls = 0;
     int unmount_calls = 0;
+    int proxy_add_calls = 0;
+    int proxy_del_calls = 0;
+    int sym_add_calls = 0;
+    int sym_del_calls = 0;
 };
 
 void test_wire_codec_and_validators() {
@@ -172,6 +206,48 @@ void test_sid_isolation_and_lease_watchdog() {
     auto r_echo = router.dispatch(user_b, echo_req);
     check(r_echo.ok && r_echo.fields["echo"] == "hello-broker" && r_echo.fields["sid"] == user_b.sid,
           "extension capability dispatched with verified caller SID");
+
+    // 6b. Portproxy & directory symlink delegation + PID-crash lease auto-reap
+    {
+        BrokerRequest pp_bad;
+        pp_bad.cap = "core.smb.portproxy_add";
+        pp_bad.fields = {{"listen_ip", "127.0.0.2"}, {"listen_port", "8080"},
+                         {"connect_ip", "127.0.0.1"}, {"connect_port", "14450"}};
+        auto r_pbad = router.dispatch(user_a, pp_bad);
+        check(!r_pbad.ok && r_pbad.code == "ERR_POLICY_DENIED", "portproxy non-445 listen_port denied");
+
+        BrokerRequest pp_ok = pp_bad;
+        pp_ok.fields["listen_port"] = "445";
+        pp_ok.lease_pid = 3001;
+        auto r_pok = router.dispatch(user_a, pp_ok);
+        check(r_pok.ok && smb->proxy_add_calls == 1 && smb->proxies.count("127.0.0.2:445") == 1,
+              "portproxy_add loopback:445 succeeded");
+
+        BrokerRequest sym_bad;
+        sym_bad.cap = "core.smb.symlink_create";
+        sym_bad.fields = {{"link_path", "C:\\Temp\\..\\evil"}, {"target_unc", "\\\\127.0.0.2\\plyfs"}};
+        auto r_sbad = router.dispatch(user_a, sym_bad);
+        check(!r_sbad.ok && r_sbad.code == "ERR_POLICY_DENIED", "symlink traversal link_path denied");
+
+        BrokerRequest sym_bad_unc;
+        sym_bad_unc.cap = "core.smb.symlink_create";
+        sym_bad_unc.fields = {{"link_path", "C:\\Temp\\plyfs_mnt"}, {"target_unc", "\\\\10.0.0.1\\share"}};
+        auto r_sbad2 = router.dispatch(user_a, sym_bad_unc);
+        check(!r_sbad2.ok && r_sbad2.code == "ERR_POLICY_DENIED", "symlink non-loopback target_unc denied");
+
+        BrokerRequest sym_ok;
+        sym_ok.cap = "core.smb.symlink_create";
+        sym_ok.lease_pid = 3001;
+        sym_ok.fields = {{"link_path", "C:\\Temp\\plyfs_mnt"}, {"target_unc", "\\\\127.0.0.2\\plyfs"}};
+        auto r_sok = router.dispatch(user_a, sym_ok);
+        check(r_sok.ok && smb->sym_add_calls == 1 && smb->symlinks.count("C:\\Temp\\plyfs_mnt") == 1,
+              "symlink_create succeeded");
+
+        // Crash of PID 3001 reaps BOTH portproxy and symlink leases automatically!
+        size_t reaped_smb = router.reap_dead_pid(3001);
+        check(reaped_smb == 2 && smb->proxies.empty() && smb->symlinks.empty(),
+              "PID crash auto-reaped both portproxy and symlink leases");
+    }
 
     // 7. Admin shutdown succeeds
     auto r_shut = router.dispatch(admin, shut);

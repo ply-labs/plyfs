@@ -14,6 +14,42 @@ BrokerResponse make_err(const std::string& code, const std::string& message) {
     return r;
 }
 
+bool is_safe_loopback_unc(const std::string& unc) {
+    // Strictly \127.x.y.z\<safe_share>
+    if (unc.size() < 12 || unc[0] != '\\' || unc[1] != '\\') return false;
+    const size_t sep = unc.find('\\', 2);
+    if (sep == std::string::npos || sep == 2 || sep + 1 >= unc.size()) return false;
+    if (unc.find('\\', sep + 1) != std::string::npos) return false;
+    const std::string host = unc.substr(2, sep - 2);
+    const std::string share = unc.substr(sep + 1);
+    return is_loopback_ipv4(host) && is_safe_share_name(share);
+}
+
+bool is_safe_windows_symlink_path(const std::string& path) {
+    // Strictly absolute Windows local path (e.g. C:\Users\...\mnt), non-root, no traversal or shell metachars.
+    if (path.size() < 4 || path.size() > 240) return false;
+    const char drv = path[0];
+    if (!((drv >= 'A' && drv <= 'Z') || (drv >= 'a' && drv <= 'z'))) return false;
+    if (path[1] != ':' || path[2] != '\\') return false;
+    for (unsigned char ch : path) {
+        if (ch < 0x20 || ch == '"' || ch == '\'' || ch == '&' || ch == '|' ||
+            ch == ';' || ch == '<' || ch == '>' || ch == '^' || ch == '`' ||
+            ch == '$' || ch == '*' || ch == '?' || ch == '/') {
+            return false;
+        }
+    }
+    if (path.find("..") != std::string::npos) return false;
+    // Reject bare drive root
+    bool has_non_sep = false;
+    for (size_t i = 3; i < path.size(); ++i) {
+        if (path[i] != '\\') {
+            has_non_sep = true;
+            break;
+        }
+    }
+    return has_non_sep;
+}
+
 }  // namespace
 
 BrokerRouter::BrokerRouter(std::shared_ptr<SmbMountOps> smb_ops)
@@ -38,6 +74,18 @@ BrokerRouter::BrokerRouter(std::shared_ptr<SmbMountOps> smb_ops)
     });
     register_capability("core.smb.unmount", [this](const CallerIdentity& c, const BrokerRequest& r) {
         return handle_smb_unmount(c, r);
+    });
+    register_capability("core.smb.portproxy_add", [this](const CallerIdentity& c, const BrokerRequest& r) {
+        return handle_smb_portproxy_add(c, r);
+    });
+    register_capability("core.smb.portproxy_del", [this](const CallerIdentity& c, const BrokerRequest& r) {
+        return handle_smb_portproxy_del(c, r);
+    });
+    register_capability("core.smb.symlink_create", [this](const CallerIdentity& c, const BrokerRequest& r) {
+        return handle_smb_symlink_create(c, r);
+    });
+    register_capability("core.smb.symlink_remove", [this](const CallerIdentity& c, const BrokerRequest& r) {
+        return handle_smb_symlink_remove(c, r);
     });
 }
 
@@ -291,6 +339,169 @@ BrokerResponse BrokerRouter::handle_smb_unmount(const CallerIdentity& caller, co
     BrokerResponse r;
     r.ok = true;
     r.fields["unmounted"] = drive_it->second;
+    return r;
+}
+
+BrokerResponse BrokerRouter::handle_smb_portproxy_add(const CallerIdentity& caller,
+                                                      const BrokerRequest& req) {
+    if (!smb_ops_) {
+        return make_err("ERR_UNAVAILABLE", "smb mount backend not configured");
+    }
+    auto lip_it = req.fields.find("listen_ip");
+    auto lport_it = req.fields.find("listen_port");
+    auto cip_it = req.fields.find("connect_ip");
+    auto cport_it = req.fields.find("connect_port");
+    if (lip_it == req.fields.end() || cip_it == req.fields.end() || cport_it == req.fields.end()) {
+        return make_err("ERR_INVALID_ARG", "required: listen_ip, connect_ip, connect_port");
+    }
+    if (!is_loopback_ipv4(lip_it->second) || !is_loopback_ipv4(cip_it->second)) {
+        denied_requests_.fetch_add(1, std::memory_order_relaxed);
+        return make_err("ERR_POLICY_DENIED", "portproxy IPs must be 127.0.0.0/8 loopback");
+    }
+    const unsigned long lport = (lport_it != req.fields.end())
+        ? std::strtoul(lport_it->second.c_str(), nullptr, 10)
+        : 445UL;
+    if (lport != 445UL) {
+        denied_requests_.fetch_add(1, std::memory_order_relaxed);
+        return make_err("ERR_POLICY_DENIED", "listen_port must be 445");
+    }
+    const unsigned long cport = std::strtoul(cport_it->second.c_str(), nullptr, 10);
+    if (cport == 0 || cport > 65535UL) {
+        return make_err("ERR_INVALID_ARG", "invalid connect_port");
+    }
+
+    const std::string listen_ip = lip_it->second;
+    const uint16_t listen_port = static_cast<uint16_t>(lport);
+    std::string err;
+    if (!smb_ops_->add_portproxy(listen_ip, listen_port, cip_it->second,
+                                 static_cast<uint16_t>(cport), err)) {
+        return make_err("ERR_PORTPROXY_FAILED", err.empty() ? "add_portproxy failed" : err);
+    }
+
+    auto ops = smb_ops_;
+    const std::string key = listen_ip + ":" + std::to_string(listen_port);
+    const uint32_t lease_pid = (req.lease_pid != 0) ? req.lease_pid : caller.pid;
+    const std::string lease_id = acquire_lease(
+        "core.smb.portproxy_add", key, caller.sid, lease_pid,
+        [ops, listen_ip, listen_port]() {
+            std::string ignore_err;
+            ops->delete_portproxy(listen_ip, listen_port, ignore_err);
+        });
+
+    BrokerResponse r;
+    r.ok = true;
+    r.fields["lease_id"] = lease_id;
+    r.fields["listen_ip"] = listen_ip;
+    r.fields["listen_port"] = std::to_string(listen_port);
+    return r;
+}
+
+BrokerResponse BrokerRouter::handle_smb_portproxy_del(const CallerIdentity& caller,
+                                                      const BrokerRequest& req) {
+    auto lip_it = req.fields.find("listen_ip");
+    if (lip_it == req.fields.end() || !is_loopback_ipv4(lip_it->second)) {
+        return make_err("ERR_INVALID_ARG", "valid loopback listen_ip required");
+    }
+    auto lport_it = req.fields.find("listen_port");
+    const unsigned long lport = (lport_it != req.fields.end())
+        ? std::strtoul(lport_it->second.c_str(), nullptr, 10)
+        : 445UL;
+    if (lport != 445UL) {
+        return make_err("ERR_POLICY_DENIED", "listen_port must be 445");
+    }
+    const std::string key = lip_it->second + ":" + std::to_string(lport);
+    std::string target_lease;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [id, entry] : leases_) {
+            if (entry.record.cap == "core.smb.portproxy_add" &&
+                entry.record.resource_key == key) {
+                target_lease = id;
+                break;
+            }
+        }
+    }
+    if (target_lease.empty()) {
+        return make_err("ERR_NOT_FOUND", "no active portproxy lease for listen_ip");
+    }
+    std::string code, err;
+    if (!release_lease(target_lease, caller, code, err)) {
+        return make_err(code, err);
+    }
+    BrokerResponse r;
+    r.ok = true;
+    r.fields["deleted"] = key;
+    return r;
+}
+
+BrokerResponse BrokerRouter::handle_smb_symlink_create(const CallerIdentity& caller,
+                                                       const BrokerRequest& req) {
+    if (!smb_ops_) {
+        return make_err("ERR_UNAVAILABLE", "smb mount backend not configured");
+    }
+    auto link_it = req.fields.find("link_path");
+    auto target_it = req.fields.find("target_unc");
+    if (link_it == req.fields.end() || target_it == req.fields.end()) {
+        return make_err("ERR_INVALID_ARG", "required: link_path, target_unc");
+    }
+    if (!is_safe_windows_symlink_path(link_it->second)) {
+        denied_requests_.fetch_add(1, std::memory_order_relaxed);
+        return make_err("ERR_POLICY_DENIED", "invalid or unsafe link_path");
+    }
+    if (!is_safe_loopback_unc(target_it->second)) {
+        denied_requests_.fetch_add(1, std::memory_order_relaxed);
+        return make_err("ERR_POLICY_DENIED", "target_unc must be loopback \\\\127.x.y.z\\<share>");
+    }
+
+    const std::string link_path = link_it->second;
+    std::string err;
+    if (!smb_ops_->create_dir_symlink(link_path, target_it->second, err)) {
+        return make_err("ERR_SYMLINK_FAILED", err.empty() ? "create_dir_symlink failed" : err);
+    }
+
+    auto ops = smb_ops_;
+    const uint32_t lease_pid = (req.lease_pid != 0) ? req.lease_pid : caller.pid;
+    const std::string lease_id = acquire_lease(
+        "core.smb.symlink_create", link_path, caller.sid, lease_pid,
+        [ops, link_path]() {
+            std::string ignore_err;
+            ops->remove_dir_symlink(link_path, ignore_err);
+        });
+
+    BrokerResponse r;
+    r.ok = true;
+    r.fields["lease_id"] = lease_id;
+    r.fields["link_path"] = link_path;
+    return r;
+}
+
+BrokerResponse BrokerRouter::handle_smb_symlink_remove(const CallerIdentity& caller,
+                                                       const BrokerRequest& req) {
+    auto link_it = req.fields.find("link_path");
+    if (link_it == req.fields.end() || !is_safe_windows_symlink_path(link_it->second)) {
+        return make_err("ERR_INVALID_ARG", "valid link_path required");
+    }
+    std::string target_lease;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [id, entry] : leases_) {
+            if (entry.record.cap == "core.smb.symlink_create" &&
+                entry.record.resource_key == link_it->second) {
+                target_lease = id;
+                break;
+            }
+        }
+    }
+    if (target_lease.empty()) {
+        return make_err("ERR_NOT_FOUND", "no active symlink lease for link_path");
+    }
+    std::string code, err;
+    if (!release_lease(target_lease, caller, code, err)) {
+        return make_err(code, err);
+    }
+    BrokerResponse r;
+    r.ok = true;
+    r.fields["removed"] = link_it->second;
     return r;
 }
 

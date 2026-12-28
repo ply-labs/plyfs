@@ -33,6 +33,30 @@ public:
                            const std::string& share_name, const std::string& drive,
                            std::string& out_err) = 0;
     virtual bool unmount_smb(const std::string& drive, std::string& out_err) = 0;
+
+    // Optional fine-grained Win10 portproxy + directory symlink delegation ops
+    // (allows user-session `net use` visibility while SYSTEM handles privileged steps).
+    virtual bool add_portproxy(const std::string& /*listen_ip*/, uint16_t /*listen_port*/,
+                               const std::string& /*connect_ip*/, uint16_t /*connect_port*/,
+                               std::string& out_err) {
+        out_err = "portproxy backend not configured";
+        return false;
+    }
+    virtual bool delete_portproxy(const std::string& /*listen_ip*/, uint16_t /*listen_port*/,
+                                  std::string& out_err) {
+        out_err = "portproxy backend not configured";
+        return false;
+    }
+    virtual bool create_dir_symlink(const std::string& /*link_path*/,
+                                    const std::string& /*target_unc*/,
+                                    std::string& out_err) {
+        out_err = "symlink backend not configured";
+        return false;
+    }
+    virtual bool remove_dir_symlink(const std::string& /*link_path*/, std::string& out_err) {
+        out_err = "symlink backend not configured";
+        return false;
+    }
 };
 
 // Zero-dependency privileged broker router:
@@ -70,6 +94,10 @@ private:
     BrokerResponse handle_sys_shutdown(const CallerIdentity& caller, const BrokerRequest& req);
     BrokerResponse handle_smb_mount(const CallerIdentity& caller, const BrokerRequest& req);
     BrokerResponse handle_smb_unmount(const CallerIdentity& caller, const BrokerRequest& req);
+    BrokerResponse handle_smb_portproxy_add(const CallerIdentity& caller, const BrokerRequest& req);
+    BrokerResponse handle_smb_portproxy_del(const CallerIdentity& caller, const BrokerRequest& req);
+    BrokerResponse handle_smb_symlink_create(const CallerIdentity& caller, const BrokerRequest& req);
+    BrokerResponse handle_smb_symlink_remove(const CallerIdentity& caller, const BrokerRequest& req);
 
     mutable std::mutex mu_;
     std::shared_ptr<SmbMountOps> smb_ops_;
