@@ -205,7 +205,10 @@ if(PLYFS_BUILD_BROKER)
         "${UNIONFS_ROOT}/src/broker/broker_core.cpp"
     )
     if(WIN32)
-        list(APPEND _plyfs_broker_sources "${UNIONFS_ROOT}/src/broker/broker_pipe_win.cpp")
+        list(APPEND _plyfs_broker_sources
+            "${UNIONFS_ROOT}/src/broker/broker_pipe_win.cpp"
+            "${UNIONFS_ROOT}/src/broker/broker_extension_loader_win.cpp"
+        )
     endif()
     add_library(plyfs-broker STATIC ${_plyfs_broker_sources})
     if(WIN32)
@@ -221,6 +224,21 @@ if(PLYFS_BUILD_BROKER)
         target_compile_options(plyfs-broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_library(plyfs::broker ALIAS plyfs-broker)
+
+    if(WIN32)
+        add_executable(plyfs-svc
+            "${UNIONFS_ROOT}/src/broker/plyfs_svc_main.cpp"
+        )
+        target_link_libraries(plyfs-svc PRIVATE plyfs::broker advapi32)
+        if(MSVC)
+            target_compile_options(plyfs-svc PRIVATE /W4 /WX)
+        else()
+            target_compile_options(plyfs-svc PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            if(MINGW)
+                target_link_options(plyfs-svc PRIVATE -static)
+            endif()
+        endif()
+    endif()
 
     if(PLYFS_BUILD_TESTS)
         add_executable(test_plyfs_broker
