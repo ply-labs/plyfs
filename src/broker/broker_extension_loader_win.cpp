@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -177,10 +178,16 @@ bool load_broker_extensions_from_dir(BrokerRouter& router,
         const std::wstring dll_path = base + fd.cFileName;
         HMODULE mod = LoadLibraryExW(
             dll_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod) continue;
+        if (!mod) {
+            std::fprintf(stderr, "[plyfs-broker] failed to load extension %ls (winerr=%lu)\n",
+                         dll_path.c_str(), GetLastError());
+            continue;
+        }
 
         FARPROC raw = GetProcAddress(mod, "plyfs_broker_register_extension");
         if (!raw) {
+            std::fprintf(stderr, "[plyfs-broker] extension %ls missing plyfs_broker_register_extension\n",
+                         dll_path.c_str());
             FreeLibrary(mod);
             continue;
         }
@@ -188,7 +195,10 @@ bool load_broker_extensions_from_dir(BrokerRouter& router,
         static_assert(sizeof(reg_fn) == sizeof(raw), "function pointer size mismatch");
         std::memcpy(&reg_fn, &raw, sizeof(reg_fn));
 
-        if (reg_fn(&host_api, &router) != 0) {
+        const int reg_rc = reg_fn(&host_api, &router);
+        if (reg_rc != 0) {
+            std::fprintf(stderr, "[plyfs-broker] extension %ls registration failed (rc=%d)\n",
+                         dll_path.c_str(), reg_rc);
             FreeLibrary(mod);
             continue;
         }
