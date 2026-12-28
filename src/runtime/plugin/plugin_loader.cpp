@@ -272,7 +272,7 @@ bool PluginLoader::is_known_name(const std::wstring &name) noexcept
         L"btrfs-backend.dll", L"xfs-backend.dll",
         L"sftp-backend.dll",
         L"ntfs-backend.dll", L"fuse2fs-backend.dll",
-        L"winfsp-frontend.dll", L"projfs-frontend.dll",
+        L"winfsp-frontend.dll", L"projfs-frontend.dll", L"smb-frontend.dll",
         L"dokany-frontend.dll",
     };
     for (const wchar_t *known : names) {

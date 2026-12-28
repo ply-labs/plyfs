@@ -6,6 +6,11 @@
       "license": "mit",
       "frontend": "projfs"
     },
+    "smb-frontend.dll": {
+      "kind": "frontend",
+      "license": "mit",
+      "frontend": "smb"
+    },
     "winfsp-frontend.dll": {
       "kind": "frontend",
       "license": "gpl",

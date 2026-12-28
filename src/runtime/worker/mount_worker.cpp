@@ -1568,6 +1568,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         switch (frontend) {
         case FASTFS_FRONTEND_PROJFS: return L"projfs-frontend.dll";
         case FASTFS_FRONTEND_WINFSP: return L"winfsp-frontend.dll";
+        case FASTFS_FRONTEND_SMB: return L"smb-frontend.dll";
         case FASTFS_FRONTEND_DOKAN: return L"dokany-frontend.dll";
         default: return nullptr;
         }
@@ -1657,7 +1658,9 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
                 ? FrontendType::ProjFs
                 : effective_frontend == FASTFS_FRONTEND_WINFSP
                     ? FrontendType::WinFsp
-                    : FrontendType::Dokan;
+                    : effective_frontend == FASTFS_FRONTEND_SMB
+                        ? FrontendType::Smb
+                        : FrontendType::Dokan;
         activation_candidates.push_back({plugin, explicit_type, effective_frontend, {}, {}});
     } else {
         /* 按统一优先级逐个尝试：默认 WinFsp > Dokan > ProjFS
@@ -1665,6 +1668,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
          * 若显式设置了 PLYFS_DEFAULT_FRONTEND，则把指定前端排到首位，含已签清单外部前端插件）。 */
         activation_candidates = {
             {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP, {}, {}},
+            {L"smb-frontend.dll", FrontendType::Smb, FASTFS_FRONTEND_SMB, {}, {}},
             {L"dokany-frontend.dll", FrontendType::Dokan, FASTFS_FRONTEND_DOKAN, {}, {}},
             {L"projfs-frontend.dll", FrontendType::ProjFs, FASTFS_FRONTEND_PROJFS, {}, {}},
         };
@@ -1683,6 +1687,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
             activation_candidates.insert(activation_candidates.begin(), std::move(ext_cand));
         } else if (env_preferred == FASTFS_FRONTEND_PROJFS ||
                    env_preferred == FASTFS_FRONTEND_WINFSP ||
+                   env_preferred == FASTFS_FRONTEND_SMB ||
                    env_preferred == FASTFS_FRONTEND_DOKAN) {
             for (size_t i = 0; i < activation_candidates.size(); ++i) {
                 if (activation_candidates[i].id == env_preferred && i > 0) {

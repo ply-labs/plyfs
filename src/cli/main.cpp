@@ -989,6 +989,7 @@ int wmain(int argc, wchar_t **argv) {
             if (t == L"auto") frontend_type = FrontendType::Auto;
             else if (t == L"winfsp") frontend_type = FrontendType::WinFsp;
             else if (t == L"projfs") frontend_type = FrontendType::ProjFs;
+            else if (t == L"smb" || t == L"smb3" || t == L"smb-loopback") frontend_type = FrontendType::Smb;
             else if (t == L"dokan") frontend_type = FrontendType::Dokan;
             else {
                 // 允许通过声明式插件清单按名称加载第三方前端插件（<name>-frontend.dll）
@@ -1023,6 +1024,7 @@ int wmain(int argc, wchar_t **argv) {
             if (cfg_fe == FASTFS_FRONTEND_DOKAN) frontend_type = FrontendType::Dokan;
             else if (cfg_fe == FASTFS_FRONTEND_PROJFS) frontend_type = FrontendType::ProjFs;
             else if (cfg_fe == FASTFS_FRONTEND_WINFSP) frontend_type = FrontendType::WinFsp;
+            else if (cfg_fe == FASTFS_FRONTEND_SMB) frontend_type = FrontendType::Smb;
             else frontend_type = FrontendType::Auto;
         }
     }
@@ -1033,7 +1035,8 @@ int wmain(int argc, wchar_t **argv) {
          frontend_type == FrontendType::Auto ||
          frontend_type == FrontendType::ProjFs ||
          frontend_type == FrontendType::Dokan ||
-         frontend_type == FrontendType::WinFsp) &&
+         frontend_type == FrontendType::WinFsp ||
+         frontend_type == FrontendType::Smb) &&
         upper_backend_name.empty()) {
         // 未指定 -u 时：Auto/Dokan/WinFsp 与外部命名前端走零写入只读挂载（不传 upper，避免递归/写盘）；
         // 显式 ProjFS 保持在挂载目录承载实体写入的兼容行为。
@@ -1063,6 +1066,7 @@ int wmain(int argc, wchar_t **argv) {
             append_plugin(&plugins, L"dokany-frontend.dll");
         }
 #endif
+        append_plugin(&plugins, L"smb-frontend.dll");
         append_plugin(&plugins, L"projfs-frontend.dll");
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         append_plugin(&plugins, L"winfsp-frontend.dll");
@@ -1076,6 +1080,9 @@ int wmain(int argc, wchar_t **argv) {
         break;
     case FrontendType::Dokan:
         append_plugin(&plugins, L"dokany-frontend.dll");
+        break;
+    case FrontendType::Smb:
+        append_plugin(&plugins, L"smb-frontend.dll");
         break;
     }
     std::string probe_error;

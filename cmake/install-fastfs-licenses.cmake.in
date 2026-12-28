@@ -461,7 +461,7 @@ formal legal review prior to public or commercial distribution.
            bin/plyfs-shell-open.exe, bin/plyfs-shell-register.exe,
            bin/plyfs-control-sdk.dll, bin/plyfs-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
            share/plyfs/tools/plyfs-env.py, share/plyfs/tools/plyfs_env_store.py, share/plyfs/tools/mkfs-tool.py,
-           bin/plugins/projfs-frontend.dll, bin/plugins/archive-backend.dll,
+           bin/plugins/projfs-frontend.dll, bin/plugins/smb-frontend.dll, bin/plugins/archive-backend.dll,
            bin/plugins/squashfs-backend.dll, bin/plugins/git-backend.dll,
            bin/plugins/sftp-backend.dll and standard MIT filesystem plugins
   License: MIT License (see LICENSE in the installation root)
@@ -513,6 +513,7 @@ ${_rel4_arcfmt_embedded_section}  - libsquash / squashfuse Core Subset (squashfs
 ------------------------------------------------------------------------
   Common plugins (full and mit-only):
   - plugins/projfs-frontend.dll   (MIT + Windows ProjFS system API)
+  - plugins/smb-frontend.dll      (MIT, pure user-space SMB3 loopback)
 ${_rel4_archive_plugin_line}
   - plugins/squashfs-backend.dll  (MIT + embedded libsquash)
   - plugins/git-backend.dll       (MIT)

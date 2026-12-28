@@ -387,7 +387,8 @@ enum {
     FASTFS_FRONTEND_WINFSP = 2,
     FASTFS_FRONTEND_DOKAN = 3,
     FASTFS_FRONTEND_FUSE3 = 4,
-    FASTFS_FRONTEND_MACOS = 5
+    FASTFS_FRONTEND_MACOS = 5,
+    FASTFS_FRONTEND_SMB = 6
 };
 
 enum {
@@ -445,7 +446,7 @@ typedef struct fastfs_mount_request {
 
 static inline int fastfs_frontend_is_valid_for_request(uint32_t frontend)
 {
-    return frontend <= FASTFS_FRONTEND_MACOS;
+    return frontend <= FASTFS_FRONTEND_SMB;
 }
 
 static inline int fastfs_mount_request_is_valid(
@@ -528,7 +529,7 @@ static inline int fastfs_exposure_plan_is_valid(
                (value->flags & FASTFS_EXPOSURE_FLAG_FAIL_CLOSED) != 0;
     }
     return value->frontend >= FASTFS_FRONTEND_PROJFS &&
-           value->frontend <= FASTFS_FRONTEND_MACOS &&
+           value->frontend <= FASTFS_FRONTEND_SMB &&
            !fastfs_runtime_id_is_zero(&value->mount_id) &&
            ((value->flags & FASTFS_EXPOSURE_FLAG_COPY_ON_WRITE) == 0 ||
             (value->flags & FASTFS_EXPOSURE_FLAG_READ_ONLY) == 0);

@@ -569,6 +569,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
         else if (cfg_fe == FASTFS_FRONTEND_PROJFS) requested_type = FrontendType::ProjFs;
         else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
+        else if (cfg_fe == FASTFS_FRONTEND_SMB) requested_type = FrontendType::Smb;
     }
 
     if ((!readonly_mode || has_cow) && requested_type == FrontendType::ProjFs) {
@@ -761,6 +762,10 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (!load_frontend_plugin(L"winfsp-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
+    } else if (requested_type == FrontendType::Smb) {
+        if (!load_frontend_plugin(L"smb-frontend.dll", false)) {
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
     } else if (!readonly_mode || has_cow) {
         // 可写挂载（--rw / --cow）：优先 WinFsp > Dokan（禁止回退到 ProjFS）
         bool frontend_ready = false;
@@ -790,7 +795,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (is_drive_mp) {
-        // 盘符挂载（如 X:）：按 WinFsp > Dokan > ProjFS 顺序探测（ProjFS 仅作兜底可选项）
+        // 盘符挂载（如 X:）：按 WinFsp > SMB3 Loopback > Dokan > ProjFS 顺序探测
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
@@ -798,6 +803,14 @@ int run_direct_mount_inprocess(const std::wstring &source,
             requested_type = FrontendType::WinFsp;
             frontend_ready = true;
         }
+#endif
+        if (!frontend_ready &&
+            load_frontend_plugin(L"smb-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::Smb)) {
+            requested_type = FrontendType::Smb;
+            frontend_ready = true;
+        }
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (!frontend_ready &&
             fastfs::security::probe_dokany_runtime().ready() &&
             load_frontend_plugin(L"dokany-frontend.dll", true) &&
@@ -819,7 +832,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else {
-        // Auto：按 WinFsp > Dokan > ProjFS 顺序探测（ProjFS 仅作兜底可选项），
+        // Auto：按 WinFsp > SMB3 Loopback > Dokan > ProjFS 顺序探测，
         // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发加载失败。
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
@@ -828,6 +841,14 @@ int run_direct_mount_inprocess(const std::wstring &source,
             requested_type = FrontendType::WinFsp;
             frontend_ready = true;
         }
+#endif
+        if (!frontend_ready &&
+            load_frontend_plugin(L"smb-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::Smb)) {
+            requested_type = FrontendType::Smb;
+            frontend_ready = true;
+        }
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (!frontend_ready &&
             fastfs::security::probe_dokany_runtime().ready() &&
             load_frontend_plugin(L"dokany-frontend.dll", true) &&
@@ -1991,6 +2012,7 @@ std::string effective_managed_mount_frontend_name()
     const uint32_t cfg_fe =
         fastfs::worker::resolve_configured_default_frontend_id(true);
     if (cfg_fe == FASTFS_FRONTEND_WINFSP) return "winfsp";
+    if (cfg_fe == FASTFS_FRONTEND_SMB) return "smb";
     if (cfg_fe == FASTFS_FRONTEND_DOKAN) return "dokan";
     if (cfg_fe == FASTFS_FRONTEND_PROJFS) return "projfs";
     if (fastfs::security::probe_trusted_winfsp_runtime()) return "winfsp";
@@ -2098,6 +2120,9 @@ int run_mount(int argc, wchar_t **argv)
                 custom_frontend_name.clear();
             } else if (fe_name == "winfsp") {
                 explicit_frontend = FrontendType::WinFsp;
+                custom_frontend_name.clear();
+            } else if (fe_name == "smb" || fe_name == "smb3" || fe_name == "smb-loopback") {
+                explicit_frontend = FrontendType::Smb;
                 custom_frontend_name.clear();
             } else {
                 bool valid = !fe_name.empty() && fe_name.size() <= 48;
@@ -4266,6 +4291,7 @@ int run_sshfs(int argc, wchar_t **argv)
     }
     FrontendType fe = FrontendType::Auto;
     if (parsed.frontend == "projfs") fe = FrontendType::ProjFs;
+    else if (parsed.frontend == "smb" || parsed.frontend == "smb3" || parsed.frontend == "smb-loopback") fe = FrontendType::Smb;
     else if (parsed.frontend == "dokan") fe = FrontendType::Dokan;
     else if (parsed.frontend == "winfsp") fe = FrontendType::WinFsp;
     return run_direct_mount_inprocess(

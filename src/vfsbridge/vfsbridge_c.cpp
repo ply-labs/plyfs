@@ -45,6 +45,7 @@ VFSBRIDGE_API vfsbridge_frontend* vfsbridge_frontend_create(
         switch (type) {
         case VFSBRIDGE_FRONTEND_WINFSP: ftype = FrontendType::WinFsp; break;
         case VFSBRIDGE_FRONTEND_PROJFS: ftype = FrontendType::ProjFs; break;
+        case VFSBRIDGE_FRONTEND_SMB:    ftype = FrontendType::Smb; break;
         default:                        ftype = FrontendType::Auto;   break;
         }
 
@@ -123,6 +124,7 @@ VFSBRIDGE_API const char* vfsbridge_frontend_type_name(int type) {
     switch (type) {
     case VFSBRIDGE_FRONTEND_WINFSP: return "winfsp";
     case VFSBRIDGE_FRONTEND_PROJFS: return "projfs";
+    case VFSBRIDGE_FRONTEND_SMB:    return "smb";
     default:                        return "auto";
     }
 }

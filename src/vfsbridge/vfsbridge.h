@@ -53,6 +53,7 @@ enum class FrontendType {
     WinFsp,
     ProjFs,
     Dokan,
+    Smb,
     // 未来: WebDav, ...
 };
 

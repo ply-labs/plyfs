@@ -507,12 +507,12 @@ install(TARGETS plyfs-svc
 # 必须结合 T53 的 signer/hash/version 交付链；本地 loader 至少不会接受
 # 同名替换或没有构建记录的 DLL。名称显式列出，不能被 plugins/ 中的任意
 # 额外 DLL 污染 manifest。
-set(UNIONFS_PLUGIN_MANIFEST_TARGETS projfs-frontend archive-backend
+set(UNIONFS_PLUGIN_MANIFEST_TARGETS projfs-frontend smb-frontend archive-backend
     squashfs-backend git-backend fat-backend ext2-backend exfat-backend
     iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend
     apfs-backend)
 set(UNIONFS_PLUGIN_MANIFEST_NAMES
-    projfs-frontend.dll archive-backend.dll squashfs-backend.dll
+    projfs-frontend.dll smb-frontend.dll archive-backend.dll squashfs-backend.dll
     git-backend.dll fat-backend.dll ext2-backend.dll exfat-backend.dll
     iso-backend.dll erofs-backend.dll udf-backend.dll asar-backend.dll
     f2fs-backend.dll wim-backend.dll apfs-backend.dll)
@@ -582,6 +582,7 @@ if(UNIONFS_BUILD_WINFSP)
     unionfs_install_plugin(winfsp-frontend)
 endif()
 unionfs_install_plugin(projfs-frontend)
+unionfs_install_plugin(smb-frontend)
 if(UNIONFS_BUILD_DOKAN)
     unionfs_install_plugin(dokany-frontend)
 endif()
