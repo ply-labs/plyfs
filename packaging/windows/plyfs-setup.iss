@@ -2273,6 +2273,96 @@ begin
     Log('Upgrade rollback restore failed (robocopy exit=' + IntToStr(ResultCode) + ')');
 end;
 
+procedure MergeThirdPartyPluginManifest(const BinDir, BackupDir: string);
+var
+  OldPath, NewPath, PlugDir, Line, DllName, LowerKey, OutText: string;
+  OldLines, NewLines: TArrayOfString;
+  I, J, TabPos, AddedCount: Integer;
+  Found: Boolean;
+begin
+  if (BackupDir = '') or (not DirExists(BackupDir)) then
+    Exit;
+  PlugDir := BinDir + '\plugins';
+  OldPath := BackupDir + '\plugins\plugins.manifest';
+  NewPath := PlugDir + '\plugins.manifest';
+  if (not FileExists(OldPath)) or (not FileExists(NewPath)) then
+    Exit;
+  if (not LoadStringsFromFile(OldPath, OldLines)) or (not LoadStringsFromFile(NewPath, NewLines)) then
+    Exit;
+  if (GetArrayLength(OldLines) < 2) or (GetArrayLength(NewLines) < 1) then
+    Exit;
+  if Trim(OldLines[0]) <> 'unionfs-plugin-manifest-v1' then
+    Exit;
+  if Trim(NewLines[0]) <> 'unionfs-plugin-manifest-v1' then
+    Exit;
+
+  AddedCount := 0;
+  for I := 1 to GetArrayLength(OldLines) - 1 do begin
+    Line := Trim(OldLines[I]);
+    if Line = '' then
+      Continue;
+    TabPos := Pos(#9, Line);
+    if TabPos <= 1 then
+      Continue;
+    DllName := Copy(Line, 1, TabPos - 1);
+    LowerKey := Lowercase(DllName) + #9;
+    Found := False;
+    for J := 1 to GetArrayLength(NewLines) - 1 do begin
+      if Pos(LowerKey, Lowercase(Trim(NewLines[J]))) = 1 then begin
+        Found := True;
+        Break;
+      end;
+    end;
+    if (not Found) and FileExists(PlugDir + '\' + DllName) then begin
+      SetArrayLength(NewLines, GetArrayLength(NewLines) + 1);
+      NewLines[GetArrayLength(NewLines) - 1] := Line;
+      AddedCount := AddedCount + 1;
+      Log('Preserved external plugin manifest entry across upgrade: ' + DllName);
+    end;
+  end;
+
+  if AddedCount > 0 then begin
+    OutText := '';
+    for I := 0 to GetArrayLength(NewLines) - 1 do begin
+      if Trim(NewLines[I]) <> '' then
+        OutText := OutText + Trim(NewLines[I]) + #10;
+    end;
+    SaveStringToFile(NewPath, OutText, False);
+  end;
+end;
+
+procedure EnsureSystemAutoUpdateConfig();
+var
+  ProgDataDir, SysCfgPath: string;
+  Raw: AnsiString;
+  CfgText: string;
+begin
+  ProgDataDir := ExpandConstant('{commonappdata}\PlyFS');
+  ForceDirectories(ProgDataDir);
+  SysCfgPath := ProgDataDir + '\config.toml';
+  if not FileExists(SysCfgPath) then begin
+    SaveStringToFile(
+      SysCfgPath,
+      '[update]' + #13#10 + 'mode = "auto"' + #13#10 + 'channel = "stable"' + #13#10,
+      False);
+    Exit;
+  end;
+  if not LoadStringFromFile(SysCfgPath, Raw) then
+    Exit;
+  CfgText := Raw;
+  if (Pos('mode = "auto"', CfgText) > 0) or (Pos('mode = "off"', CfgText) > 0) then
+    Exit;
+  if Pos('mode = "notify"', CfgText) > 0 then begin
+    StringChangeEx(CfgText, 'mode = "notify"', 'mode = "auto"', True);
+    SaveStringToFile(SysCfgPath, CfgText, False);
+  end else if Pos('[update]', CfgText) = 0 then begin
+    SaveStringToFile(
+      SysCfgPath,
+      '' + #13#10 + '[update]' + #13#10 + 'mode = "auto"' + #13#10,
+      True);
+  end;
+end;
+
 procedure WriteInstallMetaAndUpdateTasks(const AppDir, BinDir, PlyfsExe: string);
 var
   Edition, InstallMode, ElevatedStr, JsonText: string;
@@ -2304,6 +2394,7 @@ begin
   SaveStringToFile(AppDir + '\install-meta.json', JsonText, False);
 
   if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then begin
+    EnsureSystemAutoUpdateConfig();
     Exec('schtasks.exe',
          '/Create /F /TN "PlyFS-AutoUpdate" /RU SYSTEM /RL HIGHEST /SC DAILY /ST 03:30 /TR "\"' + PlyfsExe + '\" update --apply-elevated"',
          '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
@@ -2379,6 +2470,9 @@ begin
       SW_HIDE,
       False);
   end;
+
+  if GUpgradeBackupCreated then
+    MergeThirdPartyPluginManifest(BinDir, GUpgradeBackupDir);
 
   if IsAdminInstallMode and WizardIsTaskSelected('installservice') then begin
     WizardForm.StatusLabel.Caption := CustomMessage('StepVerifySvcRoot');
