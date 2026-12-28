@@ -2291,7 +2291,7 @@ begin
   end;
   if not LoadStringFromFile(SysCfgPath, Raw) then
     Exit;
-  CfgText := String(Raw);
+  CfgText := Raw;
   if (Pos('mode = "auto"', CfgText) > 0) or (Pos('mode = "off"', CfgText) > 0) then
     Exit;
   if Pos('mode = "notify"', CfgText) > 0 then begin
@@ -2300,7 +2300,7 @@ begin
   end else if Pos('[update]', CfgText) = 0 then begin
     SaveStringToFile(
       SysCfgPath,
-      #13#10 + '[update]' + #13#10 + 'mode = "auto"' + #13#10,
+      '' + #13#10 + '[update]' + #13#10 + 'mode = "auto"' + #13#10,
       True);
   end;
 end;
