@@ -4,6 +4,24 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-28
+
+### Added
+- **First-Class Pure-MIT Loopback SMB3 Frontend (`smb-frontend.dll`) (#73)**:
+  - Packaged the pure-MIT Loopback SMB3 frontend (`smb-frontend.dll`) into both Windows MIT and Full-GPL release bundles with automatic frontend priority (`WinFsp > SMB3 Loopback > Dokan > ProjFS`) for drive-letter and directory-symlink mounts.
+  - Added full release-closure parity for the SMB3 frontend across CMake, Inno Setup, and Wave-1 packaging scripts.
+- **Win10 Zero-UAC SMB3 Privileged Delegation via `PlyfsBrokerSvc` (#74)**:
+  - Added `core.smb.portproxy_add` / `core.smb.portproxy_del` and `core.smb.symlink_create` / `core.smb.symlink_remove` broker operations with PID-bound lease cleanup so non-admin Windows 10 clients can delegate loopback SMB3 setup without UAC prompts (`PLYFS_SMB3_USE_BROKER=1`).
+  - Added 46 unit tests covering broker lease lifecycle, authorization, and rollback semantics.
+- **3-Tab Zero-Console Settings UI & Upgrade Manifest Preservation (#72)**:
+  - Upgraded the Windows Settings UI with a 3-tab zero-console layout, asynchronous `update --check --json` status checks, one-click `update --yes`, and a modal `doctor` diagnostics viewer.
+  - Preserved user-installed `plugins.manifest` across Inno Setup upgrades.
+
+### Fixed
+- **CLI Direct Mount Routing & Win10 Port 445 Pre-Flight Probe (#75)**:
+  - Automatically routed drive-letter mounts (e.g. `M:`) and explicit `--frontend <name>` requests to in-process direct mount when no Manager-only flags (`--persistent`, `--reparse-policy`, `--operation-id`) are specified.
+  - Added a `<1ms` non-destructive Winsock bind probe (`127.0.0.2:445`) on Windows 10 (`build < 26100`) so `plan_smb_mount()` cleanly reports `kUnsupported` when `LanmanServer` exclusively holds port 445 and lets `--frontend auto` fall through to WinFsp/Dokan/ProjFS, plus `portproxy delete` rollback on `net use` failure.
+
 ## [0.5.8] - 2026-12-27
 
 ### Added

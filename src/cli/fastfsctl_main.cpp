@@ -3913,7 +3913,7 @@ int run_doctor(int argc, wchar_t **argv)
 #ifdef PLYFS_VERSION_STRING
             PLYFS_VERSION_STRING;
 #else
-            "0.5.8";
+            "0.5.9";
 #endif
         const auto smoke_rep = plyfs_cli::smoke::run_smoke_checks(exe_path, ver);
         if (json) {
@@ -4271,7 +4271,7 @@ int run_sshfs(int argc, wchar_t **argv)
 #ifdef PLYFS_VERSION_STRING
                     PLYFS_VERSION_STRING
 #else
-                    "0.5.8"
+                    "0.5.9"
 #endif
         );
         return static_cast<int>(ExitCode::Ok);
@@ -4560,7 +4560,7 @@ int wmain(int argc, wchar_t **argv)
 #ifdef PLYFS_VERSION_STRING
                     PLYFS_VERSION_STRING
 #else
-                    "0.5.8"
+                    "0.5.9"
 #endif
         );
         return static_cast<int>(ExitCode::Ok);
