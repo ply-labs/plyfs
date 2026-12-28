@@ -390,6 +390,7 @@ var
   GTaskIdxCowgitShim: Integer;
   GTaskIdxGplPlugins: Integer;
   GTaskShimInitialized: Boolean;
+  GWasBrokerSvcRunning: Boolean;
 
 function GetFileAttributesW(lpFileName: string): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -1606,7 +1607,7 @@ begin
   // Copy only the minimal privileged service closure (service + worker + runtime DLLs + plugins);
   // user-side CLI, Manager, Control SDK, and Explorer shell binaries stay exclusively in {app}\bin.
   Ok := Exec(SysDir + '\robocopy.exe',
-    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-sshfs.exe cowgit.exe git-cow.exe plyfs-rescue.exe plyfs-env.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-sshfs.exe cowgit.exe git-cow.exe plyfs-rescue.exe plyfs-env.exe plyfs-svc.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Robocopy returns 0..7 for success, >=8 for errors.
   Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
@@ -1631,7 +1632,9 @@ begin
   // Fallback in case the service was registered from another path or its exe was removed.
   SysDir := ExpandConstant('{sys}');
   Exec(SysDir + '\sc.exe', 'stop PlyFS', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
-  Sleep(300);
+  if Exec(SysDir + '\sc.exe', 'stop PlyfsBrokerSvc', '', SW_HIDE, ewWaitUntilTerminated, DummyCode) and (DummyCode = 0) then
+    GWasBrokerSvcRunning := True;
+  Sleep(400);
 end;
 
 procedure UninstallExistingPlyFsService();
@@ -1654,6 +1657,9 @@ begin
   Exec(SysDir + '\sc.exe', 'stop PlyFS', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
   Sleep(300);
   Exec(SysDir + '\sc.exe', 'delete PlyFS', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  Exec(SysDir + '\sc.exe', 'stop PlyfsBrokerSvc', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  Sleep(300);
+  Exec(SysDir + '\sc.exe', 'delete PlyfsBrokerSvc', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
 end;
 
 procedure StopRunningPlyFsUserProcesses();
@@ -1749,6 +1755,7 @@ var
 begin
   Result := '';
   GInstallReplacedLockedShell := False;
+  GWasBrokerSvcRunning := False;
   BinDir := ExpandConstant('{app}\bin');
   PlyfsExe := BinDir + '\plyfs.exe';
   CowgitExe := BinDir + '\cowgit.exe';
@@ -2407,6 +2414,9 @@ begin
       RunCheckedStep(CustomMessage('StepStartSvc'), ActiveSvcExe, '--start', SW_HIDE, False);
   end;
 
+  if IsAdminInstallMode and GWasBrokerSvcRunning then
+    Exec(SysDir + '\sc.exe', 'start PlyfsBrokerSvc', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+
   // If the user has pinned persistent mounts, restart plyfs-manager in the user session
   // so they auto-restore immediately after an upgrade without needing a re-login.
   // Under admin install, detach from Inno Setup's RedirectionGuard process tree via
@@ -2519,6 +2529,8 @@ begin
           Exec(ActiveSvcExe, '--start', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
         end;
       end;
+      if RollbackOk and IsAdminInstallMode and GWasBrokerSvcRunning then
+        Exec(SysDir + '\sc.exe', 'start PlyfsBrokerSvc', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
       if not WizardSilent then begin
         if RollbackOk then
           MsgBox(FmtMessage(CustomMessage('UpgradeRollbackSucceeded'), [IntToStr(SmokeCode)]), mbError, MB_OK)
