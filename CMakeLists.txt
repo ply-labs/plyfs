@@ -203,6 +203,7 @@ if(PLYFS_BUILD_BROKER)
     set(_plyfs_broker_sources
         "${UNIONFS_ROOT}/src/broker/broker_protocol.cpp"
         "${UNIONFS_ROOT}/src/broker/broker_core.cpp"
+        "${UNIONFS_ROOT}/src/broker/broker_extension_policy.cpp"
     )
     if(WIN32)
         list(APPEND _plyfs_broker_sources
@@ -251,6 +252,17 @@ if(PLYFS_BUILD_BROKER)
             target_compile_options(test_plyfs_broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
         add_test(NAME test_plyfs_broker COMMAND test_plyfs_broker)
+
+        add_executable(test_plyfs_broker_policy
+            "${UNIONFS_ROOT}/tests/test_plyfs_broker_policy.cpp"
+        )
+        target_link_libraries(test_plyfs_broker_policy PRIVATE plyfs::broker)
+        if(MSVC)
+            target_compile_options(test_plyfs_broker_policy PRIVATE /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_broker_policy PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME test_plyfs_broker_policy COMMAND test_plyfs_broker_policy)
 
         if(WIN32)
             add_executable(test_plyfs_broker_pipe_win

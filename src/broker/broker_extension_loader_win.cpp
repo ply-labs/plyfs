@@ -32,6 +32,15 @@ void copy_cstr(const std::string& src, char* dst, size_t cap) {
     dst[n] = '\0';
 }
 
+std::string wide_to_utf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
 bool is_safe_ext_dir(const std::wstring& dir) {
     if (dir.size() < 3) return false;
     // Require absolute drive-letter path (e.g., C:\Program Files\plyfs\brokers)
@@ -143,6 +152,7 @@ int host_release_lease(void* host_ctx,
 
 bool load_broker_extensions_from_dir(BrokerRouter& router,
                                      const std::wstring& ext_dir,
+                                     const ExtensionLoadPolicy& policy,
                                      std::vector<LoadedExtensionModule>& out_loaded,
                                      std::string& out_err) {
     if (!is_safe_ext_dir(ext_dir)) {
@@ -175,7 +185,27 @@ bool load_broker_extensions_from_dir(BrokerRouter& router,
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const std::wstring dll_path = base + fd.cFileName;
+        const std::wstring dll_name_w(fd.cFileName);
+        const std::string dll_name = wide_to_utf8(dll_name_w);
+        const std::wstring dll_path = base + dll_name_w;
+
+        std::string actual_sha;
+        if (policy.needs_sha256_for(dll_name)) {
+            std::string hash_err;
+            if (!sha256_file_hex_wide(dll_path, actual_sha, hash_err)) {
+                std::fprintf(stderr, "[plyfs-broker] skipped extension %s: %s\n",
+                             dll_name.c_str(), hash_err.c_str());
+                continue;
+            }
+        }
+
+        std::string policy_reason;
+        if (!evaluate_extension_policy(policy, dll_name, actual_sha, policy_reason)) {
+            std::fprintf(stderr, "[plyfs-broker] skipped extension %s: %s\n",
+                         dll_name.c_str(), policy_reason.c_str());
+            continue;
+        }
+
         HMODULE mod = LoadLibraryExW(
             dll_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) {
@@ -207,6 +237,14 @@ bool load_broker_extensions_from_dir(BrokerRouter& router,
 
     FindClose(hfind);
     return true;
+}
+
+bool load_broker_extensions_from_dir(BrokerRouter& router,
+                                     const std::wstring& ext_dir,
+                                     std::vector<LoadedExtensionModule>& out_loaded,
+                                     std::string& out_err) {
+    ExtensionLoadPolicy default_policy;
+    return load_broker_extensions_from_dir(router, ext_dir, default_policy, out_loaded, out_err);
 }
 
 void unload_broker_extensions(std::vector<LoadedExtensionModule>& loaded) {
