@@ -117,7 +117,7 @@ VFSBRIDGE_API void vfsbridge_frontend_destroy(vfsbridge_frontend* f) {
 // ------------------------------------------------------------------
 
 VFSBRIDGE_API const char* vfsbridge_version(void) {
-    return "0.5.8";
+    return "0.5.9";
 }
 
 VFSBRIDGE_API const char* vfsbridge_frontend_type_name(int type) {
