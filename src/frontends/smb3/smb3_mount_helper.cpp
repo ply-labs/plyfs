@@ -22,7 +22,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <cerrno>
 #include <sys/socket.h>
@@ -242,6 +247,25 @@ bool probe_windows_developer_mode() {
     return enabled;
 }
 
+bool probe_windows_port_445_busy() {
+    WSADATA wsa{};
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        if (wsa_ok) WSACleanup();
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(445);
+    addr.sin_addr.s_addr = htonl(0x7F000002u); // 127.0.0.2
+    const int rc = ::bind(s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+    const int err = (rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    ::closesocket(s);
+    if (wsa_ok) WSACleanup();
+    return rc == SOCKET_ERROR && (err == WSAEACCES || err == WSAEADDRINUSE);
+}
+
 bool probe_delegation_endpoint(const std::string &endpoint) {
     if (endpoint.empty()) return false;
     if (WaitNamedPipeA(endpoint.c_str(), 100)) return true;
@@ -400,6 +424,7 @@ MountHostEnv probe_mount_host_env(const std::string &delegation_endpoint) {
     env.is_admin = probe_windows_is_admin();
     env.developer_mode = probe_windows_developer_mode();
     env.has_tcpport = (env.win_build >= kWin11_24H2_Build);
+    env.port_445_busy = env.has_tcpport ? false : probe_windows_port_445_busy();
 #else
     env.is_admin = (::geteuid() == 0);
     env.developer_mode = false;
@@ -428,6 +453,15 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
 
     if (env.os == plyfs_frontend::HostOs::kWindows) {
         const bool need_portproxy = (req.port != 445) && !env.has_tcpport;
+        if (need_portproxy && env.port_445_busy) {
+            plan.ok = false;
+            plan.strategy = MountStrategy::kUnsupported;
+            plan.reason =
+                "Windows TCP port 445 is owned by LanmanServer (System PID 4); "
+                "loopback SMB3 portproxy cannot bind 127.0.0.2:445 on Windows 10 (build < 26100). "
+                "Use WinFsp/ProjFS or upgrade to Windows 11 24H2+ (/TCPPORT).";
+            return plan;
+        }
         const bool need_symlink_priv =
             (plan.target_kind == MountTargetKind::kDirectory) &&
             !env.is_admin && !env.developer_mode;
@@ -938,7 +972,16 @@ MountExecutionResult execute_smb_mount(const MountRequest &req,
                                    : req.delegation_endpoint;
         return call_mount_delegation_service(ep, "MOUNT", req);
     }
-    return run_plan_commands(plan.mount_commands, plan.unc_path, req.dry_run);
+    auto mres = run_plan_commands(plan.mount_commands, plan.unc_path, req.dry_run);
+    if (!mres.ok && !req.dry_run && plan.uses_portproxy) {
+        const std::string effective_host =
+            req.proxy_bind_address.empty() ? "127.0.0.2" : req.proxy_bind_address;
+        (void)run_plan_commands(
+            {"netsh interface portproxy delete v4tov4 listenaddress=" + effective_host + " listenport=445"},
+            plan.unc_path,
+            false);
+    }
+    return mres;
 }
 
 MountExecutionResult execute_smb_unmount(const MountRequest &req,
