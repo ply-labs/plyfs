@@ -2326,8 +2326,12 @@ int run_mount(int argc, wchar_t **argv)
             return static_cast<int>(ExitCode::Usage);
         }
         direct = true;
-    } else if (is_http_source && has_http_cli_flags && !direct && have_mount_point &&
-               !persistent && !have_reparse_policy && operation_id_text.empty()) {
+    } else if (!direct && have_mount_point &&
+               !persistent && !have_reparse_policy && operation_id_text.empty() &&
+               ((is_http_source && has_http_cli_flags) ||
+                plyfs_cli::is_windows_drive_mount_point_w(mount_point) ||
+                explicit_frontend != FrontendType::Auto ||
+                !custom_frontend_name.empty())) {
         direct = true;
     }
 
