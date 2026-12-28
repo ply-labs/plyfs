@@ -44,6 +44,7 @@ endif()
 
 option(PLYFS_BUILD_SHARED "Build plyfs as a shared library" ON)
 option(PLYFS_BUILD_TESTS "Build plyfs standalone contract tests" ON)
+option(PLYFS_BUILD_BROKER "Build plyfs privileged broker core library and tests" ON)
 option(PLYFS_INSTALL "Install plyfs artifacts and CMake config" ON)
 set(PLYFS_OUTPUT_NAME "plyfs" CACHE STRING "Output base name of plyfs library")
 
@@ -196,4 +197,72 @@ if(PLYFS_BUILD_TESTS)
         C_EXTENSIONS OFF
     )
     add_test(NAME test_plyfs_c11 COMMAND test_plyfs_c11)
+endif()
+
+if(PLYFS_BUILD_BROKER)
+    set(_plyfs_broker_sources
+        "${UNIONFS_ROOT}/src/broker/broker_protocol.cpp"
+        "${UNIONFS_ROOT}/src/broker/broker_core.cpp"
+    )
+    if(WIN32)
+        list(APPEND _plyfs_broker_sources
+            "${UNIONFS_ROOT}/src/broker/broker_pipe_win.cpp"
+            "${UNIONFS_ROOT}/src/broker/broker_extension_loader_win.cpp"
+        )
+    endif()
+    add_library(plyfs-broker STATIC ${_plyfs_broker_sources})
+    if(WIN32)
+        target_link_libraries(plyfs-broker PUBLIC advapi32)
+    endif()
+    target_include_directories(plyfs-broker PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/broker>
+    )
+    if(MSVC)
+        target_compile_options(plyfs-broker PRIVATE /W4 /WX)
+    else()
+        target_compile_options(plyfs-broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_library(plyfs::broker ALIAS plyfs-broker)
+
+    if(WIN32)
+        add_executable(plyfs-svc
+            "${UNIONFS_ROOT}/src/broker/plyfs_svc_main.cpp"
+        )
+        target_link_libraries(plyfs-svc PRIVATE plyfs::broker advapi32)
+        if(MSVC)
+            target_compile_options(plyfs-svc PRIVATE /W4 /WX)
+        else()
+            target_compile_options(plyfs-svc PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            if(MINGW)
+                target_link_options(plyfs-svc PRIVATE -static)
+            endif()
+        endif()
+    endif()
+
+    if(PLYFS_BUILD_TESTS)
+        add_executable(test_plyfs_broker
+            "${UNIONFS_ROOT}/tests/test_plyfs_broker.cpp"
+        )
+        target_link_libraries(test_plyfs_broker PRIVATE plyfs::broker)
+        if(MSVC)
+            target_compile_options(test_plyfs_broker PRIVATE /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME test_plyfs_broker COMMAND test_plyfs_broker)
+
+        if(WIN32)
+            add_executable(test_plyfs_broker_pipe_win
+                "${UNIONFS_ROOT}/tests/test_plyfs_broker_pipe_win.cpp"
+            )
+            target_link_libraries(test_plyfs_broker_pipe_win PRIVATE plyfs::broker)
+            if(MSVC)
+                target_compile_options(test_plyfs_broker_pipe_win PRIVATE /W4 /WX)
+            else()
+                target_compile_options(test_plyfs_broker_pipe_win PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            endif()
+            add_test(NAME test_plyfs_broker_pipe_win COMMAND test_plyfs_broker_pipe_win)
+        endif()
+    endif()
 endif()
