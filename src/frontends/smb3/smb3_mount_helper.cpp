@@ -6,6 +6,11 @@
 
 #include "smb3_mount_helper.h"
 
+#if defined(_WIN32) && defined(PLYFS_SMB3_USE_BROKER)
+#include "../../broker/broker_pipe_win.h"
+#include "../../broker/broker_protocol.h"
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -401,6 +406,11 @@ MountHostEnv probe_mount_host_env(const std::string &delegation_endpoint) {
     env.has_tcpport = true;
 #endif
     env.delegation_service_available = probe_delegation_endpoint(ep);
+#ifdef _WIN32
+    env.broker_service_available = probe_delegation_endpoint("\\\\.\\pipe\\plyfs-broker");
+#else
+    env.broker_service_available = false;
+#endif
     return env;
 }
 
@@ -463,7 +473,8 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
 
         if (need_elevation) {
             const bool can_delegate =
-                env.delegation_service_available || !req.delegation_endpoint.empty();
+                env.delegation_service_available || env.broker_service_available ||
+                !req.delegation_endpoint.empty();
             if (can_delegate) {
                 plan.ok = true;
                 plan.uses_delegation = true;
@@ -740,6 +751,172 @@ MountExecutionResult call_mount_delegation_service(const std::string &endpoint,
     return res;
 }
 
+#if defined(_WIN32) && defined(PLYFS_SMB3_USE_BROKER)
+MountExecutionResult execute_smb_mount_via_broker(const MountRequest &req,
+                                                  const MountHostEnv &env,
+                                                  const MountPlan &plan) {
+    MountExecutionResult res;
+    res.delegated = true;
+    res.unc_path = plan.unc_path;
+
+    const std::string effective_host =
+        req.proxy_bind_address.empty() ? "127.0.0.2" : req.proxy_bind_address;
+    const uint32_t self_pid = static_cast<uint32_t>(GetCurrentProcessId());
+    bool added_proxy = false;
+
+    if (plan.uses_portproxy) {
+        plyfs::broker::BrokerRequest breq;
+        breq.cap = "core.smb.portproxy_add";
+        breq.req_id = "smb3-pp-add";
+        breq.lease_pid = self_pid;
+        breq.fields["listen_ip"] = effective_host;
+        breq.fields["listen_port"] = "445";
+        breq.fields["connect_ip"] = req.bind_address;
+        breq.fields["connect_port"] = std::to_string(req.port);
+        plyfs::broker::BrokerResponse bresp;
+        std::string berr;
+        if (!plyfs::broker::send_broker_request(
+                plyfs::broker::kDefaultBrokerPipeName, breq, bresp, berr, 5000)) {
+            res.ok = false;
+            res.exit_code = 1;
+            res.message = "PlyfsBrokerSvc portproxy transport failed: " + berr;
+            return res;
+        }
+        if (!bresp.ok) {
+            res.ok = false;
+            res.exit_code = 1;
+            res.message = "PlyfsBrokerSvc portproxy_add failed: " + bresp.code + " " + bresp.message;
+            return res;
+        }
+        added_proxy = true;
+    }
+
+    auto rollback_proxy = [&]() {
+        if (!added_proxy) return;
+        plyfs::broker::BrokerRequest dreq;
+        dreq.cap = "core.smb.portproxy_del";
+        dreq.req_id = "smb3-pp-rollback";
+        dreq.fields["listen_ip"] = effective_host;
+        dreq.fields["listen_port"] = "445";
+        plyfs::broker::BrokerResponse dresp;
+        std::string derr;
+        (void)plyfs::broker::send_broker_request(
+            plyfs::broker::kDefaultBrokerPipeName, dreq, dresp, derr, 3000);
+    };
+
+    const std::string tcpport_arg =
+        plan.uses_tcpport ? (" /TCPPORT:" + std::to_string(req.port)) : "";
+
+    if (plan.target_kind == MountTargetKind::kDriveLetter) {
+        const std::string drv = normalize_drive_letter(req.mount_target);
+        std::vector<std::string> user_cmds = {
+            "net use " + drv + " " + plan.unc_path + tcpport_arg + " /persistent:no"
+        };
+        auto ures = run_plan_commands(user_cmds, plan.unc_path, req.dry_run);
+        if (!ures.ok) {
+            rollback_proxy();
+            return ures;
+        }
+        ures.delegated = true;
+        return ures;
+    }
+
+    // Directory mount: establish user-session UNC auth first, then create directory symlink.
+    const std::string dir = trim_trailing_sep(req.mount_target);
+    std::vector<std::string> auth_cmds = {
+        "net use " + plan.unc_path + tcpport_arg + " /persistent:no"
+    };
+    auto ares = run_plan_commands(auth_cmds, plan.unc_path, req.dry_run);
+    if (!ares.ok) {
+        rollback_proxy();
+        return ares;
+    }
+
+    if (env.is_admin || env.developer_mode) {
+        std::vector<std::string> link_cmds = {
+            "cmd.exe /c mklink /D \"" + dir + "\" \"" + plan.unc_path + "\""
+        };
+        auto lres = run_plan_commands(link_cmds, plan.unc_path, req.dry_run);
+        if (!lres.ok) {
+            (void)run_plan_commands({"net use " + plan.unc_path + " /delete /y"}, plan.unc_path, false);
+            rollback_proxy();
+            return lres;
+        }
+        lres.delegated = true;
+        return lres;
+    }
+
+    plyfs::broker::BrokerRequest sreq;
+    sreq.cap = "core.smb.symlink_create";
+    sreq.req_id = "smb3-sym-add";
+    sreq.lease_pid = self_pid;
+    sreq.fields["link_path"] = dir;
+    sreq.fields["target_unc"] = plan.unc_path;
+    plyfs::broker::BrokerResponse sresp;
+    std::string serr;
+    if (!plyfs::broker::send_broker_request(
+            plyfs::broker::kDefaultBrokerPipeName, sreq, sresp, serr, 5000) || !sresp.ok) {
+        (void)run_plan_commands({"net use " + plan.unc_path + " /delete /y"}, plan.unc_path, false);
+        rollback_proxy();
+        res.ok = false;
+        res.exit_code = 1;
+        res.message = serr.empty()
+            ? ("PlyfsBrokerSvc symlink_create failed: " + sresp.code + " " + sresp.message)
+            : ("PlyfsBrokerSvc symlink transport failed: " + serr);
+        return res;
+    }
+    res.ok = true;
+    res.message = "mounted via PlyfsBrokerSvc";
+    return res;
+}
+
+MountExecutionResult execute_smb_unmount_via_broker(const MountRequest &req,
+                                                    const MountHostEnv &env,
+                                                    const MountPlan &plan) {
+    MountExecutionResult res;
+    res.delegated = true;
+    res.unc_path = plan.unc_path;
+    res.ok = true;
+
+    const std::string effective_host =
+        req.proxy_bind_address.empty() ? "127.0.0.2" : req.proxy_bind_address;
+
+    if (plan.target_kind == MountTargetKind::kDriveLetter) {
+        const std::string drv = normalize_drive_letter(req.mount_target);
+        (void)run_plan_commands({"net use " + drv + " /delete /y"}, plan.unc_path, req.dry_run);
+    } else {
+        const std::string dir = trim_trailing_sep(req.mount_target);
+        if (env.is_admin || env.developer_mode) {
+            (void)run_plan_commands({"cmd.exe /c rmdir \"" + dir + "\""}, plan.unc_path, req.dry_run);
+        } else {
+            plyfs::broker::BrokerRequest sreq;
+            sreq.cap = "core.smb.symlink_remove";
+            sreq.req_id = "smb3-sym-del";
+            sreq.fields["link_path"] = dir;
+            plyfs::broker::BrokerResponse sresp;
+            std::string serr;
+            (void)plyfs::broker::send_broker_request(
+                plyfs::broker::kDefaultBrokerPipeName, sreq, sresp, serr, 3000);
+        }
+        (void)run_plan_commands({"net use " + plan.unc_path + " /delete /y"}, plan.unc_path, req.dry_run);
+    }
+
+    if (plan.uses_portproxy) {
+        plyfs::broker::BrokerRequest dreq;
+        dreq.cap = "core.smb.portproxy_del";
+        dreq.req_id = "smb3-pp-del";
+        dreq.fields["listen_ip"] = effective_host;
+        dreq.fields["listen_port"] = "445";
+        plyfs::broker::BrokerResponse dresp;
+        std::string derr;
+        (void)plyfs::broker::send_broker_request(
+            plyfs::broker::kDefaultBrokerPipeName, dreq, dresp, derr, 3000);
+    }
+    res.message = "unmounted via PlyfsBrokerSvc";
+    return res;
+}
+#endif
+
 MountExecutionResult execute_smb_mount(const MountRequest &req,
                                        const MountHostEnv &env) {
     const MountPlan plan = plan_smb_mount(env, req);
@@ -751,6 +928,11 @@ MountExecutionResult execute_smb_mount(const MountRequest &req,
         return res;
     }
     if (plan.uses_delegation) {
+#if defined(_WIN32) && defined(PLYFS_SMB3_USE_BROKER)
+        if (env.broker_service_available && req.delegation_endpoint.empty()) {
+            return execute_smb_mount_via_broker(req, env, plan);
+        }
+#endif
         const std::string ep = req.delegation_endpoint.empty()
                                    ? default_delegation_endpoint(env.os)
                                    : req.delegation_endpoint;
@@ -763,6 +945,11 @@ MountExecutionResult execute_smb_unmount(const MountRequest &req,
                                          const MountHostEnv &env) {
     const MountPlan plan = plan_smb_mount(env, req);
     if (plan.uses_delegation) {
+#if defined(_WIN32) && defined(PLYFS_SMB3_USE_BROKER)
+        if (env.broker_service_available && req.delegation_endpoint.empty()) {
+            return execute_smb_unmount_via_broker(req, env, plan);
+        }
+#endif
         const std::string ep = req.delegation_endpoint.empty()
                                    ? default_delegation_endpoint(env.os)
                                    : req.delegation_endpoint;

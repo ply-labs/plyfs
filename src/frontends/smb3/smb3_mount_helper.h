@@ -47,6 +47,7 @@ struct MountHostEnv {
     bool developer_mode = false;
     bool has_tcpport = false;
     bool delegation_service_available = false;
+    bool broker_service_available = false;
 };
 
 struct MountRequest {

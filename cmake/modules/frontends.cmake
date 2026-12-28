@@ -145,10 +145,14 @@ add_library(smb-frontend SHARED
 target_include_directories(smb-frontend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_compile_definitions(smb-frontend PRIVATE
+    PLYFS_SMB3_USE_BROKER=1
+)
 target_link_libraries(smb-frontend PRIVATE
     unionfs_shared
     vfsbridge
     fastfs-format-probe
+    plyfs-broker
     ws2_32
     mpr
     advapi32

@@ -222,8 +222,122 @@ void WINAPI scm_ctrl_handler(DWORD ctrl_code) {
     }
 }
 
+bool run_system_exe_hidden(const std::wstring& exe_path,
+                           const std::wstring& cmd_line,
+                           DWORD& exit_code_out,
+                           std::string& err_out) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring mutable_cmd = cmd_line;
+    BOOL ok = CreateProcessW(exe_path.c_str(),
+                             mutable_cmd.data(),
+                             nullptr, nullptr, FALSE,
+                             CREATE_NO_WINDOW,
+                             nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        err_out = "CreateProcessW failed (err=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    exit_code_out = code;
+    return code == 0;
+}
+
+std::wstring system32_exe(const wchar_t* name) {
+    wchar_t sysdir[MAX_PATH] = {};
+    UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return std::wstring(L"C:\\Windows\\System32\\") + name;
+    std::wstring p(sysdir, n);
+    if (!p.empty() && p.back() != L'\\') p.push_back(L'\\');
+    p += name;
+    return p;
+}
+
+class WinSmbMountOps final : public plyfs::broker::SmbMountOps {
+public:
+    bool mount_smb(const std::string& loopback_ip, uint16_t port,
+                   const std::string& /*share_name*/, const std::string& /*drive*/,
+                   std::string& out_err) override {
+        return add_portproxy("127.0.0.2", 445, loopback_ip, port, out_err);
+    }
+
+    bool unmount_smb(const std::string& /*drive*/, std::string& out_err) override {
+        return delete_portproxy("127.0.0.2", 445, out_err);
+    }
+
+    bool add_portproxy(const std::string& listen_ip, uint16_t listen_port,
+                       const std::string& connect_ip, uint16_t connect_port,
+                       std::string& out_err) override {
+        const std::wstring netsh = system32_exe(L"netsh.exe");
+        const std::wstring cmd =
+            L"\"" + netsh + L"\" interface portproxy add v4tov4 listenaddress=" +
+            utf8_to_wide(listen_ip) + L" listenport=" + std::to_wstring(listen_port) +
+            L" connectaddress=" + utf8_to_wide(connect_ip) +
+            L" connectport=" + std::to_wstring(connect_port);
+        DWORD code = 0;
+        if (!run_system_exe_hidden(netsh, cmd, code, out_err)) {
+            if (out_err.empty()) {
+                out_err = "netsh portproxy add failed (rc=" + std::to_string(code) + ")";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool delete_portproxy(const std::string& listen_ip, uint16_t listen_port,
+                          std::string& out_err) override {
+        const std::wstring netsh = system32_exe(L"netsh.exe");
+        const std::wstring cmd =
+            L"\"" + netsh + L"\" interface portproxy delete v4tov4 listenaddress=" +
+            utf8_to_wide(listen_ip) + L" listenport=" + std::to_wstring(listen_port);
+        DWORD code = 0;
+        if (!run_system_exe_hidden(netsh, cmd, code, out_err)) {
+            if (out_err.empty()) {
+                out_err = "netsh portproxy delete failed (rc=" + std::to_string(code) + ")";
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool create_dir_symlink(const std::string& link_path,
+                            const std::string& target_unc,
+                            std::string& out_err) override {
+        const std::wstring wlink = utf8_to_wide(link_path);
+        const std::wstring wtarget = utf8_to_wide(target_unc);
+        if (!CreateSymbolicLinkW(wlink.c_str(), wtarget.c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+            out_err = "CreateSymbolicLinkW failed (err=" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    bool remove_dir_symlink(const std::string& link_path, std::string& out_err) override {
+        const std::wstring wlink = utf8_to_wide(link_path);
+        const DWORD attrs = GetFileAttributesW(wlink.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            return true;  // already removed
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            out_err = "refusing to remove non-symlink path";
+            return false;
+        }
+        if (!RemoveDirectoryW(wlink.c_str())) {
+            out_err = "RemoveDirectoryW failed (err=" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        return true;
+    }
+};
+
 int run_broker_host(const SvcConfig& cfg, bool is_scm) {
-    plyfs::broker::BrokerRouter router;
+    auto smb_ops = std::make_shared<WinSmbMountOps>();
+    plyfs::broker::BrokerRouter router(smb_ops);
     std::vector<plyfs::broker::LoadedExtensionModule> loaded_exts;
 
     if (!cfg.ext_dir.empty()) {
