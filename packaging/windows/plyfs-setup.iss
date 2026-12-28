@@ -2273,6 +2273,38 @@ begin
     Log('Upgrade rollback restore failed (robocopy exit=' + IntToStr(ResultCode) + ')');
 end;
 
+procedure EnsureSystemAutoUpdateConfig();
+var
+  ProgDataDir, SysCfgPath: string;
+  Raw: AnsiString;
+  CfgText: string;
+begin
+  ProgDataDir := ExpandConstant('{commonappdata}\PlyFS');
+  ForceDirectories(ProgDataDir);
+  SysCfgPath := ProgDataDir + '\config.toml';
+  if not FileExists(SysCfgPath) then begin
+    SaveStringToFile(
+      SysCfgPath,
+      '[update]' + #13#10 + 'mode = "auto"' + #13#10 + 'channel = "stable"' + #13#10,
+      False);
+    Exit;
+  end;
+  if not LoadStringFromFile(SysCfgPath, Raw) then
+    Exit;
+  CfgText := String(Raw);
+  if (Pos('mode = "auto"', CfgText) > 0) or (Pos('mode = "off"', CfgText) > 0) then
+    Exit;
+  if Pos('mode = "notify"', CfgText) > 0 then begin
+    StringChangeEx(CfgText, 'mode = "notify"', 'mode = "auto"', True);
+    SaveStringToFile(SysCfgPath, CfgText, False);
+  end else if Pos('[update]', CfgText) = 0 then begin
+    SaveStringToFile(
+      SysCfgPath,
+      #13#10 + '[update]' + #13#10 + 'mode = "auto"' + #13#10,
+      True);
+  end;
+end;
+
 procedure WriteInstallMetaAndUpdateTasks(const AppDir, BinDir, PlyfsExe: string);
 var
   Edition, InstallMode, ElevatedStr, JsonText: string;
@@ -2304,6 +2336,7 @@ begin
   SaveStringToFile(AppDir + '\install-meta.json', JsonText, False);
 
   if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then begin
+    EnsureSystemAutoUpdateConfig();
     Exec('schtasks.exe',
          '/Create /F /TN "PlyFS-AutoUpdate" /RU SYSTEM /RL HIGHEST /SC DAILY /ST 03:30 /TR "\"' + PlyfsExe + '\" update --apply-elevated"',
          '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
