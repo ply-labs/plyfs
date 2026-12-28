@@ -77,6 +77,7 @@ typedef int (*PlyfsBrokerRegisterExtensionFn)(const PlyfsBrokerHostApiC* host_ap
 
 #if defined(__cplusplus) && defined(_WIN32)
 #include "broker_core.h"
+#include "broker_extension_policy.h"
 
 #include <string>
 #include <vector>
@@ -90,8 +91,15 @@ struct LoadedExtensionModule {
 
 // Fail-closed extension loader:
 // - Rejects relative paths or ".." traversal.
+// - Evaluates `policy` (opt-in allowlist / disable list / optional SHA-256 pin) before LoadLibraryExW.
 // - Loads *.dll from `ext_dir` using LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32.
 // - Invokes exported `plyfs_broker_register_extension`.
+bool load_broker_extensions_from_dir(BrokerRouter& router,
+                                     const std::wstring& ext_dir,
+                                     const ExtensionLoadPolicy& policy,
+                                     std::vector<LoadedExtensionModule>& out_loaded,
+                                     std::string& out_err);
+
 bool load_broker_extensions_from_dir(BrokerRouter& router,
                                      const std::wstring& ext_dir,
                                      std::vector<LoadedExtensionModule>& out_loaded,

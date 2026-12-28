@@ -2,6 +2,7 @@
 
 #include "broker_core.h"
 #include "broker_extension_api.h"
+#include "broker_extension_policy.h"
 #include "broker_pipe_win.h"
 #include "broker_protocol.h"
 
@@ -27,6 +28,11 @@ struct SvcConfig {
     std::wstring service_name = kDefaultServiceName;
     std::wstring pipe_name = plyfs::broker::kDefaultBrokerPipeName;
     std::wstring ext_dir;
+    std::wstring ext_config;
+    std::vector<std::string> enable_exts;
+    std::vector<std::string> disable_exts;
+    std::vector<std::string> pin_sha256_specs;
+    bool require_sha256 = false;
     std::string ready_file;
     bool allow_authenticated_users = true;
     bool console_mode = false;
@@ -56,11 +62,16 @@ void print_usage() {
         "  --uninstall      Remove Windows Service (requires Administrator)\n"
         "  --help           Show this help\n"
         "Options:\n"
-        "  --service-name <name>   SCM service name (default: PlyfsBrokerSvc)\n"
-        "  --broker-pipe <path>    Named Pipe path (default: \\\\.\\pipe\\plyfs-broker)\n"
-        "  --ext-dir <abs_dir>     Load broker extension DLLs from directory\n"
-        "  --admin-only            Restrict pipe DACL to SYSTEM and Administrators\n"
-        "  --ready-file <path>     Write READY once pipe server is listening\n");
+        "  --service-name <name>         SCM service name (default: PlyfsBrokerSvc)\n"
+        "  --broker-pipe <path>          Named Pipe path (default: \\\\.\\pipe\\plyfs-broker)\n"
+        "  --ext-dir <abs_dir>           Load broker extension DLLs from directory\n"
+        "  --ext-config <path>           Extension policy file (defaults to <ext-dir>\\extensions.conf if present)\n"
+        "  --enable-ext <name>           Enable specific extension (opt-in mode; repeatable)\n"
+        "  --disable-ext <name>          Disable specific extension (repeatable)\n"
+        "  --pin-sha256 <name>:<hex64>   Pin expected SHA-256 digest for extension (repeatable)\n"
+        "  --require-sha256              Require every loaded extension to match a SHA-256 pin\n"
+        "  --admin-only                  Restrict pipe DACL to SYSTEM and Administrators\n"
+        "  --ready-file <path>           Write READY once pipe server is listening\n");
 }
 
 bool parse_args(int argc, char** argv, SvcConfig& cfg) {
@@ -79,6 +90,7 @@ bool parse_args(int argc, char** argv, SvcConfig& cfg) {
         else if (a == "--uninstall") cfg.uninstall_mode = true;
         else if (a == "--help" || a == "-h") cfg.help_mode = true;
         else if (a == "--admin-only") cfg.allow_authenticated_users = false;
+        else if (a == "--require-sha256") cfg.require_sha256 = true;
         else if (a == "--service-name") {
             const std::string v = need_val("--service-name");
             if (v.empty()) return false;
@@ -91,6 +103,22 @@ bool parse_args(int argc, char** argv, SvcConfig& cfg) {
             const std::string v = need_val("--ext-dir");
             if (v.empty()) return false;
             cfg.ext_dir = utf8_to_wide(v);
+        } else if (a == "--ext-config") {
+            const std::string v = need_val("--ext-config");
+            if (v.empty()) return false;
+            cfg.ext_config = utf8_to_wide(v);
+        } else if (a == "--enable-ext") {
+            const std::string v = need_val("--enable-ext");
+            if (v.empty()) return false;
+            cfg.enable_exts.push_back(v);
+        } else if (a == "--disable-ext") {
+            const std::string v = need_val("--disable-ext");
+            if (v.empty()) return false;
+            cfg.disable_exts.push_back(v);
+        } else if (a == "--pin-sha256") {
+            const std::string v = need_val("--pin-sha256");
+            if (v.empty()) return false;
+            cfg.pin_sha256_specs.push_back(v);
         } else if (a == "--ready-file") {
             const std::string v = need_val("--ready-file");
             if (v.empty()) return false;
@@ -100,6 +128,64 @@ bool parse_args(int argc, char** argv, SvcConfig& cfg) {
             return false;
         }
     }
+    return true;
+}
+
+bool build_effective_extension_policy(const SvcConfig& cfg,
+                                      plyfs::broker::ExtensionLoadPolicy& out_policy,
+                                      std::string& out_err) {
+    out_policy = plyfs::broker::ExtensionLoadPolicy{};
+
+    std::wstring config_path = cfg.ext_config;
+    if (config_path.empty() && !cfg.ext_dir.empty()) {
+        std::wstring candidate = cfg.ext_dir;
+        if (!candidate.empty() && candidate.back() != L'\\' && candidate.back() != L'/') {
+            candidate.push_back(L'\\');
+        }
+        candidate += L"extensions.conf";
+        const DWORD attrs = GetFileAttributesW(candidate.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            config_path = candidate;
+        }
+    }
+
+    if (!config_path.empty()) {
+        if (!plyfs::broker::load_extension_policy_file_wide(config_path, out_policy, out_err)) {
+            return false;
+        }
+    }
+
+    if (!cfg.enable_exts.empty()) {
+        out_policy.allow_all_when_unconfigured = false;
+        for (const auto& name : cfg.enable_exts) {
+            const std::string tok = plyfs::broker::normalize_extension_token(name);
+            if (!plyfs::broker::is_valid_extension_token(tok)) {
+                out_err = "invalid extension name in --enable-ext: " + name;
+                return false;
+            }
+            out_policy.enabled_names.insert(tok);
+        }
+    }
+
+    for (const auto& name : cfg.disable_exts) {
+        const std::string tok = plyfs::broker::normalize_extension_token(name);
+        if (!plyfs::broker::is_valid_extension_token(tok)) {
+            out_err = "invalid extension name in --disable-ext: " + name;
+            return false;
+        }
+        out_policy.disabled_names.insert(tok);
+    }
+
+    for (const auto& spec : cfg.pin_sha256_specs) {
+        if (!plyfs::broker::add_extension_sha256_pin(out_policy, spec, out_err)) {
+            return false;
+        }
+    }
+
+    if (cfg.require_sha256) {
+        out_policy.require_sha256 = true;
+    }
+
     return true;
 }
 
@@ -141,8 +227,14 @@ int run_broker_host(const SvcConfig& cfg, bool is_scm) {
     std::vector<plyfs::broker::LoadedExtensionModule> loaded_exts;
 
     if (!cfg.ext_dir.empty()) {
+        plyfs::broker::ExtensionLoadPolicy policy;
+        std::string policy_err;
+        if (!build_effective_extension_policy(cfg, policy, policy_err)) {
+            std::fprintf(stderr, "[plyfs-svc] extension policy failed: %s\n", policy_err.c_str());
+            return 1;
+        }
         std::string ext_err;
-        if (!plyfs::broker::load_broker_extensions_from_dir(router, cfg.ext_dir, loaded_exts, ext_err)) {
+        if (!plyfs::broker::load_broker_extensions_from_dir(router, cfg.ext_dir, policy, loaded_exts, ext_err)) {
             std::fprintf(stderr, "[plyfs-svc] extension load failed: %s\n", ext_err.c_str());
             return 1;
         }
@@ -230,6 +322,29 @@ int cmd_install(const SvcConfig& cfg) {
         cmdline += L" --ext-dir \"";
         cmdline += cfg.ext_dir;
         cmdline += L"\"";
+    }
+    if (!cfg.ext_config.empty()) {
+        cmdline += L" --ext-config \"";
+        cmdline += cfg.ext_config;
+        cmdline += L"\"";
+    }
+    for (const auto& name : cfg.enable_exts) {
+        cmdline += L" --enable-ext \"";
+        cmdline += utf8_to_wide(name);
+        cmdline += L"\"";
+    }
+    for (const auto& name : cfg.disable_exts) {
+        cmdline += L" --disable-ext \"";
+        cmdline += utf8_to_wide(name);
+        cmdline += L"\"";
+    }
+    for (const auto& spec : cfg.pin_sha256_specs) {
+        cmdline += L" --pin-sha256 \"";
+        cmdline += utf8_to_wide(spec);
+        cmdline += L"\"";
+    }
+    if (cfg.require_sha256) {
+        cmdline += L" --require-sha256";
     }
     if (!cfg.allow_authenticated_users) {
         cmdline += L" --admin-only";
