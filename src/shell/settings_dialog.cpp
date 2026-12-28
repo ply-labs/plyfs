@@ -1366,13 +1366,16 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND cmb_fe = add_tab_child(st, 0, hwnd, L"COMBOBOX", L"",
                                         CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
                                         px + S(134), iy, S(408), S(160), IDC_CMB_FRONTEND, st->font);
-            st->frontend_values = {"auto", "winfsp", "dokan", "projfs"};
+            st->frontend_values = {"auto", "winfsp", "smb", "dokan", "projfs"};
             SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
-                zh ? L"\u81ea\u52a8 \u2014 WinFsp > Dokan > ProjFS\uff08\u63a8\u8350\uff09"
-                   : L"Auto - WinFsp > Dokan > ProjFS (Recommended)"));
+                zh ? L"\u81ea\u52a8 \u2014 WinFsp > SMB3 > Dokan > ProjFS\uff08\u63a8\u8350\uff09"
+                   : L"Auto - WinFsp > SMB3 > Dokan > ProjFS (Recommended)"));
             SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
                 zh ? L"WinFsp\uff08\u63a8\u8350\u96f6\u76d8\u5199\u5165\u4e3b\u5f15\u64ce\uff09"
                    : L"WinFsp (Recommended primary zero-write engine)"));
+            SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
+                zh ? L"SMB3 Loopback\uff08\u7eaf MIT \u514d\u9a71\u96f6\u6c34\u5316\u9996\u9009\uff09"
+                   : L"SMB3 Loopback (Pure MIT driverless zero-hydration)"));
             SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
                 zh ? L"Dokany 2\uff08\u53ef\u9009\u5907\u9009\u5f15\u64ce\uff09"
                    : L"Dokany 2 (Optional secondary engine)"));

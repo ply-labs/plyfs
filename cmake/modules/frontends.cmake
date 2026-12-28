@@ -135,6 +135,35 @@ set_target_properties(projfs-frontend PROPERTIES
     PREFIX ""
 )
 
+# SMB3 Loopback 前端插件（纯 MIT 免驱零水化第一公民）
+add_library(smb-frontend SHARED
+    src/frontends/smb3/smb_frontend.cpp
+    src/frontends/smb3/smb3_loopback_server.cpp
+    src/frontends/smb3/smb3_mount_helper.cpp
+    src/frontends/frontend_auto_router.cpp
+)
+target_include_directories(smb-frontend PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(smb-frontend PRIVATE
+    unionfs_shared
+    vfsbridge
+    fastfs-format-probe
+    ws2_32
+    mpr
+    advapi32
+)
+if(MINGW)
+    if(NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "fuse-ld=lld")
+        target_link_options(smb-frontend PRIVATE -Wl,--no-as-needed)
+    endif()
+    target_link_options(smb-frontend PRIVATE -Wl,-u,unionfs_mount)
+endif()
+set_target_properties(smb-frontend PROPERTIES
+    OUTPUT_NAME "smb-frontend"
+    PREFIX ""
+)
+
 if(UNIONFS_BUILD_DOKAN)
     # Dokan 前端插件（LGPL 边界：dokany-frontend.dll）
     set(_dokan_import_lib "")

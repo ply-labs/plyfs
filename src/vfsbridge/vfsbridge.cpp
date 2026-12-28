@@ -277,10 +277,12 @@ bool vfsbridge_available(FrontendType type) {
     case FrontendType::WinFsp: return frontend_available(FrontendType::WinFsp);
     case FrontendType::ProjFs: return frontend_available(FrontendType::ProjFs);
     case FrontendType::Dokan: return frontend_available(FrontendType::Dokan);
+    case FrontendType::Smb: return frontend_available(FrontendType::Smb);
     case FrontendType::Auto:
-        return frontend_available(FrontendType::ProjFs) ||
-               frontend_available(FrontendType::WinFsp) ||
-               frontend_available(FrontendType::Dokan);
+        return frontend_available(FrontendType::WinFsp) ||
+               frontend_available(FrontendType::Smb) ||
+               frontend_available(FrontendType::Dokan) ||
+               frontend_available(FrontendType::ProjFs);
     default: return false;
     }
 }
@@ -291,6 +293,7 @@ const char *vfsbridge_type_name(FrontendType type) {
     case FrontendType::WinFsp: return "winfsp";
     case FrontendType::ProjFs: return "projfs";
     case FrontendType::Dokan:  return "dokan";
+    case FrontendType::Smb:    return "smb";
     default:                   return "unknown";
     }
 }
@@ -321,13 +324,16 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
                 resolved = FrontendType::ProjFs;
             else
                 return fail("preopened readonly lower requires ProjFS");
+        } else if (frontend_available(FrontendType::WinFsp)) {
+            resolved = FrontendType::WinFsp;
+        } else if (!needs_writable_backend_frontend &&
+                   frontend_available(FrontendType::Smb)) {
+            resolved = FrontendType::Smb;
         } else if (frontend_available(FrontendType::Dokan)) {
             resolved = FrontendType::Dokan;
         } else if (!needs_writable_backend_frontend &&
                    frontend_available(FrontendType::ProjFs)) {
             resolved = FrontendType::ProjFs;
-        } else if (frontend_available(FrontendType::WinFsp)) {
-            resolved = FrontendType::WinFsp;
         } else {
             return fail("no filesystem frontend available");
         }
@@ -360,6 +366,7 @@ bool vfsbridge_frontend_name_available(const char *name) {
     if (key == "winfsp") return vfsbridge_available(FrontendType::WinFsp);
     if (key == "projfs") return vfsbridge_available(FrontendType::ProjFs);
     if (key == "dokan") return vfsbridge_available(FrontendType::Dokan);
+    if (key == "smb" || key == "smb3" || key == "smb-loopback") return vfsbridge_available(FrontendType::Smb);
 
     VfsFrontendAvailable avail = nullptr;
     {
@@ -382,6 +389,7 @@ std::unique_ptr<VfsFrontend> create_vfsbridge_by_name(
     if (key == "winfsp") return create_vfsbridge(FrontendType::WinFsp, config, error_out);
     if (key == "projfs") return create_vfsbridge(FrontendType::ProjFs, config, error_out);
     if (key == "dokan") return create_vfsbridge(FrontendType::Dokan, config, error_out);
+    if (key == "smb" || key == "smb3" || key == "smb-loopback") return create_vfsbridge(FrontendType::Smb, config, error_out);
 
     if (key.empty()) {
         if (error_out) *error_out = "empty frontend name";

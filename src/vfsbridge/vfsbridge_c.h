@@ -44,6 +44,7 @@ enum VfsbridgeFrontendType {
     VFSBRIDGE_FRONTEND_AUTO = 0,    /* 自动选择（.dwarfs→ProjFS，目录→WinFsp） */
     VFSBRIDGE_FRONTEND_WINFSP = 1,
     VFSBRIDGE_FRONTEND_PROJFS = 2,
+    VFSBRIDGE_FRONTEND_SMB = 3,
 };
 
 /* 不透明句柄 */

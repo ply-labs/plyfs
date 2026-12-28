@@ -304,6 +304,14 @@
   ],
   "plugins": [
     {
+      "dll": "smb-frontend.dll",
+      "mode": "common",
+      "option": "",
+      "spdx": "MIT",
+      "installed_licenses": [],
+      "notes": "Project MIT loopback SMB3 zero-hydration driverless frontend plugin."
+    },
+    {
       "dll": "projfs-frontend.dll",
       "mode": "common",
       "option": "",

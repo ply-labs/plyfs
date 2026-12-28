@@ -831,8 +831,8 @@ std::vector<ManifestPluginEntry> list_external_frontends(
         if (plugin.kind != "frontend") continue;
         if (!is_license_allowed_for_package(plugin.license)) continue;
         if (plugin.frontend.empty()) continue;
-        if (plugin.frontend == "winfsp" || plugin.frontend == "dokan" ||
-            plugin.frontend == "projfs") {
+        if (plugin.frontend == "winfsp" || plugin.frontend == "smb" ||
+            plugin.frontend == "dokan" || plugin.frontend == "projfs") {
             continue;
         }
         bool dup = false;

@@ -135,6 +135,9 @@ int main() {
         check(!cfg.allow_unsigned_driver_dll,
               "allow_unsigned_driver_dll remains false after rejected user set");
 
+        check(set_config_key_value("default_frontend", "smb3", &cfg, false, &err) &&
+              cfg.default_frontend == "smb",
+              "set_config_key_value normalizes default_frontend=smb3 to smb", err);
         check(set_config_key_value("default_frontend", "winfsp", &cfg, false, &err),
               "set_config_key_value accepts default_frontend=winfsp", err);
         check(set_config_key_value("memory_profile", "performance", &cfg, false, &err),

@@ -32,6 +32,7 @@ constexpr bool service_owned_frontend_request_allowed(
 {
     return frontend == FASTFS_FRONTEND_AUTO ||
            frontend == FASTFS_FRONTEND_WINFSP ||
+           frontend == FASTFS_FRONTEND_SMB ||
            frontend == FASTFS_FRONTEND_DOKAN ||
            frontend == FASTFS_FRONTEND_PROJFS;
 }
@@ -40,6 +41,7 @@ constexpr bool service_owned_auto_frontend_candidate_allowed(
     uint32_t frontend) noexcept
 {
     return frontend == FASTFS_FRONTEND_WINFSP ||
+           frontend == FASTFS_FRONTEND_SMB ||
            frontend == FASTFS_FRONTEND_DOKAN ||
            frontend == FASTFS_FRONTEND_PROJFS;
 }
@@ -77,6 +79,7 @@ inline uint32_t resolve_configured_default_frontend_id(
     while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
         raw.pop_back();
 
+    if (raw == "smb" || raw == "smb3" || raw == "smb-loopback") return FASTFS_FRONTEND_SMB;
     if (raw == "dokan") return FASTFS_FRONTEND_DOKAN;
     if (raw == "projfs") return FASTFS_FRONTEND_PROJFS;
     if (raw == "winfsp") {
@@ -118,6 +121,7 @@ inline std::string resolve_configured_external_frontend_name()
         raw.pop_back();
 
     if (raw.empty() || raw == "auto" || raw == "winfsp" ||
+        raw == "smb" || raw == "smb3" || raw == "smb-loopback" ||
         raw == "dokan" || raw == "projfs" || raw.size() > 48) {
         return {};
     }
@@ -137,6 +141,7 @@ inline const char *frontend_id_display_name(uint32_t frontend) noexcept
     case FASTFS_FRONTEND_DOKAN:  return "dokan";
     case FASTFS_FRONTEND_PROJFS: return "projfs";
     case FASTFS_FRONTEND_WINFSP: return "winfsp";
+    case FASTFS_FRONTEND_SMB:    return "smb";
     case FASTFS_FRONTEND_AUTO:   return "auto";
     default:                     return "unknown";
     }

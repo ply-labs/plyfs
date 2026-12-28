@@ -166,6 +166,7 @@ Assert-Condition ($registrationCheck -match 'PASS:') 'Shell 注册工具未报�
 
 $expectedPlugins = @(
     'projfs-frontend.dll',
+    'smb-frontend.dll',
     'archive-backend.dll',
     'squashfs-backend.dll',
     'git-backend.dll',
