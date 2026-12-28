@@ -471,6 +471,38 @@ install(TARGETS plyfs-env
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+# Standalone native C++17 privileged broker Windows Service (pure MIT, opt-in DLL extensions).
+if(NOT TARGET plyfs-broker)
+add_library(plyfs-broker STATIC
+    src/broker/broker_protocol.cpp
+    src/broker/broker_core.cpp
+    src/broker/broker_extension_policy.cpp
+    src/broker/broker_pipe_win.cpp
+    src/broker/broker_extension_loader_win.cpp
+)
+target_include_directories(plyfs-broker PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/broker
+)
+target_link_libraries(plyfs-broker PUBLIC advapi32)
+target_compile_options(plyfs-broker PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+if(NOT TARGET plyfs-svc)
+add_executable(plyfs-svc
+    src/broker/plyfs_svc_main.cpp
+)
+target_link_libraries(plyfs-svc PRIVATE plyfs-broker advapi32)
+target_compile_options(plyfs-svc PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(MINGW)
+    target_link_options(plyfs-svc PRIVATE -static-libgcc -static-libstdc++)
+    target_link_libraries(plyfs-svc PRIVATE -Wl,-Bstatic stdc++ winpthread -Wl,-Bdynamic)
+endif()
+endif()
+install(TARGETS plyfs-svc
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
 # 固定插件 allowlist 的本地 artifact manifest。它不是签名材料，发布时仍
 # 必须结合 T53 的 signer/hash/version 交付链；本地 loader 至少不会接受
 # 同名替换或没有构建记录的 DLL。名称显式列出，不能被 plugins/ 中的任意
