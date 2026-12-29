@@ -76,7 +76,7 @@ target_compile_definitions(plyfs_slab_backend PUBLIC
 target_compile_options(plyfs_slab_backend PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(plyfs_slab_backend PUBLIC Threads::Threads)
 if(LZ4_FOUND AND NOT PLYFS_FUSE_STATIC)
-    target_compile_definitions(plyfs_slab_backend PRIVATE PLYFS_HAVE_LZ4=1)
+    target_compile_definitions(plyfs_slab_backend PUBLIC PLYFS_HAVE_LZ4=1)
     target_link_libraries(plyfs_slab_backend PRIVATE PkgConfig::LZ4)
 endif()
 add_library(plyfs_fuse3_dep INTERFACE)
