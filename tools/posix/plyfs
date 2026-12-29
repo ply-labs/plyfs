@@ -35,7 +35,7 @@ Commands:
 
 Examples:
   plyfs inspect demo-qcow2-iso.qcow2
-  plyfs inspect --allow-remote https://plyfs.github.io/assets/demo-qcow2-iso.qcow2
+  plyfs inspect --allow-remote https://ply-labs.github.io/assets/demo-qcow2-iso.qcow2
   plyfs ls demo-qcow2-iso.qcow2 /
   plyfs cat demo-qcow2-iso.qcow2 /HELLO.TXT
 EOF
@@ -71,7 +71,7 @@ Commands:
 
 Examples:
   plyfs inspect assets/demo-qcow2-iso.qcow2
-  plyfs inspect --allow-remote https://plyfs.github.io/assets/demo-qcow2-iso.qcow2
+  plyfs inspect --allow-remote https://ply-labs.github.io/assets/demo-qcow2-iso.qcow2
   plyfs mount -b assets/demo-qcow2-iso.qcow2 /tmp/plyfs-mnt && cat /tmp/plyfs-mnt/HELLO.TXT
   plyfs mount ./rootfs.erofs /tmp/erofs-mnt --upper /tmp/cow-upper
   plyfs mount ./game-dir /tmp/game-mnt --ro
