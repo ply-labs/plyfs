@@ -52,7 +52,8 @@ bool PosixImageLowerSource::is_http_source_spec(const std::string &spec) noexcep
            low.rfind("s3://", 0) == 0 || low.rfind("dav://", 0) == 0 ||
            low.rfind("davs://", 0) == 0 || low.rfind("webdav://", 0) == 0 ||
            low.rfind("webdavs://", 0) == 0 || low.rfind("ftp://", 0) == 0 ||
-           low.rfind("ftps://", 0) == 0;
+           low.rfind("ftps://", 0) == 0 ||
+           low.rfind("sftp://", 0) == 0;
 }
 
 bool PosixImageLowerSource::open(const std::string &image_spec,

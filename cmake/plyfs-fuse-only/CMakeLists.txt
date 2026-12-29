@@ -454,6 +454,11 @@ if(EXISTS "${UNIONFS_ROOT}/tools/posix/plyfs-env")
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
 endif()
+if(EXISTS "${UNIONFS_ROOT}/tools/posix/mount.plyfs")
+    install(PROGRAMS "${UNIONFS_ROOT}/tools/posix/mount.plyfs"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+endif()
 
 if(PLYFS_FUSE_BUILD_TESTS)
     add_executable(test_fuse3_passthrough

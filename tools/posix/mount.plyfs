@@ -1,0 +1,213 @@
+#!/bin/sh
+# PlyFS util-linux mount(8) / mount.fuse3 helper (MIT).
+# Enables:
+#   mount -t plyfs <source> <mountpoint> [-o ro,upper=/path,allow_other,allow_remote]
+#   mount -t fuse.plyfs <source> <mountpoint> [-o ...]
+#   /etc/fstab entries with fstype `plyfs` or `fuse.plyfs`
+
+set -eu
+
+SELF_PATH=$0
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED=$(readlink -f -- "$SELF_PATH" 2>/dev/null || printf '%s' "$SELF_PATH")
+else
+    RESOLVED=$SELF_PATH
+fi
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
+
+print_help() {
+    cat <<'EOF'
+usage: mount.plyfs <source> <mountpoint> [-o options] [-r] [-w] [-n] [-v] [-f]
+
+Standard util-linux mount(8) helper for PlyFS (FUSE3).
+Install or symlink as /usr/sbin/mount.plyfs (and /usr/sbin/mount.fuse.plyfs) to use:
+  mount -t plyfs <image|dir|url> <mountpoint> [-o ...]
+  mount -t fuse.plyfs <image|dir|url> <mountpoint> [-o ...]
+
+Supported -o options (comma-separated):
+  ro                      Mount read-only (passes --ro)
+  rw                      Mount writable via CoW overlay (default for images)
+  upper=<dir> | cow=<dir> Persistent CoW upper directory (passes --upper <dir>)
+  lower_type=<type>       Explicit lower format hint (passes --lower-type <type>)
+  allow_other             Allow other users to access mount (passes --allow-other)
+  allow_remote            Allow remote http(s)/webdav/sftp URLs (passes --allow-remote)
+  fg | foreground         Stay in foreground instead of daemonizing (-b)
+  defaults, _netdev, nofail, noauto, auto, user, users, relatime, noatime,
+  nodev, nosuid, noexec, async, sync, x-systemd.*
+                          Standard /etc/fstab options (accepted and ignored)
+EOF
+}
+
+find_plyfs_bin() {
+    for cand in \
+        "${PLYFS_BIN:-}" \
+        "$BIN_DIR/plyfs" \
+        "/usr/local/bin/plyfs" \
+        "/usr/bin/plyfs"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    if command -v plyfs >/dev/null 2>&1; then
+        command -v plyfs
+        return 0
+    fi
+    return 1
+}
+
+SOURCE=""
+MOUNTPOINT=""
+OPT_RO=0
+OPT_FG=0
+OPT_UPPER=""
+OPT_LOWER_TYPE=""
+OPT_ALLOW_OTHER=0
+OPT_ALLOW_REMOTE=0
+OPT_FAKE=0
+OPT_VERBOSE=0
+
+parse_opts() {
+    OLD_IFS=$IFS
+    IFS=','
+    for opt in $1; do
+        case "$opt" in
+            ""|defaults|_netdev|nofail|noauto|auto|user|users|owner|group|relatime|noatime|nodiratime|strictatime|nodev|nosuid|noexec|async|sync|rw|x-*|comment=*|helper=*|subtype=*)
+                ;;
+            ro)
+                OPT_RO=1
+                ;;
+            fg|foreground)
+                OPT_FG=1
+                ;;
+            allow_other)
+                OPT_ALLOW_OTHER=1
+                ;;
+            allow_remote)
+                OPT_ALLOW_REMOTE=1
+                ;;
+            upper=*)
+                OPT_UPPER=${opt#upper=}
+                ;;
+            cow=*)
+                OPT_UPPER=${opt#cow=}
+                ;;
+            lower_type=*)
+                OPT_LOWER_TYPE=${opt#lower_type=}
+                ;;
+            *)
+                printf 'mount.plyfs: warning: ignoring unrecognized option: %s\n' "$opt" >&2
+                ;;
+        esac
+    done
+    IFS=$OLD_IFS
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        -o)
+            shift
+            if [ $# -eq 0 ]; then
+                printf 'mount.plyfs: missing argument for -o\n' >&2
+                exit 2
+            fi
+            parse_opts "$1"
+            shift
+            ;;
+        -o*)
+            parse_opts "${1#-o}"
+            shift
+            ;;
+        -r)
+            OPT_RO=1
+            shift
+            ;;
+        -w|-n|-s)
+            shift
+            ;;
+        -v)
+            OPT_VERBOSE=1
+            shift
+            ;;
+        -f)
+            OPT_FAKE=1
+            shift
+            ;;
+        -t)
+            shift
+            [ $# -gt 0 ] && shift
+            ;;
+        --)
+            shift
+            while [ $# -gt 0 ]; do
+                if [ -z "$SOURCE" ]; then
+                    SOURCE=$1
+                elif [ -z "$MOUNTPOINT" ]; then
+                    MOUNTPOINT=$1
+                fi
+                shift
+            done
+            ;;
+        -*)
+            printf 'mount.plyfs: unsupported flag: %s\n' "$1" >&2
+            exit 2
+            ;;
+        *)
+            if [ -z "$SOURCE" ]; then
+                SOURCE=$1
+            elif [ -z "$MOUNTPOINT" ]; then
+                MOUNTPOINT=$1
+            else
+                printf 'mount.plyfs: unexpected extra argument: %s\n' "$1" >&2
+                exit 2
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$SOURCE" ] || [ -z "$MOUNTPOINT" ]; then
+    print_help >&2
+    exit 2
+fi
+
+if [ "$OPT_FAKE" -eq 1 ]; then
+    exit 0
+fi
+
+PLYFS_EXE=$(find_plyfs_bin) || {
+    printf 'mount.plyfs: cannot locate `plyfs` executable (checked %s and PATH)\n' "$BIN_DIR" >&2
+    exit 1
+}
+
+set -- "$PLYFS_EXE" mount "$SOURCE" "$MOUNTPOINT"
+if [ "$OPT_FG" -eq 0 ]; then
+    set -- "$@" -b
+fi
+if [ "$OPT_RO" -eq 1 ] && [ -d "$SOURCE" ]; then
+    set -- "$@" --ro
+fi
+if [ -n "$OPT_UPPER" ]; then
+    set -- "$@" --upper "$OPT_UPPER"
+fi
+if [ -n "$OPT_LOWER_TYPE" ]; then
+    set -- "$@" --lower-type "$OPT_LOWER_TYPE"
+fi
+if [ "$OPT_ALLOW_OTHER" -eq 1 ]; then
+    set -- "$@" --allow-other
+fi
+if [ "$OPT_ALLOW_REMOTE" -eq 1 ]; then
+    set -- "$@" --allow-remote
+fi
+
+if [ "$OPT_VERBOSE" -eq 1 ]; then
+    printf 'mount.plyfs: exec:' >&2
+    printf ' %s' "$@" >&2
+    printf '\n' >&2
+fi
+
+exec "$@"
