@@ -29,9 +29,6 @@ void check(bool cond, const char *msg) {
     }
 }
 
-inline uint16_t rd16_be(const uint8_t *p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
 inline uint32_t rd32_be(const uint8_t *p) {
     return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
