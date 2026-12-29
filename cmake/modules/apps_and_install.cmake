@@ -183,6 +183,9 @@ foreach(_opt_backend_src
 )
     if(EXISTS "${_opt_backend_src}")
         target_sources(plyfs-sdk PRIVATE "${_opt_backend_src}")
+        if(WIN32)
+            set_source_files_properties("${_opt_backend_src}" PROPERTIES COMPILE_DEFINITIONS "S_IFLNK=0120000")
+        endif()
     endif()
 endforeach()
 target_include_directories(plyfs-sdk PUBLIC
