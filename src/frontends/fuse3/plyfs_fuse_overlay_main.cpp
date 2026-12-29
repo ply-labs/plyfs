@@ -18,6 +18,7 @@
 #include "control/control_protocol.h"
 #include "control/uds_auth.h"
 #include "fuse3_overlay_ops.h"
+#include "fuse3_overlay_ll.h"
 #include "fuse3_posix_bridge.h"
 #include "git_lower.h"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
@@ -99,7 +100,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel] [--no-writeback-cache] [--with-open] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -120,6 +121,7 @@ public:
     ~OverlayControlThread() { stop(); }
 
     void set_fuse(struct fuse *f) { fuse_.store(f, std::memory_order_release); }
+    void set_lowlevel(plyfs_fuse::FuseOverlayLowLevel *ll) { ll_fuse_.store(ll, std::memory_order_release); }
 
     int listen_fd() const { return listen_fd_; }
 
@@ -288,6 +290,9 @@ private:
             if (!hc.empty()) resp.fields["head_commit"] = hc;
         } else if (req.cmd == "SNAP_CREATE") {
             const std::string name = req.fields["name"];
+            if (auto *ll = ll_fuse_.load(std::memory_order_acquire)) {
+                ll->flush_and_release_all_handles();
+            }
             const int rc = store_->create_snapshot(snapshots_dir_, name);
             if (rc != 0) {
                 resp.ok = false;
@@ -320,6 +325,12 @@ private:
                 store_->list_upper_dirty(&before_dirty, 65536, nullptr, nullptr);
             }
 #endif
+            auto *ll_rb = ll_fuse_.load(std::memory_order_acquire);
+            std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> ll_before_dirty;
+            if (ll_rb) {
+                ll_rb->flush_and_release_all_handles();
+                store_->list_upper_dirty(&ll_before_dirty, 65536, nullptr, nullptr);
+            }
             const int rc = store_->rollback_snapshot(snapshots_dir_, name);
             if (rc != 0) {
                 resp.ok = false;
@@ -355,6 +366,15 @@ private:
                     }
                 }
 #endif
+                if (ll_rb) {
+                    std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> ll_after_dirty;
+                    store_->list_upper_dirty(&ll_after_dirty, 65536, nullptr, nullptr);
+                    std::vector<std::string> inv_vec;
+                    inv_vec.push_back("/");
+                    for (const auto &e : ll_before_dirty) inv_vec.push_back(e.path);
+                    for (const auto &e : ll_after_dirty) inv_vec.push_back(e.path);
+                    ll_rb->invalidate_paths(inv_vec);
+                }
                 resp.fields["name"] = name;
             }
         } else if (req.cmd == "SNAP_DELETE") {
@@ -549,6 +569,7 @@ private:
     std::map<std::string, std::pair<std::string, std::shared_ptr<plyfs_fuse::LowerSource>>> dynamic_submounts_;
     plyfs_fuse::OverlayStore *store_ = nullptr;
     std::atomic<struct fuse *> fuse_{nullptr};
+    std::atomic<plyfs_fuse::FuseOverlayLowLevel *> ll_fuse_{nullptr};
     int listen_fd_ = -1;
     int wake_pipe_[2]{-1, -1};
     std::atomic<bool> stop_{false};
@@ -587,6 +608,10 @@ struct OverlayMountArgs {
     bool single_thread_explicit = false;
     int max_threads = 0;
     double cache_timeout_sec = -1.0;
+    bool lowlevel = false;
+    bool writeback_cache = true;
+    bool writeback_cache_explicit = false;
+    bool no_open_support = true;
     std::string daemon_sock;
     bool exit_when_empty = false;
     bool debug = false;
@@ -684,6 +709,30 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.daemon_sock = args[++i];
         } else if (arg == "--exit-when-empty") {
             cfg.exit_when_empty = true;
+        } else if (arg == "--lowlevel") {
+            cfg.lowlevel = true;
+        } else if (arg == "--highlevel") {
+            cfg.lowlevel = false;
+        } else if (arg == "--fuse-engine" && need_val()) {
+            const std::string &v = args[++i];
+            if (v == "lowlevel" || v == "ll") {
+                cfg.lowlevel = true;
+            } else if (v == "highlevel" || v == "hl") {
+                cfg.lowlevel = false;
+            } else {
+                if (err_out) *err_out = "Invalid --fuse-engine: " + v;
+                return false;
+            }
+        } else if (arg == "--no-writeback-cache") {
+            cfg.writeback_cache = false;
+            cfg.writeback_cache_explicit = true;
+        } else if (arg == "--writeback-cache") {
+            cfg.writeback_cache = true;
+            cfg.writeback_cache_explicit = true;
+        } else if (arg == "--with-open") {
+            cfg.no_open_support = false;
+        } else if (arg == "--no-open") {
+            cfg.no_open_support = true;
         } else if (arg == "--debug") {
             cfg.debug = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -714,6 +763,7 @@ struct MountedOverlayInstance {
     std::unique_ptr<OverlayControlThread> ctl;
     plyfs_fuse::FuseOverlayContext ctx{};
     struct fuse *fuse = nullptr;
+    std::unique_ptr<plyfs_fuse::FuseOverlayLowLevel> ll_fuse;
     std::thread loop_thread;
     std::atomic<bool> exited{false};
     int loop_rc = 0;
@@ -1027,6 +1077,35 @@ struct MountedOverlayInstance {
             return false;
         }
 
+        if (cfg.lowlevel) {
+            plyfs_fuse::FuseOverlayLowLevelConfig ll_cfg;
+            ll_cfg.store = store.get();
+            ll_cfg.ready_file_path = cfg.ready_file;
+            ll_cfg.kernel_cache_timeout_sec = cfg.cache_timeout_sec;
+            // Default writeback_cache=false when no_open_support=true:
+            // - On SlabUpper, sync WAL writes avoid evict_inode SETATTR storms and
+            //   background flush contention (3.2x faster git_obj_r2).
+            // - On POSIX upper, sync writes avoid pinning 0444 FDs across deferred
+            //   writeback, keeping open FDs strictly bounded by the 256-entry LRU.
+            ll_cfg.writeback_cache = cfg.writeback_cache_explicit
+                ? cfg.writeback_cache
+                : (!cfg.no_open_support && !store->is_slab_upper());
+            ll_cfg.no_open_support = cfg.no_open_support;
+            ll_fuse = std::make_unique<plyfs_fuse::FuseOverlayLowLevel>(ll_cfg);
+            if (!ll_fuse->mount(cfg.mount_dir, prog_name, cfg.allow_other, cfg.debug, err_out)) {
+                ll_fuse.reset();
+                ctl->stop();
+                ctl.reset();
+                store->close();
+                store.reset();
+                return false;
+            }
+            if (ctl) {
+                ctl->set_lowlevel(ll_fuse.get());
+            }
+            return true;
+        }
+
         ctx.store = store.get();
         ctx.ready_file_path = cfg.ready_file;
         ctx.kernel_cache_timeout_sec = cfg.cache_timeout_sec;
@@ -1064,7 +1143,11 @@ struct MountedOverlayInstance {
 
     void start_loop_thread() {
         loop_thread = std::thread([this]() {
-            loop_rc = run_overlay_fuse_loop(fuse, single_thread, max_threads);
+            if (ll_fuse) {
+                loop_rc = ll_fuse->run_loop(single_thread, max_threads);
+            } else {
+                loop_rc = run_overlay_fuse_loop(fuse, single_thread, max_threads);
+            }
             exited.store(true);
         });
     }
@@ -1072,6 +1155,10 @@ struct MountedOverlayInstance {
     void stop_and_close() {
         if (ctl) {
             ctl->set_fuse(nullptr);
+            ctl->set_lowlevel(nullptr);
+        }
+        if (ll_fuse) {
+            ll_fuse->exit_and_unmount();
         }
         if (fuse) {
             fuse_exit(fuse);
@@ -1079,6 +1166,10 @@ struct MountedOverlayInstance {
         }
         if (loop_thread.joinable()) {
             loop_thread.join();
+        }
+        if (ll_fuse) {
+            ll_fuse->destroy();
+            ll_fuse.reset();
         }
         if (fuse) {
             fuse_destroy(fuse);
@@ -1482,9 +1573,13 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "%s\n", open_err.c_str());
             exit_rc = (open_err.find("--allow-remote") != std::string::npos) ? 2 : 1;
         } else {
-            struct fuse_session *se = fuse_get_session(single.fuse);
+            struct fuse_session *se = single.ll_fuse
+                ? single.ll_fuse->session()
+                : fuse_get_session(single.fuse);
             const bool sig_ok = (se != nullptr && fuse_set_signal_handlers(se) == 0);
-            const int loop_rc = run_overlay_fuse_loop(single.fuse, single.single_thread, single.max_threads);
+            const int loop_rc = single.ll_fuse
+                ? single.ll_fuse->run_loop(single.single_thread, single.max_threads)
+                : run_overlay_fuse_loop(single.fuse, single.single_thread, single.max_threads);
             if (sig_ok) fuse_remove_signal_handlers(se);
             // Shield graceful teardown (SlabUpper Footer/ECC flush & fsync) from follow-up SIGTERM/SIGINT
             std::signal(SIGTERM, SIG_IGN);
