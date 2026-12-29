@@ -487,17 +487,20 @@ public:
         : budget_bytes_(budget_bytes) {}
 
     void set_budget(size_t budget_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
         budget_bytes_ = budget_bytes;
         evict_to_budget();
     }
 
     void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
         map_.clear();
         lru_.clear();
         used_bytes_ = 0;
     }
 
     bool copy_range(uint64_t node_id, uint64_t offset, void *dst, size_t len, size_t *got) {
+        std::lock_guard<std::mutex> lk(mu_);
         auto it = map_.find(node_id);
         if (it == map_.end()) {
             misses_++;
@@ -518,28 +521,15 @@ public:
     }
 
     void put_full(uint64_t node_id, std::vector<uint8_t> data) {
-        if (budget_bytes_ == 0 || data.size() > kHotCacheMaxFileBytes) {
-            erase(node_id);
-            return;
-        }
-        auto it = map_.find(node_id);
-        if (it != map_.end()) {
-            used_bytes_ -= it->second->data.size();
-            it->second->data = std::move(data);
-            used_bytes_ += it->second->data.size();
-            lru_.splice(lru_.begin(), lru_, it->second);
-        } else {
-            used_bytes_ += data.size();
-            lru_.push_front(Entry{node_id, std::move(data)});
-            map_[node_id] = lru_.begin();
-        }
-        evict_to_budget();
+        std::lock_guard<std::mutex> lk(mu_);
+        put_full_locked(node_id, std::move(data));
     }
 
     void patch_or_evict(uint64_t node_id, uint64_t offset, const void *src, size_t len,
                         uint64_t new_file_size) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (budget_bytes_ == 0 || new_file_size > kHotCacheMaxFileBytes) {
-            erase(node_id);
+            erase_locked(node_id);
             return;
         }
         auto it = map_.find(node_id);
@@ -547,7 +537,7 @@ public:
             if (offset == 0 && len == new_file_size) {
                 std::vector<uint8_t> buf(len);
                 if (len > 0) std::memcpy(buf.data(), src, len);
-                put_full(node_id, std::move(buf));
+                put_full_locked(node_id, std::move(buf));
             }
             return;
         }
@@ -565,8 +555,9 @@ public:
     }
 
     void truncate(uint64_t node_id, uint64_t new_size) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (new_size > kHotCacheMaxFileBytes) {
-            erase(node_id);
+            erase_locked(node_id);
             return;
         }
         auto it = map_.find(node_id);
@@ -580,6 +571,30 @@ public:
     }
 
     void erase(uint64_t node_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        erase_locked(node_id);
+    }
+
+    size_t used_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return used_bytes_;
+    }
+    uint64_t hits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return hits_;
+    }
+    uint64_t misses() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return misses_;
+    }
+
+private:
+    struct Entry {
+        uint64_t node_id = 0;
+        std::vector<uint8_t> data;
+    };
+
+    void erase_locked(uint64_t node_id) {
         auto it = map_.find(node_id);
         if (it == map_.end()) return;
         used_bytes_ -= it->second->data.size();
@@ -587,15 +602,24 @@ public:
         map_.erase(it);
     }
 
-    size_t used_bytes() const { return used_bytes_; }
-    uint64_t hits() const { return hits_; }
-    uint64_t misses() const { return misses_; }
-
-private:
-    struct Entry {
-        uint64_t node_id = 0;
-        std::vector<uint8_t> data;
-    };
+    void put_full_locked(uint64_t node_id, std::vector<uint8_t> data) {
+        if (budget_bytes_ == 0 || data.size() > kHotCacheMaxFileBytes) {
+            erase_locked(node_id);
+            return;
+        }
+        auto it = map_.find(node_id);
+        if (it != map_.end()) {
+            used_bytes_ -= it->second->data.size();
+            it->second->data = std::move(data);
+            used_bytes_ += it->second->data.size();
+            lru_.splice(lru_.begin(), lru_, it->second);
+        } else {
+            used_bytes_ += data.size();
+            lru_.push_front(Entry{node_id, std::move(data)});
+            map_[node_id] = lru_.begin();
+        }
+        evict_to_budget();
+    }
 
     void evict_to_budget() {
         while (used_bytes_ > budget_bytes_ && !lru_.empty()) {
@@ -606,6 +630,7 @@ private:
         }
     }
 
+    mutable std::mutex mu_;
     size_t budget_bytes_ = kDefaultHotCacheBudgetBytes;
     size_t used_bytes_ = 0;
     uint64_t hits_ = 0;
@@ -696,7 +721,7 @@ struct SlabNode {
     bool is_sparse_cow = false;
     bool is_external_blob = false;
     bool unlinked = false;
-    uint32_t open_handles = 0;
+    std::atomic<uint32_t> open_handles{0};
     std::wstring name;
     std::wstring folded_name;
     FileStat stat{};
@@ -848,10 +873,10 @@ public:
     int open(const std::wstring &path, FileHandle *out, bool writeable = false) override {
         if (!out) return EINVAL;
         if (writeable && read_only_) return EROFS;
-        std::unique_lock<std::shared_mutex> lk(mu_);
+        std::shared_lock<std::shared_mutex> lk(mu_);
         SlabNode *node = resolve_locked(path);
         if (!node) return ENOENT;
-        node->open_handles++;
+        node->open_handles.fetch_add(1, std::memory_order_relaxed);
         *out = new SlabHandle{node->id, writeable};
         return 0;
     }
@@ -925,8 +950,9 @@ public:
         bool external_blob = false;
         uint64_t full_file_size = 0;
 
+        bool need_flush_pending = false;
         {
-            std::unique_lock<std::shared_mutex> lk(mu_);
+            std::shared_lock<std::shared_mutex> lk(mu_);
             auto it = by_id_.find(h->node_id);
             if (it == by_id_.end()) return EBADF;
             SlabNode *node = it->second.get();
@@ -942,10 +968,15 @@ public:
                     if (bytes_read) *bytes_read = got;
                     return 0;
                 }
-                if (node->has_pending) {
-                    if (!flush_node_pending_locked(node)) return EIO;
-                }
+                need_flush_pending = node->has_pending;
             }
+        }
+        if (need_flush_pending) {
+            std::unique_lock<std::shared_mutex> lk(mu_);
+            auto it = by_id_.find(h->node_id);
+            if (it == by_id_.end()) return EBADF;
+            SlabNode *node = it->second.get();
+            if (node->has_pending && !flush_node_pending_locked(node)) return EIO;
         }
 
         if (external_blob) {
@@ -1049,7 +1080,7 @@ public:
         if (offset == 0 && to_read == full_file_size && full_file_size <= kHotCacheMaxFileBytes) {
             const auto *dst = static_cast<const uint8_t *>(buf);
             std::vector<uint8_t> cached(dst, dst + to_read);
-            std::unique_lock<std::shared_mutex> lk(mu_);
+            std::shared_lock<std::shared_mutex> lk(mu_);
             auto it = by_id_.find(h->node_id);
             if (it != by_id_.end() &&
                 !it->second->has_pending &&
@@ -1151,17 +1182,46 @@ public:
         const bool was_writeable = h->writeable;
         delete h;
 
+        if (!was_writeable) {
+            bool need_reap = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(mu_);
+                auto it = by_id_.find(id);
+                if (it != by_id_.end()) {
+                    SlabNode *node = it->second.get();
+                    uint32_t cur = node->open_handles.load(std::memory_order_relaxed);
+                    while (cur > 0 && !node->open_handles.compare_exchange_weak(
+                                          cur, cur - 1, std::memory_order_acq_rel)) {}
+                    if (node->unlinked && cur <= 1) {
+                        need_reap = true;
+                    }
+                }
+            }
+            if (need_reap) {
+                std::unique_lock<std::shared_mutex> lk(mu_);
+                auto it = by_id_.find(id);
+                if (it != by_id_.end() && it->second->unlinked &&
+                    it->second->open_handles.load(std::memory_order_acquire) == 0) {
+                    const bool was_blob = it->second->is_external_blob;
+                    hot_cache_.erase(id);
+                    by_id_.erase(it);
+                    if (was_blob && checkpoints_.empty()) remove_external_blob_file(id);
+                }
+            }
+            return 0;
+        }
+
         std::unique_lock<std::shared_mutex> lk(mu_);
         auto it = by_id_.find(id);
         if (it != by_id_.end()) {
             SlabNode *node = it->second.get();
-            if (was_writeable && !read_only_ && node->has_pending && !node->unlinked) {
+            if (!read_only_ && node->has_pending && !node->unlinked) {
                 flush_node_pending_locked(node);
             }
-            if (node->open_handles > 0) {
-                node->open_handles--;
-            }
-            if (node->unlinked && node->open_handles == 0) {
+            uint32_t cur = node->open_handles.load(std::memory_order_relaxed);
+            while (cur > 0 && !node->open_handles.compare_exchange_weak(
+                                  cur, cur - 1, std::memory_order_acq_rel)) {}
+            if (node->unlinked && node->open_handles.load(std::memory_order_acquire) == 0) {
                 const bool was_blob = node->is_external_blob;
                 hot_cache_.erase(id);
                 by_id_.erase(it);
@@ -1416,6 +1476,14 @@ public:
     int flush(FileHandle fh) override {
         if (read_only_ || !fh) return 0;
         auto *h = static_cast<SlabHandle *>(fh);
+        if (!h->writeable) return 0;
+        {
+            std::shared_lock<std::shared_mutex> lk(mu_);
+            auto it = by_id_.find(h->node_id);
+            if (it == by_id_.end() || !it->second->has_pending || it->second->unlinked) {
+                return 0;
+            }
+        }
         std::unique_lock<std::shared_mutex> lk(mu_);
         auto it = by_id_.find(h->node_id);
         if (it != by_id_.end() && it->second->has_pending && !it->second->unlinked) {
@@ -1488,6 +1556,69 @@ public:
         if (out_exact_basename) *out_exact_basename = node->name;
         if (out_exact_path) *out_exact_path = build_exact_path_locked(node);
         return true;
+    }
+
+    void overlay_lookup(const std::vector<std::string> &segs,
+                        SlabOverlayLookupResult *out) const {
+        *out = SlabOverlayLookupResult{};
+        static const std::wstring kOpaqueKey = fold_leaf(L".wh..opq");
+        static const std::wstring kWhSuffix = fold_leaf(L".wh");
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        if (!root_) return;
+        out->lower_blocked = (root_->children.find(kOpaqueKey) != root_->children.end());
+        if (segs.empty()) {
+            out->exists = true;
+            out->stat = root_->stat;
+            return;
+        }
+        SlabNode *cur = root_;
+        std::wstring key;
+        for (std::size_t i = 0; i < segs.size(); ++i) {
+            const std::string &s = segs[i];
+            bool all_ascii = true;
+            for (unsigned char ch : s) {
+                if (ch >= 0x80u) { all_ascii = false; break; }
+            }
+            if (all_ascii) {
+                key.resize(s.size());
+                for (std::size_t k = 0; k < s.size(); ++k) {
+                    unsigned char c = static_cast<unsigned char>(s[k]);
+#ifdef _WIN32
+                    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+#endif
+                    key[k] = static_cast<wchar_t>(c);
+                }
+            } else {
+                key = fold_leaf(utf8_to_wide(s.data(), s.size()));
+            }
+            const std::size_t base_len = key.size();
+            key.append(kWhSuffix);
+            if (cur->children.find(key) != cur->children.end()) {
+                out->whited_out = true;
+                out->lower_blocked = true;
+                return;
+            }
+            key.resize(base_len);
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) {
+                return;
+            }
+            SlabNode *child = it->second;
+            if (i + 1 == segs.size()) {
+                out->exists = true;
+                out->stat = child->stat;
+                return;
+            }
+            if (!child->is_dir) {
+                out->not_dir = true;
+                return;
+            }
+            cur = child;
+            if (!out->lower_blocked &&
+                cur->children.find(kOpaqueKey) != cur->children.end()) {
+                out->lower_blocked = true;
+            }
+        }
     }
 
     bool create_checkpoint(const std::wstring &name, uint64_t *out_offset) {
@@ -4015,6 +4146,15 @@ bool slab_backend_exact_path(Backend *backend,
     auto *sb = dynamic_cast<SlabBackend *>(backend);
     if (!sb) return false;
     return sb->exact_path_lookup(rel, out_exact_path, out_exact_basename);
+}
+
+int slab_backend_overlay_lookup(Backend *backend,
+                                const std::vector<std::string> &segs,
+                                SlabOverlayLookupResult *out) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb || !out) return EINVAL;
+    sb->overlay_lookup(segs, out);
+    return 0;
 }
 
 bool slab_backend_checkpoint(Backend *backend,
