@@ -164,8 +164,51 @@ void test_windows_planner_matrix() {
     // 6. JSON formatting smoke check
     std::string j = format_mount_plan(win10_user, p5, true);
     check(contains(j, "\"strategy\":\"delegated-service\"") &&
-              contains(j, "\"win_build\":19045"),
-          "JSON plan formatting includes strategy and win_build");
+              contains(j, "\"win_build\":19045") &&
+              contains(j, "\"transport_tier\":\"win10-portproxy-fallback\""),
+          "JSON plan formatting includes strategy, win_build, and transport_tier");
+
+    // 7. Win10 (19045) Admin WITH Wintun + port_445_busy=true -> Tier 2 Wintun Multichannel!
+    MountHostEnv win10_wintun_admin;
+    win10_wintun_admin.os = HostOs::kWindows;
+    win10_wintun_admin.win_build = 19045;
+    win10_wintun_admin.is_admin = true;
+    win10_wintun_admin.has_tcpport = false;
+    win10_wintun_admin.port_445_busy = true;  // LanmanServer stays Running!
+    win10_wintun_admin.wintun_available = true;
+
+    auto p6 = plan_smb_mount(win10_wintun_admin, drv_req);
+    check(p6.ok, "Win10 Admin + Wintun + port_445_busy drive mount ok");
+    check(p6.transport_tier == MountTransportTier::kWin10WintunMultichannel,
+          "Win10 Wintun selects Tier 2 transport_tier");
+    check(p6.uses_wintun && !p6.uses_portproxy && !p6.uses_tcpport,
+          "Win10 Wintun uses Wintun without portproxy or /TCPPORT:");
+    check(p6.multichannel_nics == 2, "Win10 Wintun defaults to 2-NIC Multichannel");
+    check(p6.unc_path == "\\\\10.255.250.2\\plyfs", "Win10 Wintun UNC uses 10.255.250.2");
+    check(p6.mount_commands.size() == 1 && contains(p6.mount_commands[0], "net use Z: \\\\10.255.250.2\\plyfs"),
+          "Win10 Wintun drive command has zero netsh portproxy");
+
+    // 8. Win10 (19045) non-admin WITH Wintun + delegation service -> delegated Tier 2!
+    MountHostEnv win10_wintun_user = win10_wintun_admin;
+    win10_wintun_user.is_admin = false;
+    auto p7 = plan_smb_mount(win10_wintun_user, dir_del);
+    check(p7.ok && p7.uses_wintun && p7.uses_delegation &&
+              p7.strategy == MountStrategy::kDelegatedService &&
+              p7.transport_tier == MountTransportTier::kWin10WintunMultichannel,
+          "Win10 non-admin Wintun dir delegates cleanly to mount service");
+    std::string j2 = format_mount_plan(win10_wintun_admin, p6, true);
+    check(contains(j2, "\"transport_tier\":\"win10-wintun-multichannel\"") &&
+              contains(j2, "\"uses_wintun\":true") &&
+              contains(j2, "\"multichannel_nics\":2"),
+          "JSON plan formatting includes Wintun tier and multichannel_nics");
+
+    // 9. Win10 (19045) WITHOUT Wintun + port_445_busy=true -> Tier 3 unsupported
+    MountHostEnv win10_busy_nowintun = win10_wintun_admin;
+    win10_busy_nowintun.wintun_available = false;
+    auto p8 = plan_smb_mount(win10_busy_nowintun, drv_req);
+    check(!p8.ok && p8.strategy == MountStrategy::kUnsupported &&
+              p8.transport_tier == MountTransportTier::kWin10PortProxyFallback,
+          "Win10 without Wintun and port 445 busy cleanly falls back to unsupported");
 }
 
 void test_posix_planner_matrix() {

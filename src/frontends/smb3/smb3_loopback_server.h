@@ -253,6 +253,10 @@ struct Smb3ServerOptions {
     bool enable_leases = true;          ///< Grant RWH/RH Lease V2 for volatile OS page cache
     uint16_t max_credits = 512u;        ///< Generous credit window for pipelined I/O
     uint32_t multichannel_count = 4u;   ///< Logical RSS interfaces advertised via FSCTL
+    /// Optional explicit IPv4 addresses advertised via FSCTL_QUERY_NETWORK_INTERFACE_INFO
+    /// (e.g. {"10.255.250.2", "10.255.251.2"} for multi-NIC Wintun Multichannel).
+    /// When empty, `multichannel_count` entries of `bind_address` are advertised.
+    std::vector<std::string> multichannel_ipv4_addrs;
     bool enable_shm_portal = true;      ///< Expose .plyfs/portal + SHM Portal + SHM Ring
     uint64_t max_portal_bytes = 128ULL * 1024ULL * 1024ULL;  ///< Per-file SHM portal cap (128 MiB)
     bool enable_zero_copy_wire = true;  ///< Use sendfile() / TransmitFile() for large RO reads

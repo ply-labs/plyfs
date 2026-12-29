@@ -5,6 +5,7 @@
  */
 
 #include "smb3_mount_helper.h"
+#include "smb3_wintun_transport.h"
 
 #if defined(_WIN32) && defined(PLYFS_SMB3_USE_BROKER)
 #include "../../broker/broker_pipe_win.h"
@@ -40,7 +41,7 @@ namespace plyfs_smb3 {
 
 namespace {
 
-constexpr uint32_t kWin11_24H2_Build = 26100;
+[[maybe_unused]] constexpr uint32_t kWin11_24H2_Build = 26100;
 constexpr const char *kWireMagic = "PLYMNT01";
 
 bool is_safe_share_name(const std::string &s) {
@@ -327,6 +328,16 @@ const char *mount_strategy_name(MountStrategy strategy) noexcept {
     }
 }
 
+const char *mount_transport_tier_name(MountTransportTier tier) noexcept {
+    switch (tier) {
+        case MountTransportTier::kWin11TcpPort: return "win11-tcpport";
+        case MountTransportTier::kWin10WintunMultichannel: return "win10-wintun-multichannel";
+        case MountTransportTier::kWin10PortProxyFallback: return "win10-portproxy-fallback";
+        case MountTransportTier::kPosixNative:
+        default: return "posix-native";
+    }
+}
+
 std::string default_delegation_endpoint(plyfs_frontend::HostOs os) {
     if (os == plyfs_frontend::HostOs::kWindows) {
         return R"(\\.\pipe\plyfs-mount-svc)";
@@ -424,6 +435,7 @@ MountHostEnv probe_mount_host_env(const std::string &delegation_endpoint) {
     env.is_admin = probe_windows_is_admin();
     env.developer_mode = probe_windows_developer_mode();
     env.has_tcpport = (env.win_build >= kWin11_24H2_Build);
+    env.wintun_available = probe_wintun_available();
     env.port_445_busy = env.has_tcpport ? false : probe_windows_port_445_busy();
 #else
     env.is_admin = (::geteuid() == 0);
@@ -452,6 +464,72 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
     plan.target_kind = classify_mount_target(req.mount_target, env.os);
 
     if (env.os == plyfs_frontend::HostOs::kWindows) {
+        // Tier 2: Win10 (build < 26100) with Wintun available -> 2-NIC Wintun FastLocalTcp
+        // Multichannel (zero port-445 / LanmanServer conflict, zero portproxy).
+        const bool use_wintun = !env.has_tcpport && env.wintun_available;
+        if (use_wintun) {
+            const std::string primary_ip =
+                req.wintun_primary_ip.empty() ? "10.255.250.2" : req.wintun_primary_ip;
+            uint32_t parsed_ip = 0;
+            if (!parse_ipv4_host_order(primary_ip, &parsed_ip) || has_shell_metachar(primary_ip)) {
+                plan.ok = false;
+                plan.strategy = MountStrategy::kUnsupported;
+                plan.reason = "wintun_primary_ip must be a valid IPv4 address";
+                return plan;
+            }
+            plan.transport_tier = MountTransportTier::kWin10WintunMultichannel;
+            plan.uses_wintun = true;
+            plan.uses_tcpport = false;
+            plan.uses_portproxy = false;
+            plan.multichannel_nics = std::max<uint32_t>(1u, std::min<uint32_t>(req.wintun_nic_count, 4u));
+            plan.unc_path = "\\\\" + primary_ip + "\\" + req.share_name;
+
+            if (plan.target_kind == MountTargetKind::kDriveLetter) {
+                const std::string drv = normalize_drive_letter(req.mount_target);
+                plan.mount_commands.push_back(
+                    "net use " + drv + " " + plan.unc_path + " /persistent:no");
+                plan.unmount_commands.push_back("net use " + drv + " /delete /y");
+            } else {
+                const std::string dir = trim_trailing_sep(req.mount_target);
+                plan.mount_commands.push_back(
+                    "net use " + plan.unc_path + " /persistent:no");
+                plan.mount_commands.push_back(
+                    "cmd.exe /c mklink /D \"" + dir + "\" \"" + plan.unc_path + "\"");
+                plan.unmount_commands.push_back("cmd.exe /c rmdir \"" + dir + "\"");
+                plan.unmount_commands.push_back("net use " + plan.unc_path + " /delete /y");
+            }
+
+            if (!env.is_admin) {
+                const bool can_delegate =
+                    env.delegation_service_available || env.broker_service_available ||
+                    !req.delegation_endpoint.empty();
+                if (can_delegate) {
+                    plan.ok = true;
+                    plan.uses_delegation = true;
+                    plan.strategy = MountStrategy::kDelegatedService;
+                    plan.reason = "Win10 Wintun Multichannel SMB3 mount delegated to plyfs mount service";
+                } else {
+                    plan.ok = false;
+                    plan.strategy = MountStrategy::kNeedsPrivilegedService;
+                    plan.reason =
+                        "Win10 Wintun adapter creation requires Administrator or plyfs-mount-svc (--mount-service)";
+                }
+                return plan;
+            }
+
+            plan.ok = true;
+            plan.strategy = (plan.target_kind == MountTargetKind::kDriveLetter)
+                                ? MountStrategy::kDirectDrive
+                                : MountStrategy::kDirectDirectory;
+            plan.reason = "Win10 multi-NIC Wintun FastLocalTcp SMB3 Multichannel mount (zero port-445 conflict)";
+            return plan;
+        }
+
+        // Tier 1 (Win11 24H2+ /TCPPORT) or Tier 3 (Win10 portproxy fallback when Wintun unavailable)
+        plan.transport_tier = env.has_tcpport
+                                  ? MountTransportTier::kWin11TcpPort
+                                  : MountTransportTier::kWin10PortProxyFallback;
+
         const bool need_portproxy = (req.port != 445) && !env.has_tcpport;
         if (need_portproxy && env.port_445_busy) {
             plan.ok = false;
@@ -459,7 +537,7 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
             plan.reason =
                 "Windows TCP port 445 is owned by LanmanServer (System PID 4); "
                 "loopback SMB3 portproxy cannot bind 127.0.0.2:445 on Windows 10 (build < 26100). "
-                "Use WinFsp/ProjFS or upgrade to Windows 11 24H2+ (/TCPPORT).";
+                "Install wintun.dll for zero-conflict Wintun Multichannel SMB3, or upgrade to Windows 11 24H2+ (/TCPPORT).";
             return plan;
         }
         const bool need_symlink_priv =
@@ -543,6 +621,7 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
 
     if (env.os == plyfs_frontend::HostOs::kMacOs) {
         const std::string dir = trim_trailing_sep(req.mount_target);
+        plan.transport_tier = MountTransportTier::kPosixNative;
         plan.ok = true;
         plan.uses_tcpport = true;
         plan.unc_path = "//" + req.bind_address + ":" + std::to_string(req.port) + "/" + req.share_name;
@@ -557,6 +636,7 @@ MountPlan plan_smb_mount(const MountHostEnv &env, const MountRequest &req) {
 
     if (env.os == plyfs_frontend::HostOs::kLinux) {
         const std::string dir = trim_trailing_sep(req.mount_target);
+        plan.transport_tier = MountTransportTier::kPosixNative;
         plan.uses_tcpport = true;
         plan.unc_path = "//" + req.bind_address + "/" + req.share_name;
         plan.mount_commands.push_back(
@@ -598,12 +678,16 @@ std::string format_mount_plan(const MountHostEnv &env,
             << "\"is_admin\":" << (env.is_admin ? "true" : "false") << ","
             << "\"developer_mode\":" << (env.developer_mode ? "true" : "false") << ","
             << "\"has_tcpport\":" << (env.has_tcpport ? "true" : "false") << ","
+            << "\"wintun_available\":" << (env.wintun_available ? "true" : "false") << ","
             << "\"delegation_service_available\":"
             << (env.delegation_service_available ? "true" : "false") << ","
             << "\"target_kind\":\"" << mount_target_kind_name(plan.target_kind) << "\","
             << "\"strategy\":\"" << mount_strategy_name(plan.strategy) << "\","
+            << "\"transport_tier\":\"" << mount_transport_tier_name(plan.transport_tier) << "\","
             << "\"uses_tcpport\":" << (plan.uses_tcpport ? "true" : "false") << ","
             << "\"uses_portproxy\":" << (plan.uses_portproxy ? "true" : "false") << ","
+            << "\"uses_wintun\":" << (plan.uses_wintun ? "true" : "false") << ","
+            << "\"multichannel_nics\":" << plan.multichannel_nics << ","
             << "\"uses_delegation\":" << (plan.uses_delegation ? "true" : "false") << ","
             << "\"unc_path\":\"" << json_escape(plan.unc_path) << "\","
             << "\"mount_commands\":[";
@@ -624,8 +708,11 @@ std::string format_mount_plan(const MountHostEnv &env,
         << " (win_build=" << env.win_build
         << ", admin=" << (env.is_admin ? "yes" : "no")
         << ", dev_mode=" << (env.developer_mode ? "yes" : "no")
-        << ", tcpport=" << (env.has_tcpport ? "yes" : "no") << ")\n"
+        << ", tcpport=" << (env.has_tcpport ? "yes" : "no")
+        << ", wintun=" << (env.wintun_available ? "yes" : "no") << ")\n"
         << "target_kind: " << mount_target_kind_name(plan.target_kind) << "\n"
+        << "transport_tier: " << mount_transport_tier_name(plan.transport_tier)
+        << " (nics=" << plan.multichannel_nics << ")\n"
         << "strategy: " << mount_strategy_name(plan.strategy)
         << " (ok=" << (plan.ok ? "true" : "false") << ")\n"
         << "unc_path: " << plan.unc_path << "\n"
@@ -705,16 +792,24 @@ MountExecutionResult call_mount_delegation_service(const std::string &endpoint,
 #ifdef _WIN32
     char buf[2048];
     DWORD bytes_read = 0;
-    BOOL ok = CallNamedPipeA(endpoint.c_str(),
-                             const_cast<char *>(payload.data()),
-                             static_cast<DWORD>(payload.size()),
-                             buf,
-                             sizeof(buf) - 1,
-                             &bytes_read,
-                             5000);
+    BOOL ok = FALSE;
+    DWORD last_err = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        ok = CallNamedPipeA(endpoint.c_str(),
+                            const_cast<char *>(payload.data()),
+                            static_cast<DWORD>(payload.size()),
+                            buf,
+                            sizeof(buf) - 1,
+                            &bytes_read,
+                            5000);
+        if (ok) break;
+        last_err = GetLastError();
+        if (last_err != ERROR_FILE_NOT_FOUND && last_err != ERROR_PIPE_BUSY) break;
+        Sleep(5);
+    }
     if (!ok) {
         res.ok = false;
-        res.exit_code = static_cast<int>(GetLastError());
+        res.exit_code = static_cast<int>(last_err);
         res.message = "CallNamedPipeA failed (" + std::to_string(res.exit_code) + ")";
         return res;
     }

@@ -10,6 +10,7 @@
 
 #include "smb3_loopback_server.h"
 #include "smb3_mount_helper.h"
+#include "smb3_wintun_transport.h"
 
 #include "../../contracts/fastfs_runtime_contract.h"
 #include "../../vfsbridge/backend.h"
@@ -303,9 +304,10 @@ public:
         }
 
         auto source = std::make_shared<VfsSmb3ReadonlySource>(std::move(lowers));
+        host_env_ = plyfs_smb3::probe_mount_host_env();
+        const bool use_wintun = !host_env_.has_tcpport && host_env_.wintun_available;
+
         plyfs_smb3::Smb3ServerOptions opts{};
-        opts.bind_address = "127.0.0.1";
-        opts.port = 0; // ephemeral non-445 loopback port
         opts.share_name = "plyfs";
         const bool want_ro = ((config_.mount_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0) &&
                              config_.upper_path.empty() &&
@@ -313,25 +315,61 @@ public:
         opts.read_only = want_ro;
         opts.enable_zero_copy_wire = false;
         opts.enable_shm_portal = false;
+        opts.max_dialect = 0x0300u; // SMB 3.0.0: Multichannel + Large MTU + Lease V2 for Windows mrxsmb20
 
-        server_ = std::make_unique<plyfs_smb3::Smb3LoopbackServer>(std::move(source), opts);
-        if (!server_->start()) {
-            error_ = "SMB3 loopback server failed to start: " + server_->last_error();
-            server_.reset();
-            return 1;
+        plyfs_smb3::WintunTransportOptions wt_opts{};
+        if (use_wintun) {
+            wt_opts.nic_count = 2;
+            wt_opts.mtu = 9000;
+            wt_opts.smb_port = 445;
+            const auto nics = plyfs_smb3::plan_wintun_nics(wt_opts);
+            opts.bind_address = nics.front().server_ip;
+            opts.port = wt_opts.smb_port;
+            opts.max_io_bytes = 1024u * 1024u;
+            opts.multichannel_count = static_cast<uint32_t>(nics.size());
+            opts.multichannel_ipv4_addrs.clear();
+            for (const auto &nic : nics) {
+                opts.multichannel_ipv4_addrs.push_back(nic.server_ip);
+            }
+            server_ = std::make_unique<plyfs_smb3::Smb3LoopbackServer>(std::move(source), opts);
+            wintun_transport_ = std::make_unique<plyfs_smb3::Smb3WintunTransport>(server_.get(), wt_opts);
+            if (!wintun_transport_->start()) {
+                error_ = "SMB3 Wintun transport failed to start: " + wintun_transport_->last_error();
+                wintun_transport_.reset();
+                server_.reset();
+                return 1;
+            }
+        } else {
+            opts.bind_address = "127.0.0.1";
+            opts.port = 0; // ephemeral non-445 loopback port
+            server_ = std::make_unique<plyfs_smb3::Smb3LoopbackServer>(std::move(source), opts);
+            if (!server_->start()) {
+                error_ = "SMB3 loopback server failed to start: " + server_->last_error();
+                server_.reset();
+                return 1;
+            }
         }
 
-        host_env_ = plyfs_smb3::probe_mount_host_env();
         mount_req_ = {};
-        mount_req_.bind_address = server_->bind_address();
-        mount_req_.port = server_->port();
+        mount_req_.bind_address = use_wintun ? "127.0.0.1" : server_->bind_address();
+        mount_req_.port = use_wintun ? wt_opts.smb_port : server_->port();
         mount_req_.share_name = server_->share_name();
         mount_req_.mount_target = normalize_mount_target_utf8(config_.mount_point);
-        mount_req_.delegation_endpoint = host_env_.delegation_service_available ? plyfs_smb3::default_delegation_endpoint(host_env_.os) : "";
+        mount_req_.wintun_nic_count = wt_opts.nic_count;
+        if (use_wintun && !wintun_transport_->nics().empty()) {
+            mount_req_.wintun_primary_ip = wintun_transport_->nics().front().server_ip;
+        }
+        mount_req_.delegation_endpoint = host_env_.delegation_service_available
+                                             ? plyfs_smb3::default_delegation_endpoint(host_env_.os)
+                                             : "";
 
         const auto mres = plyfs_smb3::execute_smb_mount(mount_req_, host_env_);
         if (!mres.ok) {
             error_ = "SMB3 mount failed: " + mres.message;
+            if (wintun_transport_) {
+                wintun_transport_->stop();
+                wintun_transport_.reset();
+            }
             server_->stop();
             server_.reset();
             return 1;
@@ -357,6 +395,10 @@ public:
             (void)plyfs_smb3::execute_smb_unmount(mount_req_, host_env_);
             mounted_ = false;
         }
+        if (wintun_transport_) {
+            wintun_transport_->stop();
+            wintun_transport_.reset();
+        }
         if (server_) {
             server_->stop();
             server_.reset();
@@ -374,6 +416,7 @@ public:
 private:
     FrontendConfig config_;
     std::unique_ptr<plyfs_smb3::Smb3LoopbackServer> server_;
+    std::unique_ptr<plyfs_smb3::Smb3WintunTransport> wintun_transport_;
     plyfs_smb3::MountHostEnv host_env_{};
     plyfs_smb3::MountRequest mount_req_{};
     bool mounted_ = false;

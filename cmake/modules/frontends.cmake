@@ -140,6 +140,7 @@ add_library(smb-frontend SHARED
     src/frontends/smb3/smb_frontend.cpp
     src/frontends/smb3/smb3_loopback_server.cpp
     src/frontends/smb3/smb3_mount_helper.cpp
+    src/frontends/smb3/smb3_wintun_transport.cpp
     src/frontends/frontend_auto_router.cpp
 )
 target_include_directories(smb-frontend PRIVATE
