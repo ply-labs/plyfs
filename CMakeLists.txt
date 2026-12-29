@@ -9,7 +9,7 @@ if(PLYFS_BUILD_RUNTIME AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.runtime.
 endif()
 
 project(plyfs
-    VERSION 0.5.9
+    VERSION 0.6.0
     LANGUAGES C CXX
 )
 

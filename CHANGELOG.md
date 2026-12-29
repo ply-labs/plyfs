@@ -4,6 +4,27 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- **3-Tier Windows SMB2/3 Mount Routing & 2-NIC Wintun Multichannel (`FastLocalTcpEngine`) (#82)**:
+  - Introduced zero-`lwIP`, zero-WinFsp, zero-port-445-conflict 2-NIC Wintun Multichannel (`FastLocalTcpEngine`) with automatic 3-tier Windows routing (`win11-tcpport` -> `win10-wintun-multichannel` -> `win10-portproxy-fallback`), dynamic `wintun.dll` loading, SMB 3.0.0 dialect negotiation in `SmbFrontend`, and Named Pipe retry hardening.
+  - Verified live Windows 10 2-NIC Wintun throughput (`250.1 MB/s` single-thread, `264.5 MB/s` 4-thread sequential, `202.1 MB/s` / `808 IOPS` 8-thread 256 KB random reads) with `LanmanServer` undisturbed and zero leftover virtual adapters.
+- **Standalone `plyfs-smb-loopback` CLI Auto-Routing & Transport Flags (#84)**:
+  - Added `--transport auto|tcp|wintun`, `--wintun`, `--wintun-nics <1..4>`, `--wintun-mtu <1500..9000>`, `--wintun-dll <path>`, and `--no-meta-cache` to `plyfs-smb-loopback`, enabling one-command Windows 10 zero-WinFsp mounts.
+- **Managed Workspace Root, Pure-MIT Auto-Env, UDS Submount Hot-Swap & 36-Tool MCP (#79, #81)**:
+  - Added Managed Workspace Root, explicit escape hatch, pure-MIT auto-env, UDS submount hot-swap, Dev Drive cache env, opt-in native C++17 metadata-only audit, and 36-tool MCP support.
+
+### Performance
+- **Lower-Layer SMB3 Metadata Cache, Batch `QUERY_DIRECTORY` Prefetch & Single-Syscall Host Stat/List (#83)**:
+  - Replaced multi-syscall host stat/list paths with single-syscall `GetFileAttributesExW` / `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` (Windows) and `stat` / `fstatat` (POSIX).
+  - Added a bounded lower-layer metadata & directory cache (`16,384` stat / `1,024` dir entries, 5 s TTL), `has_cow_state_` read-only lock-skip fast path, instant CoW invalidation, batch `QUERY_DIRECTORY` child stat prefetch, and zero-copy per-handle `dir_enum_cache`.
+  - Delivered `5.31x` faster directory enumeration on Linux (`99.98%` hit rate) and `2.21x` cold / `3.10x` warm full-tree walk speedup on a 73.69 GB (2,186-file) Windows 10 game directory (`54.25s -> 24.57s` cold / `17.48s` warm).
+
+### Fixed
+- **SMB2/3 Windows Explorer, Create Parent Check & `QUERY_DIRECTORY` Class 60/63 Compatibility (#77, #78, #80)**:
+  - Hardened `QUERY_INFO` / `QUERY_DIRECTORY` compatibility for Windows Explorer and game launchers, fixed `kCmdCreate` parent-directory existence validation, and corrected `FileIdBothDirectoryInformation` (class 60) / `FileIdFullDirectoryInformation` (class 63) struct offsets.
+
 ## [0.5.9] - 2026-12-28
 
 ### Added
