@@ -582,6 +582,55 @@ bool OverlayStore::add_scratch_mount(const std::string &rel_prefix,
     return true;
 }
 
+int OverlayStore::swap_lower(std::shared_ptr<LowerSource> new_lower,
+                             const std::string &guard_prefix) {
+    if (!new_lower) return -EINVAL;
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    std::string norm_guard = guard_prefix;
+    for (char &c : norm_guard) {
+        if (c == '\\') c = '/';
+    }
+    while (!norm_guard.empty() && norm_guard.front() == '/') norm_guard.erase(norm_guard.begin());
+    while (!norm_guard.empty() && norm_guard.back() == '/') norm_guard.pop_back();
+    const std::string slash_guard = norm_guard.empty() ? std::string{} : ("/" + norm_guard);
+    const std::string slash_guard_dir = slash_guard.empty() ? std::string{} : (slash_guard + "/");
+
+    std::vector<std::shared_ptr<OpenHandle>> to_flush;
+    {
+        std::lock_guard<std::mutex> hlk(handles_mu_);
+        for (const auto &kv : open_handles_) {
+            const auto &oh = kv.second;
+            if (!oh || !oh->is_upper) continue;
+            if (!slash_guard.empty()) {
+                if (oh->fuse_path == slash_guard ||
+                    oh->fuse_path.rfind(slash_guard_dir, 0) == 0) {
+                    return -EBUSY;
+                }
+            }
+            to_flush.push_back(oh);
+        }
+    }
+    for (const auto &oh : to_flush) {
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        if (oh->is_slab && oh->slab_backend && oh->slab_handle) {
+            (void)oh->slab_backend->flush(oh->slab_handle);
+            continue;
+        }
+#endif
+        if (oh->upper_fd >= 0) {
+            (void)::fsync(oh->upper_fd);
+        }
+    }
+    new_lower->set_symlink_policy(symlink_policy_);
+    lower_ = std::move(new_lower);
+    return 0;
+}
+
+std::shared_ptr<LowerSource> OverlayStore::current_lower() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return lower_;
+}
+
 bool OverlayStore::match_scratch_locked(const std::vector<std::string> &segs,
                                         const ScratchMount **sm_out,
                                         std::vector<std::string> *rel_out) const {

@@ -113,6 +113,7 @@ public:
         : sock_path_(std::move(sock_path)),
           snapshots_dir_(std::move(snapshots_dir)),
           mount_dir_(std::move(mount_dir)),
+          base_lower_(lower),
           lower_(std::move(lower)),
           store_(store) {}
 
@@ -396,6 +397,111 @@ private:
                         entries[i].path;
                 }
             }
+        } else if (req.cmd == "SUBMOUNT_ATTACH") {
+            std::string prefix = req.fields["prefix"];
+            const std::string source = req.fields["source"];
+            for (char &c : prefix) {
+                if (c == '\\') c = '/';
+            }
+            while (!prefix.empty() && prefix.front() == '/') prefix.erase(prefix.begin());
+            while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+            if (prefix.empty() || source.empty() || prefix == ".git" || prefix.rfind(".git/", 0) == 0) {
+                resp.ok = false;
+                resp.error_code = "EINVAL";
+                resp.error_errno = EINVAL;
+                resp.message = "invalid_submount_args";
+            } else {
+                std::string open_err;
+                struct stat st{};
+                std::shared_ptr<plyfs_fuse::LowerSource> sm_src;
+                if (::stat(source.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                    auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+                    if (!dir_low->open_root(source, &open_err)) {
+                        resp.ok = false;
+                        resp.error_code = "ERR";
+                        resp.error_errno = EIO;
+                        resp.message = open_err;
+                    } else {
+                        sm_src = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+                    }
+                } else {
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+                    auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
+                    if (!img_low->open(source, "image", &open_err)) {
+                        resp.ok = false;
+                        resp.error_code = "ERR";
+                        resp.error_errno = EIO;
+                        resp.message = open_err;
+                    } else {
+                        sm_src = std::move(img_low);
+                    }
+#else
+                    resp.ok = false;
+                    resp.error_code = "ENOTSUP";
+                    resp.error_errno = ENOTSUP;
+                    resp.message = "submount image requires plyfs-backends";
+#endif
+                }
+                if (resp.ok && sm_src) {
+                    auto prev = dynamic_submounts_;
+                    dynamic_submounts_[prefix] = {
+                        source,
+                        std::make_shared<plyfs_fuse::SubmountLowerSource>(std::move(sm_src), prefix)
+                    };
+                    std::shared_ptr<plyfs_fuse::LowerSource> composed = rebuild_lower_locked();
+                    const int rc = store_->swap_lower(composed, prefix);
+                    if (rc != 0) {
+                        dynamic_submounts_ = std::move(prev);
+                        resp.ok = false;
+                        resp.error_code = (rc == -EBUSY) ? "EBUSY" : "ERR";
+                        resp.error_errno = -rc;
+                        resp.message = std::strerror(-rc);
+                    } else {
+                        lower_ = composed;
+                        invalidate_prefix_dentries(prefix);
+                        resp.fields["prefix"] = prefix;
+                        resp.fields["source"] = source;
+                        resp.fields["count"] = std::to_string(dynamic_submounts_.size());
+                    }
+                }
+            }
+        } else if (req.cmd == "SUBMOUNT_DETACH") {
+            std::string prefix = req.fields["prefix"];
+            for (char &c : prefix) {
+                if (c == '\\') c = '/';
+            }
+            while (!prefix.empty() && prefix.front() == '/') prefix.erase(prefix.begin());
+            while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+            auto it = dynamic_submounts_.find(prefix);
+            if (it == dynamic_submounts_.end()) {
+                resp.ok = false;
+                resp.error_code = "ENOENT";
+                resp.error_errno = ENOENT;
+                resp.message = "submount_not_found";
+            } else {
+                auto prev = dynamic_submounts_;
+                dynamic_submounts_.erase(it);
+                std::shared_ptr<plyfs_fuse::LowerSource> composed = rebuild_lower_locked();
+                const int rc = store_->swap_lower(composed, prefix);
+                if (rc != 0) {
+                    dynamic_submounts_ = std::move(prev);
+                    resp.ok = false;
+                    resp.error_code = (rc == -EBUSY) ? "EBUSY" : "ERR";
+                    resp.error_errno = -rc;
+                    resp.message = std::strerror(-rc);
+                } else {
+                    lower_ = composed;
+                    invalidate_prefix_dentries(prefix);
+                    resp.fields["prefix"] = prefix;
+                    resp.fields["count"] = std::to_string(dynamic_submounts_.size());
+                }
+            }
+        } else if (req.cmd == "SUBMOUNT_LIST") {
+            resp.fields["count"] = std::to_string(dynamic_submounts_.size());
+            std::size_t idx = 0;
+            for (const auto &kv : dynamic_submounts_) {
+                resp.fields["sm." + std::to_string(idx++)] = kv.first + "=" + kv.second.first;
+            }
         } else {
             resp.ok = false;
             resp.error_code = "EINVAL";
@@ -405,10 +511,42 @@ private:
         send_response(cfd, resp);
     }
 
+    std::shared_ptr<plyfs_fuse::LowerSource> rebuild_lower_locked() const {
+        if (dynamic_submounts_.empty()) return base_lower_;
+        std::vector<std::string> prefixes;
+        std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+        prefixes.reserve(dynamic_submounts_.size());
+        layers.reserve(dynamic_submounts_.size() + 1);
+        for (const auto &kv : dynamic_submounts_) {
+            prefixes.push_back(kv.first);
+            layers.push_back(kv.second.second);
+        }
+        auto filtered_base = std::make_shared<plyfs_fuse::ExcludePrefixLowerSource>(
+            base_lower_, prefixes);
+        layers.push_back(std::move(filtered_base));
+        return std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
+    }
+
+    void invalidate_prefix_dentries(const std::string &prefix) {
+#if defined(FUSE_MAJOR_VERSION) && (FUSE_MAJOR_VERSION > 3 || (FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 2))
+        struct fuse *f = fuse_.load(std::memory_order_acquire);
+        if (!f) return;
+        ::fuse_invalidate_path(f, "/");
+        if (!prefix.empty()) {
+            const std::string p = "/" + prefix;
+            ::fuse_invalidate_path(f, p.c_str());
+        }
+#else
+        (void)prefix;
+#endif
+    }
+
     std::string sock_path_;
     std::string snapshots_dir_;
     std::string mount_dir_;
+    std::shared_ptr<plyfs_fuse::LowerSource> base_lower_;
     std::shared_ptr<plyfs_fuse::LowerSource> lower_;
+    std::map<std::string, std::pair<std::string, std::shared_ptr<plyfs_fuse::LowerSource>>> dynamic_submounts_;
     plyfs_fuse::OverlayStore *store_ = nullptr;
     std::atomic<struct fuse *> fuse_{nullptr};
     int listen_fd_ = -1;

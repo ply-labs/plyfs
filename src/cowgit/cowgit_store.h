@@ -17,6 +17,7 @@ namespace fs = std::filesystem;
 
 inline constexpr const char *kCowgitDirName = ".cowgit";
 inline constexpr const char *kSentinelFileName = "_COWGIT_NOT_MOUNTED.txt";
+inline constexpr const char *kEscapeHatchFileName = "ESCAPE_HATCH.txt";
 
 enum class EntryKind {
     Repo = 0,
@@ -56,6 +57,10 @@ struct StoreEntry {
 
 struct WorkspaceConfig {
     bool is_workspace = false;
+    bool auto_env = false;
+    std::string env_format = "auto";
+    std::string default_upper;
+    int auto_seal_threshold_mb = 50;
     std::string default_frontend = "auto";
     std::vector<std::string> default_share_ignored;
 };
@@ -124,6 +129,11 @@ bool find_registry_entry(const fs::path &cowgit_root,
 fs::path global_workspace_index_path();
 bool register_global_cowgit_root(const fs::path &cowgit_root);
 std::vector<fs::path> load_global_cowgit_roots();
+
+/// Write a visible, permanent escape-hatch guide at the native workspace root.
+bool write_workspace_escape_hatch(const fs::path &workspace_dir,
+                                  const fs::path &cowgit_root,
+                                  std::string *err_out = nullptr);
 
 /// Zero-panic unmounted sentinel file helpers.
 bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out = nullptr);

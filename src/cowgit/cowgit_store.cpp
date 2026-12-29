@@ -564,12 +564,20 @@ bool ensure_cowgit_root(const fs::path &cowgit_root,
     if (!fs::exists(cfg_path, ec)) {
         WorkspaceConfig cfg;
         cfg.is_workspace = mark_as_workspace;
+        cfg.auto_env = mark_as_workspace;
+        cfg.env_format = "auto";
+        cfg.default_upper = mark_as_workspace ? "slab" : "";
+        cfg.auto_seal_threshold_mb = 50;
         if (!save_workspace_config(cowgit_root, cfg, err_out)) return false;
     } else if (mark_as_workspace) {
         WorkspaceConfig cfg;
         load_workspace_config(cowgit_root, &cfg);
         if (!cfg.is_workspace) {
             cfg.is_workspace = true;
+            cfg.auto_env = true;
+            if (cfg.env_format.empty()) cfg.env_format = "auto";
+            if (cfg.default_upper.empty()) cfg.default_upper = "slab";
+            if (cfg.auto_seal_threshold_mb <= 0) cfg.auto_seal_threshold_mb = 50;
             if (!save_workspace_config(cowgit_root, cfg, err_out)) return false;
         }
     }
@@ -589,6 +597,17 @@ bool load_workspace_config(const fs::path &cowgit_root, WorkspaceConfig *out) {
     std::string txt;
     if (!read_text_file(cowgit_root / "config.json", &txt)) return false;
     json::get_bool(txt, "is_workspace", &out->is_workspace);
+    if (!json::get_bool(txt, "auto_env", &out->auto_env)) {
+        out->auto_env = out->is_workspace;
+    }
+    if (!json::get_string(txt, "env_format", &out->env_format) || out->env_format.empty()) {
+        out->env_format = "auto";
+    }
+    json::get_string(txt, "default_upper", &out->default_upper);
+    long long thr = 50;
+    if (json::get_int64(txt, "auto_seal_threshold_mb", &thr) && thr > 0) {
+        out->auto_seal_threshold_mb = static_cast<int>(thr);
+    }
     json::get_string(txt, "default_frontend", &out->default_frontend);
     json::get_string_array(txt, "default_share_ignored", &out->default_share_ignored);
     return true;
@@ -601,6 +620,10 @@ bool save_workspace_config(const fs::path &cowgit_root,
     os << "{\n"
        << "  \"version\": 1,\n"
        << "  \"is_workspace\": " << (cfg.is_workspace ? "true" : "false") << ",\n"
+       << "  \"auto_env\": " << (cfg.auto_env ? "true" : "false") << ",\n"
+       << "  \"env_format\": " << json::quote(cfg.env_format.empty() ? "auto" : cfg.env_format) << ",\n"
+       << "  \"default_upper\": " << json::quote(cfg.default_upper) << ",\n"
+       << "  \"auto_seal_threshold_mb\": " << (cfg.auto_seal_threshold_mb > 0 ? cfg.auto_seal_threshold_mb : 50) << ",\n"
        << "  \"default_frontend\": " << json::quote(cfg.default_frontend) << ",\n"
        << "  \"default_share_ignored\": " << json::string_array(cfg.default_share_ignored) << "\n"
        << "}\n";
@@ -815,9 +838,62 @@ bool find_registry_entry(const fs::path &cowgit_root,
     return false;
 }
 
+bool write_workspace_escape_hatch(const fs::path &workspace_dir,
+                                  const fs::path &cowgit_root,
+                                  std::string *err_out) {
+    const std::string ws_s = to_generic_string(normalize_abs_path(workspace_dir));
+    const std::string cg_s = to_generic_string(normalize_abs_path(cowgit_root));
+    std::ostringstream os;
+    os << "====================================================================\n"
+       << "  PlyFS Managed Workspace - ESCAPE HATCH & OFFLINE RECOVERY GUIDE\n"
+       << "====================================================================\n\n"
+       << "This folder is a native CowGit/PlyFS managed workspace root.\n"
+       << "Your Git repositories, CoW layers (upper.slab WAL + ECC), and\n"
+       << "cached dependency environments live inside:\n"
+       << "  " << cg_s << "\n\n"
+       << "1) List or remount all workspaces after reboot/crash:\n"
+       << "   cowgit list "" << ws_s << ""\n"
+       << "   cowgit recover --all\n"
+       << "   (If a Windows folder is locked by a shell/editor, use:\n"
+       << "    cowgit recover --all --fallback-path)\n\n"
+       << "2) Driver-free offline salvage (works even without FUSE/WinFsp):\n"
+       << "   cowgit salvage <entry-id|upper.slab> --out <output-dir>\n"
+       << "   plyfs-rescue salvage <upper.slab> -o <output-dir> --repair\n\n"
+       << "3) Escape back to plain native files & standard Git anytime:\n"
+       << "   cowgit escape <repo-path>          # Restore one managed repo\n"
+       << "   cowgit escape --workspace "" << ws_s << ""\n\n"
+       << "Crash & power-loss boundary:\n"
+       << "  Committed PLYSLAB3 WAL records + RS(255,223) ECC replay cleanly.\n"
+       << "  Unflushed OS page-cache / 64 KiB write-coalescing buffers may be\n"
+       << "  lost on sudden hard power cut; run `cowgit unmount` or `cowgit escape`\n"
+       << "  for a clean fsync before disconnecting storage.\n"
+       << "====================================================================\n";
+    return write_text_file_atomic(workspace_dir / kEscapeHatchFileName, os.str(), err_out);
+}
+
 bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out) {
     if (entry.mount_point_abs.empty()) return true;
     const fs::path mp(entry.mount_point_abs);
+#ifdef _WIN32
+    // On Windows WinFsp inside a managed workspace, avoid creating the mountpoint
+    // directory + sentinel file inside it (which causes self-locking if the user
+    // opens it in Explorer/Notepad). Write a sibling flat marker instead while the
+    // permanent native ESCAPE_HATCH.txt stays readable at workspace root.
+    if (entry.frontend == "winfsp") {
+        bool found_ws = false;
+        const fs::path cg = resolve_cowgit_root(mp, "", &found_ws, false);
+        WorkspaceConfig wcfg;
+        if (found_ws && load_workspace_config(cg, &wcfg) && wcfg.is_workspace) {
+            const fs::path sibling_marker = path_from_utf8(entry.mount_point_abs + ".NOT_MOUNTED.txt");
+            std::ostringstream sm;
+            sm << "CowGit WinFsp entry '" << entry.id << "' is currently unmounted.\n"
+               << "Mountpoint kept absent intentionally to prevent Windows directory lock.\n"
+               << "Remount: cowgit mount "" << entry.mount_point_abs << ""\n"
+               << "Escape guide: see ESCAPE_HATCH.txt in this workspace folder.\n";
+            return write_text_file_atomic(sibling_marker, sm.str(), err_out);
+        }
+    }
+#endif
     std::error_code ec;
     fs::create_directories(mp, ec);
     if (ec) {
@@ -858,6 +934,10 @@ bool prepare_mountpoint_for_mount(const fs::path &mount_point,
                                   bool remove_dir_for_mount,
                                   std::string *err_out) {
     std::error_code ec;
+    {
+        std::error_code sm_ec;
+        fs::remove(path_from_utf8(to_generic_string(mount_point) + ".NOT_MOUNTED.txt"), sm_ec);
+    }
     if (!fs::exists(mount_point, ec)) {
         if (!remove_dir_for_mount) {
             fs::create_directories(mount_point, ec);
@@ -900,6 +980,44 @@ bool prepare_mountpoint_for_mount(const fs::path &mount_point,
     if (remove_dir_for_mount) {
         fs::remove(mount_point, ec);
         if (ec) {
+#ifdef _WIN32
+            // L2 Windows lock recovery: try NTFS POSIX Delete semantics first, then
+            // same-volume atomic parking into .cowgit/quarantine/<name>-<id>.
+            const std::wstring wmp = mount_point.wstring();
+            bool freed = false;
+            {
+                HANDLE dh = CreateFileW(
+                    wmp.c_str(), DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (dh != INVALID_HANDLE_VALUE) {
+                    struct FileDispExLocal { DWORD Flags; };
+                    FileDispExLocal disp{ 0x00000001u /*DELETE*/ | 0x00000002u /*POSIX_SEMANTICS*/ };
+                    if (SetFileInformationByHandle(dh, static_cast<FILE_INFO_BY_HANDLE_CLASS>(21),
+                                                   &disp, sizeof(disp))) {
+                        freed = true;
+                    }
+                    CloseHandle(dh);
+                }
+            }
+            if (!freed) {
+                std::error_code qec;
+                const fs::path qdir = mount_point.parent_path() / kCowgitDirName / "quarantine";
+                fs::create_directories(qdir, qec);
+                const fs::path parked = qdir / (mount_point.filename().string() + "-" +
+                                                generate_short_id(to_generic_string(mount_point)));
+                if (MoveFileExW(wmp.c_str(), parked.wstring().c_str(), 0)) {
+                    freed = true;
+                }
+            }
+            if (freed) {
+                std::error_code check_ec;
+                if (!fs::exists(mount_point, check_ec)) {
+                    return true;
+                }
+            }
+#endif
             if (err_out) *err_out = "failed removing empty mountpoint for driver: " + ec.message();
             return false;
         }

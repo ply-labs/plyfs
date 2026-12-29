@@ -14,6 +14,7 @@
 #include "cowgit_engine.h"
 #include "cowgit_git.h"
 #include "cowgit_json.h"
+#include "cowgit_profiles.h"
 #include "cowgit_store.h"
 
 #include <algorithm>
@@ -362,6 +363,46 @@ std::string build_tools_list_json() {
         "\"path\":{\"type\":\"string\",\"description\":\"Directory path to deduplicate.\"},"
         "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Preview savings without modifying files (default false).\"},"
         "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 120000).\"}"
+        "}}},"
+        "{\"name\":\"workspace_init\","
+        "\"description\":\"Initialize an empty directory as a Managed CowGit Workspace Root with ESCAPE_HATCH.txt, .cowgit/config.json, and automatic background env defaults.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"dir\"],\"properties\":{"
+        "\"dir\":{\"type\":\"string\",\"description\":\"Absolute path to an empty (or new) directory to initialize as a managed workspace.\"},"
+        "\"force\":{\"type\":\"boolean\",\"description\":\"Allow initializing a non-empty directory (default false).\"},"
+        "\"auto_env\":{\"type\":\"boolean\",\"description\":\"Enable automatic background lockfile env binding (default true).\"},"
+        "\"default_upper\":{\"type\":\"string\",\"description\":\"Default upper storage backend (auto|slab|local).\"}"
+        "}}},"
+        "{\"name\":\"env_inspect\","
+        "\"description\":\"Inspect detected declarative ecosystem profiles (Node, Rust, Python, Go, CMake), scratch paths, and lockfile env hints for a repository.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the repository to inspect (defaults to current working directory).\"}"
+        "}}},"
+        "{\"name\":\"env_resolve\","
+        "\"description\":\"Resolve lockfile SHA-256 hashes against the local PlyFS env lockindex to see which read-only env images match automatically.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the repository (defaults to current working directory).\"},"
+        "\"git_ref\":{\"type\":\"string\",\"description\":\"Optional Git ref/branch to hash lockfiles from (default HEAD/working tree).\"}"
+        "}}},"
+        "{\"name\":\"env_capture\","
+        "\"description\":\"Seal a dependency directory (e.g. node_modules, .venv) into a pure-MIT read-only image and register it in lockindex via plyfs-env.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Dependency directory path to capture/seal.\"},"
+        "\"lockfile\":{\"type\":\"string\",\"description\":\"Optional lockfile path to bind the sealed image SHA-256 in lockindex.\"},"
+        "\"name\":{\"type\":\"string\",\"description\":\"Optional friendly env name.\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 180000).\"}"
+        "}}},"
+        "{\"name\":\"salvage\","
+        "\"description\":\"Export uncommitted upper-layer files from a CowGit entry to a plain native directory without requiring an active mount (disaster recovery).\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\",\"out_dir\"],\"properties\":{"
+        "\"target\":{\"type\":\"string\",\"description\":\"Entry ID or mount path to salvage.\"},"
+        "\"out_dir\":{\"type\":\"string\",\"description\":\"Destination plain directory to write salvaged files into.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo or workspace path.\"}"
+        "}}},"
+        "{\"name\":\"restore\","
+        "\"description\":\"Escape Hatch: convert a CowGit managed repo back into a plain native Git working tree with all uncommitted changes preserved.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\"],\"properties\":{"
+        "\"target\":{\"type\":\"string\",\"description\":\"Managed repo path or entry ID to restore to native Git.\"},"
+        "\"keep_store\":{\"type\":\"boolean\",\"description\":\"Keep .cowgit store backup after restoring (default false).\"}"
         "}}}"
         "]}";
 }
@@ -682,9 +723,28 @@ bool create_mcp_sandbox(const std::string &base_repo,
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
     e.frontend = resolved_frontend;
-    e.upper_backend = resolve_upper_backend(upper_mode, rcfg.upper_mode, resolved_frontend);
+    WorkspaceConfig wcfg;
+    const bool has_wcfg = load_workspace_config(base.cowgit_root, &wcfg);
+    const std::string eff_upper_cfg = !rcfg.upper_mode.empty() ? rcfg.upper_mode : (has_wcfg ? wcfg.default_upper : "");
+    e.upper_backend = resolve_upper_backend(upper_mode, eff_upper_cfg, resolved_frontend);
     e.include_dirty = include_dirty;
     e.env_submounts = rcfg.env_submounts;
+    const ProfileDetectionResult prof = detect_ecosystem_profiles(base.repo_root, false);
+    if (!prof.scratch_paths.empty()) {
+        e.scratch_submounts = materialize_scratch_submounts(prof.scratch_paths, sb_store);
+    }
+    if (!has_wcfg || wcfg.auto_env) {
+        const auto matches = resolve_auto_env_matches(base.repo_root, "", "", false);
+        for (const auto &m : matches) {
+            if (!m.matched || m.source_path.empty() || m.mount_target.empty()) continue;
+            const std::string prefix = m.mount_target + "=";
+            bool exists_already = false;
+            for (const auto &s : e.env_submounts) {
+                if (s.rfind(prefix, 0) == 0) { exists_already = true; break; }
+            }
+            if (!exists_already) e.env_submounts.push_back(prefix + m.source_path);
+        }
+    }
     append_submounts_to_git_exclude(git_dir, e.env_submounts);
     write_entry_state(e);
 
@@ -1040,6 +1100,186 @@ std::string handle_tool_call(const std::string &tool_name,
         os << "],\"recommended_action\":" << json::quote(rec_action)
            << ",\"hint\":" << json::quote(hint) << "}";
         return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "workspace_init") {
+        std::string dir_str;
+        bool force = false;
+        bool auto_env = true;
+        std::string default_upper;
+        json::get_string(args_json, "dir", &dir_str);
+        json::get_bool(args_json, "force", &force);
+        json::get_bool(args_json, "auto_env", &auto_env);
+        json::get_string(args_json, "default_upper", &default_upper);
+        if (dir_str.empty()) {
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "dir is required", "auto_retry", "pass_dir", "Pass an empty or new directory path as dir.");
+        }
+        std::error_code ec;
+        const fs::path ws_dir = normalize_abs_path(path_from_utf8(dir_str));
+        if (fs::exists(ws_dir, ec)) {
+            if (!fs::is_directory(ws_dir, ec)) {
+                return make_structured_error_result("ERR_INVALID_ARGUMENT", "target path exists and is not a directory", "auto_retry", "choose_empty_dir", "Choose an empty directory path.");
+            }
+            if (!force) {
+                bool has_other = false;
+                for (const auto &it : fs::directory_iterator(ws_dir, ec)) {
+                    const std::string fn = it.path().filename().string();
+                    if (fn != kCowgitDirName && fn != kEscapeHatchFileName) { has_other = true; break; }
+                }
+                if (has_other) {
+                    return make_structured_error_result("ERR_DIR_NOT_EMPTY", "target directory is not empty (pass force=true to override)", "user_action", "choose_empty_dir_or_force", "Use an empty directory for managed workspace init or pass force=true.");
+                }
+            }
+        } else {
+            fs::create_directories(ws_dir, ec);
+            if (ec) {
+                return make_structured_error_result("ERR_IO", "failed to create workspace directory: " + ec.message(), "abort_and_report", "check_permissions", "Verify directory path permissions.");
+            }
+        }
+        const fs::path cg_root = ws_dir / kCowgitDirName;
+        std::string err;
+        if (!ensure_cowgit_root(cg_root, true, &err)) {
+            return make_classified_error_result(err);
+        }
+        WorkspaceConfig wcfg;
+        load_workspace_config(cg_root, &wcfg);
+        wcfg.auto_env = auto_env;
+        if (!default_upper.empty()) wcfg.default_upper = default_upper;
+        if (!save_workspace_config(cg_root, wcfg, &err)) {
+            return make_classified_error_result(err);
+        }
+        write_workspace_escape_hatch(ws_dir, cg_root, &err);
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"workspace_dir\":" << json::quote(to_generic_string(ws_dir))
+           << ",\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"escape_hatch\":" << json::quote(to_generic_string(ws_dir / kEscapeHatchFileName))
+           << ",\"auto_env\":" << (wcfg.auto_env ? "true" : "false")
+           << ",\"env_format\":" << json::quote(wcfg.env_format)
+           << ",\"default_upper\":" << json::quote(wcfg.default_upper) << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_inspect") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        std::error_code ec;
+        const fs::path repo_probe = base_repo.empty() ? fs::current_path(ec) : normalize_abs_path(path_from_utf8(base_repo));
+        const ProfileDetectionResult prof = detect_ecosystem_profiles(repo_probe, false);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"base_repo\":" << json::quote(to_generic_string(repo_probe))
+           << ",\"matched_profiles\":" << json::string_array(prof.matched_profiles)
+           << ",\"scratch_paths\":" << json::string_array(prof.scratch_paths)
+           << ",\"env_bindings\":[";
+        for (std::size_t i = 0; i < prof.env_bindings.size(); ++i) {
+            if (i > 0) os << ",";
+            const auto &b = prof.env_bindings[i];
+            os << "{\"profile\":" << json::quote(b.profile_name)
+               << ",\"lockfile\":" << json::quote(b.lockfile)
+               << ",\"mount_target\":" << json::quote(b.mount_target)
+               << ",\"lockfile_present\":" << (b.lockfile_present ? "true" : "false") << "}";
+        }
+        os << "]}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_resolve") {
+        std::string base_repo;
+        std::string git_ref;
+        json::get_string(args_json, "base_repo", &base_repo);
+        json::get_string(args_json, "git_ref", &git_ref);
+        std::error_code ec;
+        const fs::path repo_probe = base_repo.empty() ? fs::current_path(ec) : normalize_abs_path(path_from_utf8(base_repo));
+        std::string common_git;
+        BaseRepoInfo base;
+        if (!git_ref.empty() && detect_base_repo(repo_probe, explicit_store_dir, &base, nullptr)) {
+            common_git = to_generic_string(base.common_git_dir);
+        }
+        const auto matches = resolve_auto_env_matches(repo_probe, common_git, git_ref, false);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"base_repo\":" << json::quote(to_generic_string(repo_probe))
+           << ",\"env_store\":" << json::quote(to_generic_string(default_env_store_root()))
+           << ",\"matches\":[";
+        for (std::size_t i = 0; i < matches.size(); ++i) {
+            if (i > 0) os << ",";
+            const auto &m = matches[i];
+            os << "{\"profile\":" << json::quote(m.profile_name)
+               << ",\"lockfile\":" << json::quote(m.lockfile)
+               << ",\"lockfile_sha256\":" << json::quote(m.lockfile_sha256)
+               << ",\"mount_target\":" << json::quote(m.mount_target)
+               << ",\"matched\":" << (m.matched ? "true" : "false")
+               << ",\"source_path\":" << json::quote(m.source_path)
+               << ",\"env_name\":" << json::quote(m.env_name) << "}";
+        }
+        os << "]}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_capture") {
+        std::string target_path;
+        std::string lockfile;
+        std::string env_name;
+        long long timeout_ms = 180000;
+        json::get_string(args_json, "path", &target_path);
+        json::get_string(args_json, "lockfile", &lockfile);
+        json::get_string(args_json, "name", &env_name);
+        json::get_int64(args_json, "timeout_ms", &timeout_ms);
+        if (target_path.empty()) {
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "path is required", "auto_retry", "pass_path", "Pass the dependency directory path to capture.");
+        }
+        const fs::path env_tool = resolve_env_tool_script();
+        if (env_tool.empty()) {
+            return make_structured_error_result("ERR_BINARY_NOT_FOUND", "plyfs-env.py not found", "ask_user", "locate_plyfs_env", "Set PLYFS_ENV_TOOL or ensure tools/plyfs-env.py is installed.");
+        }
+        std::vector<std::string> argv = {"python3", to_generic_string(env_tool), "seal", target_path};
+        if (!lockfile.empty()) { argv.push_back("--lockfile"); argv.push_back(lockfile); }
+        if (!env_name.empty()) { argv.push_back("--name"); argv.push_back(env_name); }
+        const ProcessResult proc = run_process(argv, {}, static_cast<int>(timeout_ms));
+        bool trunc_out = false, trunc_err = false;
+        std::ostringstream os;
+        os << "{\"ok\":" << (proc.exit_code == 0 ? "true" : "false")
+           << ",\"exit_code\":" << proc.exit_code
+           << ",\"stdout\":" << json::quote(truncate_output_bounded(proc.stdout_str, 16384, &trunc_out))
+           << ",\"stderr\":" << json::quote(truncate_output_bounded(proc.stderr_str, 8192, &trunc_err)) << "}";
+        return make_tool_result(os.str(), proc.exit_code != 0);
+    }
+
+    if (tool_name == "salvage" || tool_name == "restore") {
+        std::string target;
+        json::get_string(args_json, "target", &target);
+        if (target.empty()) {
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "target is required", "auto_retry", "pass_target", "Pass the entry ID or mount path.");
+        }
+        const fs::path self_exe = current_executable_path();
+        const std::string cowgit_bin = self_exe.empty() ? "cowgit" : to_generic_string(self_exe);
+        std::vector<std::string> argv = {cowgit_bin};
+        if (tool_name == "salvage") {
+            std::string out_dir, base_repo;
+            json::get_string(args_json, "out_dir", &out_dir);
+            json::get_string(args_json, "base_repo", &base_repo);
+            if (out_dir.empty()) {
+                return make_structured_error_result("ERR_INVALID_ARGUMENT", "out_dir is required", "auto_retry", "pass_out_dir", "Pass a destination plain directory as out_dir.");
+            }
+            argv.push_back("salvage");
+            argv.push_back(target);
+            argv.push_back(out_dir);
+            if (!base_repo.empty()) { argv.push_back("--repo"); argv.push_back(base_repo); }
+        } else {
+            bool keep_store = false;
+            json::get_bool(args_json, "keep_store", &keep_store);
+            argv.push_back("restore");
+            argv.push_back(target);
+            if (keep_store) argv.push_back("--keep-store");
+        }
+        const ProcessResult proc = run_process(argv, {}, 120000);
+        bool trunc_out = false, trunc_err = false;
+        std::ostringstream os;
+        os << "{\"ok\":" << (proc.exit_code == 0 ? "true" : "false")
+           << ",\"tool\":" << json::quote(tool_name)
+           << ",\"exit_code\":" << proc.exit_code
+           << ",\"stdout\":" << json::quote(truncate_output_bounded(proc.stdout_str, 16384, &trunc_out))
+           << ",\"stderr\":" << json::quote(truncate_output_bounded(proc.stderr_str, 8192, &trunc_err)) << "}";
+        return make_tool_result(os.str(), proc.exit_code != 0);
     }
 
     if (tool_name == "cowgit_doctor") {
@@ -1430,10 +1670,28 @@ std::string handle_tool_call(const std::string &tool_name,
         e.branch = branch;
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
-        e.upper_backend = resolve_upper_backend(upper_mode, rcfg.upper_mode, resolved_frontend);
+        const std::string eff_wt_upper = !rcfg.upper_mode.empty() ? rcfg.upper_mode : wcfg.default_upper;
+        e.upper_backend = resolve_upper_backend(upper_mode, eff_wt_upper, resolved_frontend);
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         e.env_submounts = rcfg.env_submounts;
+        const ProfileDetectionResult wt_prof = detect_ecosystem_profiles(base.repo_root, false);
+        if (!wt_prof.scratch_paths.empty()) {
+            e.scratch_submounts = materialize_scratch_submounts(wt_prof.scratch_paths, wt_store);
+        }
+        if (wcfg.auto_env) {
+            const auto matches = resolve_auto_env_matches(base.repo_root, to_generic_string(base.common_git_dir), start_ref, false);
+            for (const auto &m : matches) {
+                if (!m.matched || m.source_path.empty() || m.mount_target.empty()) continue;
+                const std::string prefix = m.mount_target + "=";
+                bool exists_already = false;
+                for (const auto &s : e.env_submounts) {
+                    if (s.rfind(prefix, 0) == 0) { exists_already = true; break; }
+                }
+                if (!exists_already) e.env_submounts.push_back(prefix + m.source_path);
+            }
+        }
+        append_submounts_to_git_exclude(wt_git_dir, e.env_submounts);
 
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);

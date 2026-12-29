@@ -1510,11 +1510,58 @@ int cmd_workspace(const std::vector<std::string> &args,
                   const std::string &explicit_store_dir,
                   bool as_json) {
     if (args.empty() || args[0] != "init") {
-        print_error(as_json, "usage: cowgit workspace init [dir]");
+        print_error(as_json, "usage: cowgit workspace init [dir] [--force] [--no-auto-env] [--upper slab|local]");
         return 2;
     }
+    std::string dir_arg;
+    bool force = false;
+    bool auto_env = true;
+    std::string default_upper = "slab";
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "-h" || args[i] == "--help") {
+            std::printf("Usage: cowgit workspace init [dir] [--force] [--no-auto-env] [--upper slab|local]\n");
+            return 0;
+        } else if (args[i] == "--force" || args[i] == "-f") {
+            force = true;
+        } else if (args[i] == "--no-auto-env") {
+            auto_env = false;
+        } else if ((args[i] == "--upper" || args[i] == "--upper-backend") && i + 1 < args.size()) {
+            default_upper = args[++i];
+        } else if (!args[i].empty() && args[i][0] != '-') {
+            dir_arg = args[i];
+        } else {
+            print_error(as_json, "unknown option: " + args[i]);
+            return 2;
+        }
+    }
+
     const fs::path target_dir =
-        (args.size() >= 2) ? normalize_abs_path(args[1]) : normalize_abs_path(fs::current_path());
+        !dir_arg.empty() ? normalize_abs_path(dir_arg) : normalize_abs_path(fs::current_path());
+    std::error_code ec;
+    if (fs::exists(target_dir, ec)) {
+        if (!fs::is_directory(target_dir, ec)) {
+            print_error(as_json, "target path exists and is not a directory: " + to_generic_string(target_dir));
+            return 1;
+        }
+        if (!force) {
+            for (const auto &it : fs::directory_iterator(target_dir, ec)) {
+                const std::string fn = it.path().filename().string();
+                if (fn != kCowgitDirName && fn != kEscapeHatchFileName) {
+                    print_error(as_json,
+                                "workspace target directory is not empty (found '" + fn +
+                                "'); pass --force to initialize in place or choose an empty directory");
+                    return 1;
+                }
+            }
+        }
+    } else {
+        fs::create_directories(target_dir, ec);
+        if (ec) {
+            print_error(as_json, "failed creating workspace directory: " + ec.message());
+            return 1;
+        }
+    }
+
     const fs::path cg_root =
         explicit_store_dir.empty() ? (target_dir / kCowgitDirName) : normalize_abs_path(explicit_store_dir);
 
@@ -1523,17 +1570,43 @@ int cmd_workspace(const std::vector<std::string> &args,
         print_error(as_json, err);
         return 1;
     }
+    WorkspaceConfig wcfg;
+    load_workspace_config(cg_root, &wcfg);
+    wcfg.is_workspace = true;
+    wcfg.auto_env = auto_env;
+    wcfg.env_format = "auto";
+    wcfg.default_upper = default_upper;
+    if (wcfg.auto_seal_threshold_mb <= 0) wcfg.auto_seal_threshold_mb = 50;
+    if (!save_workspace_config(cg_root, wcfg, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+    if (!write_workspace_escape_hatch(target_dir, cg_root, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    const fs::path escape_path = target_dir / kEscapeHatchFileName;
     if (as_json) {
-        std::printf("{\"ok\": true, \"workspace_dir\": %s, \"cowgit_root\": %s}\n",
+        std::printf("{\"ok\": true, \"workspace_dir\": %s, \"cowgit_root\": %s, "
+                    "\"escape_hatch\": %s, \"auto_env\": %s, \"default_upper\": %s}\n",
                     json::quote(to_generic_string(target_dir)).c_str(),
-                    json::quote(to_generic_string(cg_root)).c_str());
+                    json::quote(to_generic_string(cg_root)).c_str(),
+                    json::quote(to_generic_string(escape_path)).c_str(),
+                    auto_env ? "true" : "false",
+                    json::quote(default_upper).c_str());
     } else {
         std::printf("Initialized CowGit managed workspace at %s\n"
-                    "Store root: %s\n"
+                    "  Store root   : %s\n"
+                    "  Escape hatch : %s\n"
+                    "  Auto-env     : %s (format=auto, upper=%s)\n"
                     "All `cowgit clone`, `import`, `worktree`, and `sandbox` commands under this folder\n"
-                    "will automatically share this .cowgit/ store and object cache.\n",
+                    "will automatically share this .cowgit/ store, ecosystem profiles, and background env cache.\n",
                     to_generic_string(target_dir).c_str(),
-                    to_generic_string(cg_root).c_str());
+                    to_generic_string(cg_root).c_str(),
+                    to_generic_string(escape_path).c_str(),
+                    auto_env ? "enabled" : "disabled",
+                    default_upper.c_str());
     }
     return 0;
 }
@@ -2109,6 +2182,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::vector<std::string> cli_scratch;
         bool no_profile = false;
         bool env_auto = false;
+        bool env_flag_explicit = false;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
@@ -2141,10 +2215,12 @@ int cmd_worktree(const std::vector<std::string> &args,
                 no_profile = true;
             } else if (args[i] == "--env" && i + 1 < args.size()) {
                 const std::string mode = args[++i];
+                env_flag_explicit = true;
                 if (mode == "auto") env_auto = true;
                 else if (mode == "none" || mode == "off") env_auto = false;
                 else { print_error(as_json, "unknown --env mode: " + mode + " (expected auto|none)"); return 2; }
             } else if (args[i] == "--env=auto") {
+                env_flag_explicit = true;
                 env_auto = true;
             } else if (!args[i].empty() && args[i][0] != '-') {
                 if (explicit_path.empty()) explicit_path = args[i];
@@ -2265,6 +2341,12 @@ int cmd_worktree(const std::vector<std::string> &args,
             raw_ignored.insert(raw_ignored.end(),
                                wcfg.default_share_ignored.begin(),
                                wcfg.default_share_ignored.end());
+            if (!env_flag_explicit && wcfg.is_workspace && wcfg.auto_env) {
+                env_auto = true;
+            }
+            if (upper_backend.empty() && wcfg.is_workspace && !wcfg.default_upper.empty()) {
+                upper_backend = wcfg.default_upper;
+            }
         }
         const std::vector<std::string> share_ignored =
             normalize_share_ignored(raw_ignored, base.repo_root);
@@ -3569,6 +3651,9 @@ int cmd_clone_or_import(bool is_import,
         return 1;
     }
 
+    WorkspaceConfig wcfg;
+    load_workspace_config(cg_root, &wcfg);
+
     StoreEntry e;
     e.kind = EntryKind::Repo;
     e.id = entry_id;
@@ -3583,6 +3668,20 @@ int cmd_clone_or_import(bool is_import,
     e.snapshots_dir_abs = to_generic_string(snaps_dir);
     e.meta_dir_abs = to_generic_string(meta_dir);
     e.frontend = resolved_frontend;
+    if (wcfg.is_workspace && !wcfg.default_upper.empty()) {
+        e.upper_backend = resolve_upper_backend(wcfg.default_upper, "", resolved_frontend);
+    }
+    if (wcfg.is_workspace && wcfg.auto_env) {
+        const auto matches = resolve_auto_env_matches(
+            mount_point, to_generic_string(git_dir), "HEAD", false);
+        std::vector<std::string> raw_sm;
+        for (const auto &m : matches) {
+            if (m.matched && !m.mount_target.empty() && !m.source_path.empty()) {
+                raw_sm.push_back(m.mount_target + "=" + m.source_path);
+            }
+        }
+        e.env_submounts = normalize_env_submounts(raw_sm, mount_point);
+    }
 
     if (!write_entry_state(e, &err)) {
         fs::remove_all(repo_store, ec);
@@ -3592,6 +3691,7 @@ int cmd_clone_or_import(bool is_import,
 
     MountOptions mopts;
     mopts.frontend = frontend;
+    mopts.upper_backend = e.upper_backend;
     if (!engine_mount(e, mopts, &err)) {
         fs::remove_all(repo_store, ec);
         print_error(as_json, err);
@@ -3621,9 +3721,55 @@ int cmd_clone_or_import(bool is_import,
 int cmd_restore(const std::vector<std::string> &args,
                 const std::string &explicit_store_dir,
                 bool as_json) {
-    if (args.empty()) {
-        print_error(as_json, "usage: cowgit restore <id|path>");
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        if (!args.empty()) {
+            std::printf("Usage: cowgit restore|escape <id|path>\n"
+                        "       cowgit escape --workspace [dir]\n");
+            return 0;
+        }
+        print_error(as_json, "usage: cowgit restore|escape <id|path> | --workspace [dir]");
         return 2;
+    }
+    if (args[0] == "--workspace") {
+        const fs::path ws_dir = (args.size() >= 2)
+            ? normalize_abs_path(args[1]) : normalize_abs_path(fs::current_path());
+        bool found = false;
+        const fs::path cg_root = resolve_cowgit_root(ws_dir, explicit_store_dir, &found, true);
+        if (!found) {
+            print_error(as_json, "no .cowgit workspace found at: " + to_generic_string(ws_dir));
+            return 1;
+        }
+        std::vector<StoreEntry> entries;
+        load_registry(cg_root, &entries);
+        std::size_t restored_repos = 0, unmounted_others = 0, failed = 0;
+        for (const auto &e : entries) {
+            if (e.kind == EntryKind::Repo) {
+                if (cmd_restore({e.id}, to_generic_string(cg_root), true) == 0) {
+                    ++restored_repos;
+                } else {
+                    ++failed;
+                }
+            } else {
+                std::string uerr;
+                if (engine_unmount(e, true, &uerr)) {
+                    ++unmounted_others;
+                } else {
+                    ++failed;
+                }
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": %s, \"workspace_dir\": %s, \"restored_repos\": %zu, "
+                        "\"unmounted_others\": %zu, \"failed\": %zu}\n",
+                        failed == 0 ? "true" : "false",
+                        json::quote(to_generic_string(ws_dir)).c_str(),
+                        restored_repos, unmounted_others, failed);
+        } else {
+            std::printf("Workspace escape complete: %zu repo(s) restored to native Git, "
+                        "%zu worktree/sandbox entry(s) cleanly unmounted, %zu failed.\n",
+                        restored_repos, unmounted_others, failed);
+        }
+        return failed == 0 ? 0 : 1;
     }
     fs::path cg_root;
     StoreEntry entry;
@@ -3972,6 +4118,7 @@ int cmd_recover(const std::vector<std::string> &args,
     bool cleanup_only = false;
     bool recover_all = false;
     bool adopt_stray = false;
+    bool fallback_path = false;
     std::string frontend_override;
     std::string target_dir;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -3993,6 +4140,8 @@ int cmd_recover(const std::vector<std::string> &args,
             resume_dokan = true;
         } else if (a == "--adopt-stray") {
             adopt_stray = true;
+        } else if (a == "--fallback-path") {
+            fallback_path = true;
         } else if (a == "--cleanup-only") {
             cleanup_only = true;
         } else if (a == "--frontend" && i + 1 < args.size()) {
@@ -4205,6 +4354,20 @@ int cmd_recover(const std::vector<std::string> &args,
             bool r_mounted = false;
             if (!missing_git_meta && r_staged_ok) {
                 r_mounted = engine_mount(e, mopts, &err);
+                if (!r_mounted && fallback_path) {
+                    StoreEntry fb = e;
+                    fb.mount_point_abs = e.mount_point_abs + ".recovered";
+                    std::string fb_err;
+                    if (engine_mount(fb, mopts, &fb_err)) {
+                        e.mount_point_abs = fb.mount_point_abs;
+                        write_entry_state(e, nullptr);
+                        upsert_registry_entry(cur_root, e);
+                        r_mounted = true;
+                        err.clear();
+                    } else {
+                        err += " (fallback mount also failed: " + fb_err + ")";
+                    }
+                }
                 if (!r_mounted && !r_stage_dir.empty()) {
                     rollback_staged_stray_files(r_stage_dir, path_from_utf8(e.mount_point_abs));
                 } else if (r_mounted && !r_stage_dir.empty()) {
@@ -5056,7 +5219,7 @@ int main(int argc, char **argv) {
     if (cmd == "trash") return cmd_trash(sub, explicit_store_dir, as_json);
     if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
-    if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
+    if (cmd == "restore" || cmd == "escape") return cmd_restore(sub, explicit_store_dir, as_json);
     if (cmd == "list") return cmd_list(sub, explicit_store_dir, as_json);
     if (cmd == "recover") return cmd_recover(sub, explicit_store_dir, as_json);
     if (cmd == "service") return cmd_service(sub, explicit_store_dir, as_json);
