@@ -85,7 +85,11 @@ void print_usage(const char *prog) {
     std::fprintf(
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
+#ifdef PLYFS_FUSE_HAS_ARCFMT
         "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+#else
+        "auto|dir|git|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+#endif
         "--upper <dir> [--upper-backend auto|posix|slab] [--scratch <prefix=dir>] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
         "[--http-cache sparse|none|full] [--fallback-download] "
@@ -643,17 +647,25 @@ struct MountedOverlayInstance {
         const bool use_dir =
             !use_git && ((cfg.lower_type == "dir") || (cfg.lower_type == "auto" && lower_is_dir));
         const bool use_explicit_arcfmt =
-#ifndef PLYFS_FUSE_HAS_FA14_BACKENDS
+#if defined(PLYFS_FUSE_HAS_ARCFMT) && !defined(PLYFS_FUSE_HAS_FA14_BACKENDS)
             (cfg.lower_type == "zip" || cfg.lower_type == "tar" ||
              cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst");
-#else
+#elif defined(PLYFS_FUSE_HAS_ARCFMT)
             (cfg.lower_type == "tar" || cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst");
+#else
+            false;
 #endif
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+        const bool prefer_arcfmt_for_ext =
+#ifdef PLYFS_FUSE_HAS_ARCFMT
+            has_archive_ext(cfg.lower_path);
+#else
+            ((void)has_archive_ext, false);
+#endif
         const bool use_image =
             !use_git && !use_dir && !use_explicit_arcfmt &&
             (plyfs_fuse::PosixImageLowerSource::is_supported_format_hint(cfg.lower_type) ||
-             (cfg.lower_type == "auto" && (is_http_src || has_specifier || !has_archive_ext(cfg.lower_path))));
+             (cfg.lower_type == "auto" && (is_http_src || has_specifier || !prefer_arcfmt_for_ext)));
 #else
         [[maybe_unused]] const bool use_image = false;
         (void)utf8_to_wstring_cli;
@@ -730,7 +742,16 @@ struct MountedOverlayInstance {
             }
             lower = arc_low;
 #else
-            if (err_out) *err_out = "Unsupported --lower-type: " + cfg.lower_type;
+            if (err_out) {
+                if (cfg.lower_type == "tar" || cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst") {
+                    *err_out = "TAR archive lower (--lower-type " + cfg.lower_type +
+                               ") is not enabled in this build";
+                } else if (cfg.lower_type == "auto") {
+                    *err_out = "Unrecognized or unsupported lower source format: " + cfg.lower_path;
+                } else {
+                    *err_out = "Unsupported --lower-type: " + cfg.lower_type;
+                }
+            }
             return false;
 #endif
         }
