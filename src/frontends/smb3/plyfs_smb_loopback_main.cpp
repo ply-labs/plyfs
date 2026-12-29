@@ -309,7 +309,7 @@ int main(int argc, char **argv) {
         opts.multichannel_count = static_cast<uint32_t>(opts.multichannel_ipv4_addrs.size());
         opts.bind_address = planned_nics.empty() ? "10.255.250.2" : planned_nics[0].server_ip;
         opts.port = 445u;
-    } else if ((mount_env.os == plyfs_frontend::HostOs::kWindows)) {
+    } else if (mount_env.os == plyfs_frontend::HostOs::kWindows) {
         opts.max_dialect = 0x0300u;
     }
 
