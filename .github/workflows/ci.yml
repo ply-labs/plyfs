@@ -151,6 +151,16 @@ jobs:
             -o /tmp/test_smb3_meta_cache
           /tmp/test_smb3_meta_cache
 
+          c++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Isrc/frontends/smb3 \
+            src/frontends/smb3/plyfs_smb_loopback_main.cpp \
+            src/frontends/smb3/smb3_loopback_server.cpp \
+            src/frontends/smb3/smb3_mount_helper.cpp \
+            src/frontends/smb3/smb3_wintun_transport.cpp \
+            src/frontends/frontend_auto_router.cpp \
+            -o /tmp/plyfs-smb-loopback
+          /tmp/plyfs-smb-loopback --probe --json
+          (/tmp/plyfs-smb-loopback --mount-plan --mount /tmp/plyfs_mnt --json || true) | grep -q '"transport_tier"'
+
           # 4c. Standalone portable MIT plyfs-rescue CLI + smoke tests
           cmake -G "$GEN" -S cmake/plyfs-rescue-only -B build-rescue -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$STG"
