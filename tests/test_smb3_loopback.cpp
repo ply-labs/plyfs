@@ -1224,6 +1224,85 @@ int main() {
         std::filesystem::remove_all(mdir, rm_ec);
     }
 
+    // Regression test: kCmdCreate parent-directory validation (0xC000003A / 0xC0000103)
+    // and QUERY_DIRECTORY FileIdExtdDirectoryInformation (60, name_off=88) /
+    // FileIdExtdBothDirectoryInformation (63, name_off=114).
+    {
+        std::filesystem::path pdir = std::filesystem::temp_directory_path() / "plyfs_smb3_pr79_test";
+        std::error_code rm_ec;
+        std::filesystem::remove_all(pdir, rm_ec);
+        std::filesystem::create_directories(pdir);
+        auto psrc = std::make_shared<HostDirReadonlySource>(pdir.string());
+        Smb3ServerOptions popts;
+        popts.read_only = false;
+        Smb3LoopbackServer psrv(psrc, popts);
+        CHECK(psrv.start());
+        MiniSmb2Client pcli;
+        CHECK(pcli.connect_to("127.0.0.1", psrv.port()));
+        CHECK(pcli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+        uint64_t pfid = 0;
+        // Missing parent directory must fail with STATUS_OBJECT_PATH_NOT_FOUND (0xC000003A)
+        CHECK(pcli.create_file("missing_parent\\child.txt", 5, &pfid) == 0xC000003Au);
+        CHECK(pcli.create_file("missing_parent\\sub", 2, &pfid, nullptr, 0x00000001u) == 0xC000003Au);
+
+        // Creating a child under a regular file must fail with STATUS_NOT_A_DIRECTORY (0xC0000103)
+        CHECK(pcli.create_file("plain.txt", 5, &pfid) == 0);
+        CHECK(pcli.close_file(pfid) == 0);
+        CHECK(pcli.create_file("plain.txt\\nested.txt", 5, &pfid) == 0xC0000103u);
+
+        // Creating parent dir first allows creating nested children
+        CHECK(pcli.create_file("dlcs", 2, &pfid, nullptr, 0x00000001u) == 0);
+        CHECK(pcli.close_file(pfid) == 0);
+        CHECK(pcli.create_file("dlcs\\preorder_pack", 2, &pfid, nullptr, 0x00000001u) == 0);
+        CHECK(pcli.close_file(pfid) == 0);
+
+        auto parse_names_at_off = [](const std::vector<uint8_t> &buf, size_t name_off) {
+            std::vector<std::string> names;
+            size_t off = 0;
+            while (off + name_off <= buf.size()) {
+                uint32_t next_off = rd32(buf.data() + off);
+                uint32_t name_len = rd32(buf.data() + off + 60);
+                if (off + name_off + name_len <= buf.size()) {
+                    std::string s;
+                    for (uint32_t i = 0; i + 1 < name_len; i += 2) {
+                        s.push_back(static_cast<char>(buf[off + name_off + i]));
+                    }
+                    names.push_back(std::move(s));
+                }
+                if (next_off == 0) break;
+                off += next_off;
+            }
+            return names;
+        };
+
+        // Class 60: FileIdExtdDirectoryInformation -> FileName at offset 88
+        uint64_t dfid = 0;
+        CHECK(pcli.create_file("dlcs", 1, &dfid) == 0);
+        std::vector<uint8_t> buf60;
+        CHECK(pcli.query_dir_ex(dfid, 60, 0x01u, "*", &buf60) == 0 && !buf60.empty());
+        auto names60 = parse_names_at_off(buf60, 88u);
+        bool found60 = false;
+        for (const auto &n : names60) {
+            if (n == "preorder_pack") found60 = true;
+        }
+        CHECK(found60);
+
+        // Class 63: FileIdExtdBothDirectoryInformation -> FileName at offset 114
+        std::vector<uint8_t> buf63;
+        CHECK(pcli.query_dir_ex(dfid, 63, 0x01u, "*", &buf63) == 0 && !buf63.empty());
+        auto names63 = parse_names_at_off(buf63, 114u);
+        bool found63 = false;
+        for (const auto &n : names63) {
+            if (n == "preorder_pack") found63 = true;
+        }
+        CHECK(found63);
+
+        CHECK(pcli.close_file(dfid) == 0);
+        psrv.stop();
+        std::filesystem::remove_all(pdir, rm_ec);
+    }
+
     std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";
     return 0;
 }

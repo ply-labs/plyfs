@@ -457,6 +457,8 @@ constexpr uint32_t kStatusEndOfFile = 0xC0000011u;
 constexpr uint32_t kStatusAccessDenied = 0xC0000022u;
 constexpr uint32_t kStatusObjectNameInvalid = 0xC0000033u;
 constexpr uint32_t kStatusObjectNameNotFound = 0xC0000034u;
+constexpr uint32_t kStatusObjectPathNotFound = 0xC000003Au;
+constexpr uint32_t kStatusNotADirectory = 0xC0000103u;
 constexpr uint32_t kStatusObjectNameCollision = 0xC0000035u;
 constexpr uint32_t kStatusDiskFull = 0xC000007Fu;
 constexpr uint32_t kStatusMediaWriteProtected = 0xC00000A2u;
@@ -2667,6 +2669,19 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         bool exists = merged_stat(rel, &meta);
         uint32_t create_action = 1;
 
+        if (!exists && !rel.empty()) {
+            std::string parent = parent_rel(rel);
+            if (!parent.empty()) {
+                Smb3EntryMeta pmeta{};
+                if (!merged_stat(parent, &pmeta)) {
+                    return fail(kStatusObjectPathNotFound);
+                }
+                if (!pmeta.is_dir) {
+                    return fail(kStatusNotADirectory);
+                }
+            }
+        }
+
         if (disposition == kFileOpen) {
             if (!exists) return fail(kStatusObjectNameNotFound);
         } else if (disposition == kFileCreate) {
@@ -3163,6 +3178,8 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         else if (qd_class == 3) name_off_in_rec = 94u;  // FileBothDirectoryInformation
         else if (qd_class == 12) name_off_in_rec = 12u; // FileNamesInformation
         else if (qd_class == 38) name_off_in_rec = 80u; // FileIdFullDirectoryInformation
+        else if (qd_class == 60) name_off_in_rec = 88u; // FileIdExtdDirectoryInformation
+        else if (qd_class == 63) name_off_in_rec = 114u;// FileIdExtdBothDirectoryInformation
         else name_off_in_rec = 104u;                    // FileIdBothDirectoryInformation (37)
 
         std::vector<uint8_t> dir_buf;
