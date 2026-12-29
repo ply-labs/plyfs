@@ -175,9 +175,16 @@ add_library(plyfs-sdk SHARED
     "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
 )
-if(EXISTS "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_fs.cpp")
-    target_sources(plyfs-sdk PRIVATE "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_fs.cpp")
-endif()
+foreach(_opt_backend_src
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_plugin_loader.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/tar/tar_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs/squashfs_fs.cpp"
+)
+    if(EXISTS "${_opt_backend_src}")
+        target_sources(plyfs-sdk PRIVATE "${_opt_backend_src}")
+    endif()
+endforeach()
 target_include_directories(plyfs-sdk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
