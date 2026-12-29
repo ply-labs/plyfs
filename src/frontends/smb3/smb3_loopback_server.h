@@ -239,6 +239,8 @@ private:
     mutable std::unordered_map<
         std::string,
         std::pair<std::shared_ptr<OpenFd>, std::list<std::string>::iterator>> pool_;
+    mutable std::once_flag total_bytes_once_;
+    mutable uint64_t cached_total_bytes_ = 0;
 };
 
 struct Smb3ServerOptions {

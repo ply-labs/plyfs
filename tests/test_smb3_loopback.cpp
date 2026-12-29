@@ -1107,6 +1107,76 @@ int main() {
         wsrv.stop();
     }
 
+    // Regression test: QUERY_INFO SMB2_0_INFO_FILESYSTEM non-size classes (1, 4, 5)
+    // must NOT call source_->total_virtual_bytes() (which previously caused ~400ms
+    // stalls per Win32 stat/open on large HostDirReadonlySource trees).
+    {
+        class CountingReadonlySource final : public ISmb3ReadonlySource {
+        public:
+            mutable std::atomic<int> total_bytes_calls{0};
+            bool stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const override {
+                if (rel_path.empty()) {
+                    out->name = "";
+                    out->is_dir = true;
+                    out->size = 0;
+                    return true;
+                }
+                if (rel_path == "probe.txt") {
+                    out->name = "probe.txt";
+                    out->is_dir = false;
+                    out->size = 4;
+                    return true;
+                }
+                return false;
+            }
+            bool list_dir(const std::string &rel_path, std::vector<Smb3EntryMeta> *out) const override {
+                if (!rel_path.empty()) return false;
+                Smb3EntryMeta e{};
+                e.name = "probe.txt";
+                e.is_dir = false;
+                e.size = 4;
+                out->push_back(e);
+                return true;
+            }
+            int64_t read_at(const std::string &rel_path, uint64_t offset, uint8_t *buf, size_t len) const override {
+                if (rel_path != "probe.txt") return -1;
+                static const char kData[] = "test";
+                if (offset >= 4) return 0;
+                size_t n = std::min<size_t>(len, static_cast<size_t>(4 - offset));
+                std::memcpy(buf, kData + offset, n);
+                return static_cast<int64_t>(n);
+            }
+            uint64_t total_virtual_bytes() const override {
+                total_bytes_calls.fetch_add(1);
+                return 4096ULL * 1024ULL;
+            }
+        };
+
+        auto csrc = std::make_shared<CountingReadonlySource>();
+        Smb3ServerOptions copts;
+        copts.read_only = true;
+        Smb3LoopbackServer csrv(csrc, copts);
+        CHECK(csrv.start());
+        MiniSmb2Client ccli;
+        CHECK(ccli.connect_to("127.0.0.1", csrv.port()));
+        CHECK(ccli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+        uint64_t cfid = 0;
+        CHECK(ccli.create_file("probe.txt", 1, &cfid) == 0);
+        std::vector<uint8_t> cqi;
+        CHECK(ccli.query_info(cfid, 2, 1, &cqi) == 0); // FileFsVolumeInformation
+        CHECK(ccli.query_info(cfid, 2, 4, &cqi) == 0); // FileFsDeviceInformation
+        CHECK(ccli.query_info(cfid, 2, 5, &cqi) == 0); // FileFsAttributeInformation
+        CHECK(csrc->total_bytes_calls.load() == 0);
+
+        CHECK(ccli.query_info(cfid, 2, 7, &cqi) == 0); // FileFsFullSizeInformation
+        CHECK(csrc->total_bytes_calls.load() == 1);
+        CHECK(ccli.query_info(cfid, 2, 3, &cqi) == 0); // FileFsSizeInformation
+        CHECK(csrc->total_bytes_calls.load() == 2);
+        CHECK(ccli.close_file(cfid) == 0);
+        csrv.stop();
+    }
+
     std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";
     return 0;
 }

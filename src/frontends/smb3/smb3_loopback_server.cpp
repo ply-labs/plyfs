@@ -952,14 +952,17 @@ int64_t HostDirReadonlySource::read_at(const std::string &rel_path,
 }
 
 uint64_t HostDirReadonlySource::total_virtual_bytes() const {
-    uint64_t total = 0;
-    std::error_code ec;
-    for (const auto &ent : fs::recursive_directory_iterator(root_dir_, ec)) {
-        if (ec) break;
-        std::error_code fec;
-        if (ent.is_regular_file(fec)) total += ent.file_size(fec);
-    }
-    return total;
+    std::call_once(total_bytes_once_, [this]() {
+        uint64_t total = 0;
+        std::error_code ec;
+        for (const auto &ent : fs::recursive_directory_iterator(root_dir_, ec)) {
+            if (ec) break;
+            std::error_code fec;
+            if (ent.is_regular_file(fec)) total += ent.file_size(fec);
+        }
+        cached_total_bytes_ = total;
+    });
+    return cached_total_bytes_;
 }
 
 bool HostDirReadonlySource::resolve_direct_backing(const std::string &rel_path,
@@ -3266,9 +3269,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 out_buf[21] = meta.is_dir ? 1 : 0;
             }
         } else if (info_type == 2) {
-            uint64_t vbytes = source_ ? source_->total_virtual_bytes() : 0;
-            uint64_t total_units = std::max<uint64_t>((vbytes + 4095ULL) / 4096ULL, 2621440ULL);
-            uint64_t avail_units = opts_.read_only ? 0ULL : std::max<uint64_t>(opts_.cow_budget_bytes / 4096ULL, 262144ULL);
+            auto compute_size_units = [&]() -> std::pair<uint64_t, uint64_t> {
+                uint64_t vbytes = source_ ? source_->total_virtual_bytes() : 0;
+                uint64_t total_units = std::max<uint64_t>((vbytes + 4095ULL) / 4096ULL, 2621440ULL);
+                uint64_t avail_units = opts_.read_only ? 0ULL : std::max<uint64_t>(opts_.cow_budget_bytes / 4096ULL, 262144ULL);
+                return {total_units, avail_units};
+            };
             if (info_class == 1) {
                 // FileFsVolumeInformation
                 std::vector<uint8_t> lbl = utf8_to_utf16le("PlyFS");
@@ -3293,6 +3299,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 std::memcpy(out_buf.data() + 12, fsn.data(), fsn.size());
             } else if (info_class == 7) {
                 // FileFsFullSizeInformation
+                auto [total_units, avail_units] = compute_size_units();
                 out_buf.assign(32, 0);
                 wr64(out_buf, 0, total_units);
                 wr64(out_buf, 8, avail_units);
@@ -3301,6 +3308,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 wr32(out_buf, 28, 512);
             } else {
                 // FileFsSizeInformation (class 3) default
+                auto [total_units, avail_units] = compute_size_units();
                 out_buf.assign(24, 0);
                 wr64(out_buf, 0, total_units);
                 wr64(out_buf, 8, avail_units);
