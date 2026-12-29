@@ -220,6 +220,7 @@ set(PLYFS_FUSE_OVERLAY_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/overlay_store.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyidx02_index.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ops.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ll.cpp"
 )
 if(TARGET arcfmt::arcfmt)
     list(APPEND PLYFS_FUSE_OVERLAY_SOURCES
