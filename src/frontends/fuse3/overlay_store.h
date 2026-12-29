@@ -54,6 +54,13 @@ public:
                            const std::string &host_dir,
                            std::string *err_out = nullptr);
 
+    /// Hot-swap the active lower source at runtime (e.g. for UDS SUBMOUNT_ATTACH/DETACH).
+    /// Returns -EBUSY if any open upper write handle targets `guard_prefix` (fail-open).
+    /// Flushes all open upper handles before swapping `lower_`.
+    int swap_lower(std::shared_ptr<LowerSource> new_lower,
+                   const std::string &guard_prefix = "");
+    std::shared_ptr<LowerSource> current_lower() const;
+
     void close() noexcept;
     bool is_open() const noexcept { return upper_fd_ >= 0 && lower_ != nullptr; }
     bool is_slab_upper() const noexcept { return use_slab_; }

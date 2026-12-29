@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,28 @@ FORMAT_EXT = {
     "squashfs-lz4": ".sqsh",
     "squashfs-zstd": ".sqsh",
 }
+
+
+def resolve_auto_format(requested: str) -> str:
+    """Resolve 'auto' to the best pure-MIT symlink-safe packer available locally."""
+    req = (requested or "auto").strip().lower()
+    if req != "auto":
+        return req
+    if shutil.which("mkfs.erofs"):
+        return "erofs-lz4"
+    if shutil.which("mksquashfs"):
+        return "squashfs-zstd"
+    if shutil.which("mkdwarfs"):
+        return "dwarfs"
+    return "erofs-lz4"
+
+
+def _has_symlinks(root: Path) -> bool:
+    for dp, dnames, fnames in os.walk(root):
+        for name in dnames + fnames:
+            if (Path(dp) / name).is_symlink():
+                return True
+    return False
 
 
 def default_store_root() -> Path:
@@ -145,7 +168,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     if not src.is_dir():
         print(f"error: source directory does not exist: {src}", file=sys.stderr)
         return 2
-    fmt = args.format
+    fmt = resolve_auto_format(args.format)
     if fmt not in FORMAT_EXT:
         print(f"error: unsupported format '{fmt}' (choose from: {', '.join(FORMAT_EXT)})", file=sys.stderr)
         return 2
@@ -242,6 +265,23 @@ def cmd_seal(args: argparse.Namespace) -> int:
     from plyfs_env_store import check_component, seal
 
     src = Path(args.source).expanduser().absolute()
+    lockfile = Path(args.lockfile).resolve() if getattr(args, "lockfile", None) else None
+    if lockfile and not lockfile.is_file():
+        raise ValueError(f"lockfile not found: {lockfile}")
+
+    # Pure-MIT symlink-safe fallback when mkdwarfs is absent or source contains symlinks
+    if not getattr(args, "strict_dwarfs", False) and (not shutil.which("mkdwarfs") or _has_symlinks(src)):
+        cap_ns = argparse.Namespace(
+            source=str(src),
+            format="auto",
+            lockfile=str(lockfile) if lockfile else None,
+            name=args.name or src.name,
+            mount=args.mount or src.name,
+            bind=args.bind,
+            force=False,
+            no_inspect=True,
+        )
+        return cmd_capture(cap_ns)
     if not args.bind and (args.mount or args.name):
         raise ValueError("--mount and --name require --bind")
     if args.bind:
@@ -261,6 +301,24 @@ def cmd_seal(args: argparse.Namespace) -> int:
         result = seal(src, default_store_root())
     except sqlite3.Error as exc:
         raise ValueError(f"cannot update snapshot index: {exc}") from exc
+    if lockfile:
+        lockfile_sha256 = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+        store = default_store_root()
+        idx_dir = store / "lockindex"
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        mount_target = (args.mount or src.name).replace("\\", "/").strip("/")
+        idx_meta = {
+            "lockfile_sha256": lockfile_sha256,
+            "lockfile_name": lockfile.name,
+            "mount_target": mount_target,
+            "source_path": Path(result["manifest"]).resolve().as_posix(),
+            "name": args.name or src.name,
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        (idx_dir / f"{lockfile_sha256}.json").write_text(
+            json.dumps(idx_meta, indent=2) + "\n", encoding="utf-8"
+        )
+        result["lockfile_sha256"] = lockfile_sha256
     if args.bind:
         bound = bind_cowgit_toml(repo, name, mount, Path(result["manifest"]))
         result["bound"] = bound.as_posix()
@@ -275,6 +333,70 @@ def cmd_seal(args: argparse.Namespace) -> int:
               f"manifest: {result['manifest_bytes']:,} bytes")
         if args.bind:
             print(f"  Bound: {bound} ([env.{name}] mount='{mount}')")
+    return 0
+
+
+def cmd_auto_seal(args: argparse.Namespace) -> int:
+    """Fail-open background auto-seal for detected heavy dependency directories."""
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        print(json.dumps({"ok": False, "error": f"not a directory: {repo}"}))
+        return 2
+    threshold_bytes = max(0, int(args.threshold_mb)) * 1024 * 1024
+    candidates = [
+        ("node_modules", ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]),
+        (".venv", ["uv.lock", "poetry.lock", "requirements.txt", "pyproject.toml"]),
+        ("venv", ["uv.lock", "poetry.lock", "requirements.txt"]),
+    ]
+    store = default_store_root()
+    idx_dir = store / "lockindex"
+    sealed = []
+    skipped = []
+    errors = []
+    for dep_rel, lock_names in candidates:
+        dep_dir = repo / dep_rel
+        if not dep_dir.is_dir() or dep_dir.is_symlink():
+            continue
+        lockfile = None
+        for ln in lock_names:
+            cand = repo / ln
+            if cand.is_file():
+                lockfile = cand
+                break
+        if lockfile is None:
+            skipped.append({"target": dep_rel, "reason": "no_lockfile"})
+            continue
+        _, _, total_bytes = dir_stats(dep_dir)
+        if total_bytes < threshold_bytes:
+            skipped.append({"target": dep_rel, "reason": "below_threshold", "bytes": total_bytes})
+            continue
+        lsha = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+        if (idx_dir / f"{lsha}.json").is_file() and not args.force:
+            skipped.append({"target": dep_rel, "reason": "already_indexed", "lockfile_sha256": lsha})
+            continue
+        try:
+            cap_ns = argparse.Namespace(
+                source=str(dep_dir),
+                format=args.format or "auto",
+                lockfile=str(lockfile),
+                name=dep_rel.lstrip("."),
+                mount=dep_rel,
+                bind=None,
+                force=args.force,
+                no_inspect=True,
+            )
+            rc = cmd_capture(cap_ns)
+            if rc == 0:
+                sealed.append({"target": dep_rel, "lockfile": lockfile.name, "lockfile_sha256": lsha})
+            else:
+                errors.append({"target": dep_rel, "rc": rc})
+        except Exception as exc:
+            errors.append({"target": dep_rel, "error": str(exc)})
+    out = {"ok": len(errors) == 0, "repo": repo.as_posix(), "sealed": sealed, "skipped": skipped, "errors": errors}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"auto-seal: {len(sealed)} sealed, {len(skipped)} skipped, {len(errors)} error(s)")
     return 0
 
 
@@ -802,7 +924,7 @@ def main() -> int:
 
     pc = sub.add_parser("capture", help="Pack a dependency directory into the global ~/.plyfs/store/env store")
     pc.add_argument("source", help="Dependency directory to capture (e.g. ./node_modules, ./.venv)")
-    pc.add_argument("-t", "--format", default="dwarfs", help="Image format: dwarfs (default), erofs-lz4, squashfs-lz4")
+    pc.add_argument("-t", "--format", default="auto", help="Image format: auto (default: pure-MIT erofs-lz4/squashfs-zstd), dwarfs, erofs-lz4, squashfs-zstd")
     pc.add_argument("--lockfile", help="Lockfile path used to compute deterministic env key")
     pc.add_argument("--name", help="Friendly environment name (default: source dir basename)")
     pc.add_argument("--mount", help="Relative mount path inside repo (default: source dir basename)")
@@ -811,13 +933,23 @@ def main() -> int:
     pc.add_argument("--no-inspect", action="store_true", help="Skip plyfs inspect validation during pack")
     pc.set_defaults(func=cmd_capture)
 
-    seal = sub.add_parser("seal", help="Snapshot a directory; pack only new contents (Windows DwarFS submount)")
+    seal = sub.add_parser("seal", help="Snapshot a directory (pure-MIT symlink-safe auto fallback when mkdwarfs absent)")
     seal.add_argument("source", help="Directory to seal, e.g. ./node_modules")
+    seal.add_argument("--lockfile", help="Lockfile path to index in lockindex/<sha256>.json")
+    seal.add_argument("--strict-dwarfs", action="store_true", help="Require mkdwarfs without pure-MIT fallback")
     seal.add_argument("--bind", help="Point an [env.*] entry in this repo at the new manifest")
     seal.add_argument("--mount", help="Relative mount path for --bind (default: source basename)")
     seal.add_argument("--name", help="Section name for --bind (default: sanitized source basename)")
     seal.add_argument("--json", action="store_true")
     seal.set_defaults(func=cmd_seal)
+
+    aseal = sub.add_parser("auto-seal", help="Fail-open background auto-seal for detected dependency directories")
+    aseal.add_argument("repo", nargs="?", default=".", help="Repository directory to scan")
+    aseal.add_argument("--threshold-mb", type=int, default=50, help="Minimum size in MiB before sealing (default 50)")
+    aseal.add_argument("-t", "--format", default="auto", help="Pack format (default: auto)")
+    aseal.add_argument("--force", action="store_true", help="Reseal even if lockfile hash is already indexed")
+    aseal.add_argument("--json", action="store_true")
+    aseal.set_defaults(func=cmd_auto_seal)
 
     snapshots = sub.add_parser("snapshots", help="List sealed views and shared DwarFS storage usage")
     snapshots.add_argument("--json", action="store_true")
