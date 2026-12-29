@@ -347,6 +347,7 @@ if(PLYFS_FUSE_BUILD_TESTS)
         COMMAND bash "${UNIONFS_ROOT}/tests/test_plyfs_shm_accel.sh"
             $<TARGET_FILE:plyfs-fuse-overlay>
             $<TARGET_FILE:plyfs_shm_preload>
+            "${UNIONFS_ROOT}/tools/posix/plyfs"
     )
 
     add_executable(test_plyidx02_index
@@ -423,6 +424,9 @@ endforeach()
 if(PLYFS_FUSE_INSTALL)
     install(TARGETS ${PLYFS_FUSE_INSTALL_BINS}
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(TARGETS plyfs_shm_preload
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     )
     install(CODE "
         file(CREATE_LINK cowgit \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/git-cow\" SYMBOLIC)

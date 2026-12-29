@@ -7,11 +7,14 @@
 #   5. Snapshot rollback invalidation: SNAP_ROLLBACK immediately invalidates SHM L1
 #   6. Relative-path acceleration via chdir() + open/stat/rename/unlink
 #   7. >64 KiB spillover falls back cleanly to kernel FUSE
-#   8. mmap(PROT_READ, MAP_PRIVATE) on SHM virtual FD (e.g. git .git/index)
+#   8. libc mmap(PROT_READ, MAP_PRIVATE) on SHM virtual FD (as used by git .git/index)
+#   9. PLYFS_SHM_DENY / PLYFS_SHM_ALLOW process-basename filtering
+#  10. plyfs run --shm CLI wrapper (auto-detect mount + shm-path, default denylist, --shm-allow)
 set -euo pipefail
 
-OVERLAY_BIN="${1:?usage: test_plyfs_shm_accel.sh <plyfs-fuse-overlay> <libplyfs_shm_preload.so>}"
-PRELOAD_SO="${2:?usage: test_plyfs_shm_accel.sh <plyfs-fuse-overlay> <libplyfs_shm_preload.so>}"
+OVERLAY_BIN="${1:?usage: test_plyfs_shm_accel.sh <plyfs-fuse-overlay> <libplyfs_shm_preload.so> [plyfs-cli]}"
+PRELOAD_SO="${2:?usage: test_plyfs_shm_accel.sh <plyfs-fuse-overlay> <libplyfs_shm_preload.so> [plyfs-cli]}"
+PLYFS_CLI="${3:-}"
 
 echo "[TEST] 1. Verify pure-C11 preload library has zero libstdc++ linkage"
 LDD_OUT="$(ldd "$PRELOAD_SO")"
@@ -72,11 +75,11 @@ if [[ ! -f "$READY" || ! -f "$SHM_FILE" ]]; then
     exit 1
 fi
 
-echo "[TEST] 2-8. Run security, bidirectional coherency, rollback, relative-path, spillover, and mmap checks"
-python3 - "$MNT" "$SHM_FILE" "$CTL_SOCK" "$PRELOAD_SO" <<'PYEOF'
+echo "[TEST] 2-10. Run security, coherency, rollback, relative-path, spillover, mmap, filter & CLI checks"
+python3 - "$MNT" "$SHM_FILE" "$CTL_SOCK" "$PRELOAD_SO" "$PLYFS_CLI" <<'PYEOF'
 import os, sys, stat, socket, struct, subprocess
 
-mnt, shm_file, ctl_sock, preload_so = sys.argv[1:5]
+mnt, shm_file, ctl_sock, preload_so, plyfs_cli = sys.argv[1:6]
 
 # Check 2a: SHM file permissions must be 0600
 mode = stat.S_IMODE(os.stat(shm_file).st_mode)
@@ -114,10 +117,13 @@ env_preload["LD_PRELOAD"] = preload_so
 env_preload["PLYFS_SHM_PATH"] = shm_file
 env_preload["PLYFS_SHM_MOUNT"] = mnt
 
-def run_preloaded(code):
+def run_preloaded(code, extra_env=None):
+    env = env_preload.copy()
+    if extra_env:
+        env.update(extra_env)
     r = subprocess.run(
         [sys.executable, "-c", code, mnt, shm_file],
-        env=env_preload,
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -277,6 +283,75 @@ print("MMAP_OK")
 """)
 assert out_mmap == "MMAP_OK"
 print("[PASS] libc mmap(PROT_READ, MAP_PRIVATE) on SHM virtual FD verified")
+
+# Check 9: PLYFS_SHM_DENY / PLYFS_SHM_ALLOW process-basename filtering
+py_base = os.path.basename(sys.executable)
+denied_maps = run_preloaded("""
+import os, sys
+mnt, shm_file = sys.argv[1], sys.argv[2]
+with open(os.path.join(mnt, "base.txt"), "rb") as f:
+    assert f.read() == b"lower-initial-content\\n"
+hits = [ln for ln in open("/proc/self/maps") if shm_file in ln]
+print(len(hits))
+""", extra_env={"PLYFS_SHM_DENY": f"git,{py_base},bash"})
+assert denied_maps == "0", f"expected 0 shm mappings when process denied, got {denied_maps}"
+
+allow_miss = run_preloaded("""
+import os, sys
+mnt, shm_file = sys.argv[1], sys.argv[2]
+with open(os.path.join(mnt, "base.txt"), "rb") as f:
+    assert f.read() == b"lower-initial-content\\n"
+hits = [ln for ln in open("/proc/self/maps") if shm_file in ln]
+print(len(hits))
+""", extra_env={"PLYFS_SHM_ALLOW": "node,esbuild"})
+assert allow_miss == "0", f"expected 0 shm mappings when not in allowlist, got {allow_miss}"
+
+allow_hit = run_preloaded("""
+import os, sys
+mnt, shm_file = sys.argv[1], sys.argv[2]
+with open(os.path.join(mnt, "base.txt"), "rb") as f:
+    assert f.read() == b"lower-initial-content\\n"
+hits = [ln for ln in open("/proc/self/maps") if shm_file in ln]
+print(len(hits))
+""", extra_env={"PLYFS_SHM_ALLOW": f"node,{py_base}"})
+assert int(allow_hit) >= 2, f"expected >=2 shm mappings when in allowlist, got {allow_hit}"
+print(f"[PASS] PLYFS_SHM_DENY / PLYFS_SHM_ALLOW process filtering verified ({py_base})")
+
+# Check 10: plyfs run --shm CLI wrapper (auto-detect mount + shm-path, default denylist, --shm-allow)
+if plyfs_cli and os.path.isfile(plyfs_cli):
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PLYFS_SHM_") and k != "LD_PRELOAD"}
+    # 10a: Auto-detect --mount from cwd AND --shm-path from running overlay cmdline!
+    r_auto = subprocess.run(
+        ["sh", plyfs_cli, "run", "--shm", "--preload-lib", preload_so, "--",
+         sys.executable, "-c",
+         "import os, sys; open('base.txt','rb').read(); "
+         "perms=sorted(ln.split()[1] for ln in open('/proc/self/maps') if sys.argv[1] in ln); "
+         "print(','.join(perms))",
+         shm_file],
+        cwd=mnt,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_auto.returncode == 0, f"plyfs run --shm auto-detect failed: {r_auto.stderr}"
+    assert r_auto.stdout.strip() == "r--s,rw-s", f"expected r--s,rw-s via plyfs run --shm, got {r_auto.stdout!r}"
+
+    # 10b: --shm-allow excludes unlisted process cleanly
+    r_allow = subprocess.run(
+        ["sh", plyfs_cli, "run", "--shm", "--mount", mnt, "--shm-path", shm_file,
+         "--preload-lib", preload_so, "--shm-allow", "node", "--",
+         sys.executable, "-c",
+         "import sys; open('base.txt','rb').read(); "
+         "print(sum(1 for ln in open('/proc/self/maps') if sys.argv[1] in ln))",
+         shm_file],
+        cwd=mnt,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_allow.returncode == 0, f"plyfs run --shm --shm-allow failed: {r_allow.stderr}"
+    assert r_allow.stdout.strip() == "0", f"expected 0 shm maps with --shm-allow node, got {r_allow.stdout!r}"
+    print("[PASS] plyfs run --shm CLI wrapper (auto-detect mount/shm-path + default deny + --shm-allow)")
 PYEOF
 
-echo "[PASS] test_plyfs_shm_accel: ALL 8 CHECKS PASSED"
+echo "[PASS] test_plyfs_shm_accel: ALL 10 CHECKS PASSED"

@@ -52,6 +52,9 @@ Commands:
       Use -b / --bg to daemonize and return as soon as the mount is ready.
   unmount <mountpoint> | umount <mountpoint>
       Unmount a FUSE3 mountpoint (uses fusermount3 -u / fusermount -u / umount).
+  run [--shm] [--mount <dir>] [--shm-path <file>] [--shm-allow <csv>|--shm-deny <csv>|--shm-all] [--] <cmd> [args...]
+      Run a command against a PlyFS mount, optionally injecting Tier 3 SHM-L1/L2 acceleration
+      (LD_PRELOAD=libplyfs_shm_preload.so) with short-lived subprocess filtering.
   inspect <image|url> [--allow-remote] [--json]
       Inspect container chain, partitions, filesystem format & root entries (no FUSE needed).
   ls <image|url> [path] [--allow-remote]
@@ -99,6 +102,26 @@ EOF
             ;;
         unmount|umount)
             echo "usage: plyfs unmount <mountpoint>  (unmounts a Linux FUSE3 mountpoint)"
+            ;;
+        run)
+            cat <<'EOF'
+usage: plyfs run [--shm] [--mount <dir>] [--shm-path <file>] [--shm-allow <csv>] [--shm-deny <csv>] [--shm-all] [--preload-lib <so>] [--] <cmd> [args...]
+
+Run a command on a PlyFS mount, optionally enabling Tier 3 SHM-L1/L2 acceleration.
+  --shm                Enable LD_PRELOAD SHM-L1/L2 acceleration (Linux only)
+  --mount <dir>        Target PlyFS mountpoint (auto-detected from $PWD or $PLYFS_SHM_MOUNT)
+  --shm-path <file>    Path to daemon plyfs.shm file (auto-detected from running overlay or $PLYFS_SHM_PATH)
+  --shm-allow <csv>    Comma-separated process basenames allowed to use SHM (strict whitelist)
+  --shm-deny <csv>     Comma-separated process basenames excluded from SHM
+                       (default: short-lived tools such as git,sh,bash,dash,env,sed,awk,cat,...)
+  --shm-all            Accelerate all processes (clears default denylist)
+  --preload-lib <so>   Explicit path to libplyfs_shm_preload.so
+
+Examples:
+  plyfs run --shm -- node scripts/build.js
+  plyfs run --shm --mount /mnt/ws --shm-allow node,esbuild -- npm run build
+  plyfs run --shm --shm-all -- python3 bench.py
+EOF
             ;;
         inspect)
             cat <<'EOF'
@@ -563,6 +586,189 @@ case "$CMD" in
         CHILD_PID=""
         cleanup_auto_upper
         exit "$RC"
+        ;;
+    run)
+        if [ "$#" -eq 0 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+            print_command_help run
+            exit 0
+        fi
+        SHM_ENABLE=0
+        SHM_MOUNT="${PLYFS_SHM_MOUNT:-}"
+        SHM_PATH="${PLYFS_SHM_PATH:-}"
+        SHM_ALLOW="${PLYFS_SHM_ALLOW:-}"
+        SHM_DENY=""
+        SHM_DENY_SET=0
+        SHM_ALL=0
+        PRELOAD_LIB="${PLYFS_SHM_PRELOAD:-}"
+        DEFAULT_SHM_DENY="git,sh,bash,dash,zsh,true,false,env,which,dirname,basename,cat,head,tail,sed,awk,tr,cut,wc,rm,mv,cp,mkdir,chmod,ls,stat,readlink,mktemp,sleep"
+
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --shm)
+                    SHM_ENABLE=1
+                    shift
+                    ;;
+                --mount)
+                    [ "$#" -ge 2 ] || { echo "plyfs run: --mount requires a directory" >&2; exit 2; }
+                    SHM_MOUNT=$2
+                    shift 2
+                    ;;
+                --shm-path)
+                    [ "$#" -ge 2 ] || { echo "plyfs run: --shm-path requires a file path" >&2; exit 2; }
+                    SHM_PATH=$2
+                    shift 2
+                    ;;
+                --shm-allow)
+                    [ "$#" -ge 2 ] || { echo "plyfs run: --shm-allow requires a comma-separated list" >&2; exit 2; }
+                    SHM_ALLOW=$2
+                    shift 2
+                    ;;
+                --shm-deny)
+                    [ "$#" -ge 2 ] || { echo "plyfs run: --shm-deny requires a comma-separated list" >&2; exit 2; }
+                    SHM_DENY=$2
+                    SHM_DENY_SET=1
+                    shift 2
+                    ;;
+                --shm-all)
+                    SHM_ALL=1
+                    shift
+                    ;;
+                --preload-lib)
+                    [ "$#" -ge 2 ] || { echo "plyfs run: --preload-lib requires a path" >&2; exit 2; }
+                    PRELOAD_LIB=$2
+                    shift 2
+                    ;;
+                --)
+                    shift
+                    break
+                    ;;
+                -h|--help)
+                    print_command_help run
+                    exit 0
+                    ;;
+                -*)
+                    echo "plyfs run: unknown option '$1'" >&2
+                    print_command_help run >&2
+                    exit 2
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+
+        if [ "$#" -eq 0 ]; then
+            echo "plyfs run: missing command to execute" >&2
+            print_command_help run >&2
+            exit 2
+        fi
+
+        if [ "$SHM_ENABLE" -eq 0 ]; then
+            exec "$@"
+        fi
+
+        if [ "$HOST_OS" != "Linux" ]; then
+            echo "plyfs run: --shm is only supported on Linux" >&2
+            exit 2
+        fi
+
+        # Resolve preload library path
+        if [ -z "$PRELOAD_LIB" ]; then
+            for _cand in                 "$BIN_DIR/../lib/libplyfs_shm_preload.so"                 "$BIN_DIR/../lib64/libplyfs_shm_preload.so"                 "$BIN_DIR/libplyfs_shm_preload.so"                 "/usr/local/lib/libplyfs_shm_preload.so"                 "/usr/lib/libplyfs_shm_preload.so"; do
+                if [ -r "$_cand" ]; then
+                    PRELOAD_LIB=$_cand
+                    break
+                fi
+            done
+        fi
+        if [ -z "$PRELOAD_LIB" ] || [ ! -r "$PRELOAD_LIB" ]; then
+            echo "plyfs run: libplyfs_shm_preload.so not found (pass --preload-lib <path> or set PLYFS_SHM_PRELOAD)" >&2
+            exit 1
+        fi
+        if command -v readlink >/dev/null 2>&1; then
+            PRELOAD_LIB=$(readlink -f -- "$PRELOAD_LIB" 2>/dev/null || printf '%s' "$PRELOAD_LIB")
+        fi
+
+        # Auto-detect mountpoint from PWD via /proc/mounts if omitted
+        if [ -z "$SHM_MOUNT" ] && [ -r /proc/mounts ]; then
+            _cur=$(pwd -P 2>/dev/null || pwd)
+            while [ -n "$_cur" ]; do
+                if awk -v m="$_cur" '$2 == m && $3 ~ /^fuse/ { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null; then
+                    SHM_MOUNT=$_cur
+                    break
+                fi
+                [ "$_cur" = "/" ] && break
+                _cur=$(dirname -- "$_cur")
+            done
+        fi
+        if [ -z "$SHM_MOUNT" ]; then
+            echo "plyfs run: --mount not specified and current directory is not inside a FUSE mount" >&2
+            exit 2
+        fi
+        if command -v readlink >/dev/null 2>&1; then
+            SHM_MOUNT=$(readlink -f -- "$SHM_MOUNT" 2>/dev/null || printf '%s' "$SHM_MOUNT")
+        fi
+
+        # Auto-detect shm path from running plyfs-fuse-overlay cmdline if omitted
+        if [ -z "$SHM_PATH" ]; then
+            for _p in /proc/[0-9]*/cmdline; do
+                [ -r "$_p" ] || continue
+                _cmd=$(tr '\0' '\n' < "$_p" 2>/dev/null || true)
+                case "$_cmd" in
+                    *plyfs-fuse-overlay*--shm-accel*)
+                        _found_m=""
+                        _found_u=""
+                        _found_s=""
+                        _prev=""
+                        for _tok in $_cmd; do
+                            case "$_prev" in
+                                --mount) _found_m=$_tok ;;
+                                --upper) _found_u=$_tok ;;
+                                --shm-accel) _found_s=$_tok ;;
+                            esac
+                            _prev=$_tok
+                        done
+                        if [ -n "$_found_m" ] && command -v readlink >/dev/null 2>&1; then
+                            _found_m=$(readlink -f -- "$_found_m" 2>/dev/null || printf '%s' "$_found_m")
+                        fi
+                        if [ "$_found_m" = "$SHM_MOUNT" ] && [ -n "$_found_s" ]; then
+                            if [ "$_found_s" = "auto" ] && [ -n "$_found_u" ]; then
+                                SHM_PATH="$_found_u/plyfs.shm"
+                            else
+                                SHM_PATH="$_found_s"
+                            fi
+                            break
+                        fi
+                        ;;
+                esac
+            done
+        fi
+        if [ -z "$SHM_PATH" ] || [ ! -r "$SHM_PATH" ]; then
+            echo "plyfs run: SHM file not found for mount '$SHM_MOUNT' (pass --shm-path <file> or start overlay with --shm-accel)" >&2
+            exit 1
+        fi
+
+        export PLYFS_SHM_MOUNT="$SHM_MOUNT"
+        export PLYFS_SHM_PATH="$SHM_PATH"
+        if [ "$SHM_ALL" -eq 1 ]; then
+            unset PLYFS_SHM_ALLOW PLYFS_SHM_DENY
+        elif [ -n "$SHM_ALLOW" ]; then
+            export PLYFS_SHM_ALLOW="$SHM_ALLOW"
+            unset PLYFS_SHM_DENY
+        elif [ "$SHM_DENY_SET" -eq 1 ]; then
+            export PLYFS_SHM_DENY="$SHM_DENY"
+            unset PLYFS_SHM_ALLOW
+        else
+            export PLYFS_SHM_DENY="${PLYFS_SHM_DENY:-$DEFAULT_SHM_DENY}"
+            unset PLYFS_SHM_ALLOW
+        fi
+
+        if [ -n "${LD_PRELOAD:-}" ]; then
+            export LD_PRELOAD="${PRELOAD_LIB}:${LD_PRELOAD}"
+        else
+            export LD_PRELOAD="${PRELOAD_LIB}"
+        fi
+        exec "$@"
         ;;
     ctl)
         exec "$BIN_DIR/plyfs-ctl" "$@"

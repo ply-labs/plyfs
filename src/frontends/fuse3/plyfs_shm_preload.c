@@ -176,6 +176,42 @@ static bool g_cwd_in_mount = false;
 static char g_cwd_rel[1024];
 static size_t g_cwd_rel_len = 0;
 
+extern char *program_invocation_short_name;
+
+static bool csv_contains_name(const char *csv, const char *name) {
+    if (!csv || !csv[0] || !name || !name[0]) return false;
+    size_t nlen = strlen(name);
+    const char *p = csv;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') ++p;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if ((size_t)(end - start) == nlen && memcmp(start, name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool process_is_shm_allowed(void) {
+    const char *proc = program_invocation_short_name;
+    if (!proc || !proc[0]) return true;
+    const char *slash = strrchr(proc, '/');
+    if (slash) proc = slash + 1;
+    const char *allow = getenv("PLYFS_SHM_ALLOW");
+    if (allow && allow[0]) {
+        return csv_contains_name(allow, proc);
+    }
+    const char *deny = getenv("PLYFS_SHM_DENY");
+    if (deny && deny[0]) {
+        return !csv_contains_name(deny, proc);
+    }
+    return true;
+}
+
 static bool ensure_cfg_loaded(void) {
     int st = atomic_load_explicit(&g_cfg_state, memory_order_acquire);
     if (st == 2) return true;
@@ -183,6 +219,10 @@ static bool ensure_cfg_loaded(void) {
     int exp = 0;
     if (atomic_compare_exchange_strong_explicit(&g_cfg_state, &exp, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
+        if (!process_is_shm_allowed()) {
+            atomic_store_explicit(&g_cfg_state, -1, memory_order_release);
+            return false;
+        }
         const char *mnt = getenv("PLYFS_SHM_MOUNT");
         const char *sp = getenv("PLYFS_SHM_PATH");
         if (mnt && mnt[0] == '/' && sp && sp[0]) {
