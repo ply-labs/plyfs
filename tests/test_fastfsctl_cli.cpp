@@ -629,7 +629,7 @@ int wmain()
                 std::wstring(fe) + L" --json";
             ok = expect(run_command(quoted_exe + cmd, &res) &&
                             res.exit_code == 2 && res.stdout_output.empty() &&
-                            res.stderr_output.find("参数无效") != std::string::npos,
+                            (res.stderr_output.find("参数无效") != std::string::npos || res.stderr_output.find("invalid") != std::string::npos),
                         "REL-1 产品入口不得开放 --frontend（winfsp/dokan/auto）") && ok;
         }
 

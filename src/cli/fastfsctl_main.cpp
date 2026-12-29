@@ -530,7 +530,7 @@ void ensure_fusewire_backend_registered() {
             std::string err;
             auto fs = plyfs_fuse_wire::open_fuse_wire_fs(uri_u8, /*read_only=*/false, &err);
             if (!fs) {
-                std::fprintf(stderr, "%s: fusewire:// 连接失败: %s\n",
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: fusewire:// 连接失败: %s\n" : "%s: fusewire:// connection failed: %s\n",
                              kCliName, err.empty() ? "unknown error" : err.c_str());
                 return nullptr;
             }
@@ -574,8 +574,13 @@ int run_direct_mount_inprocess(const std::wstring &source,
 
     if ((!readonly_mode || has_cow) && requested_type == FrontendType::ProjFs) {
         std::fprintf(stderr,
-                     "%s: %s 不支持 ProjFS 前端，请使用 --frontend winfsp 或 --frontend dokan\n",
-                     kCliName, has_cow ? "--cow 写时复制叠层" : "--rw 可写挂载");
+                     plyfs_cli::is_zh()
+                         ? "%s: %s 不支持 ProjFS 前端，请使用 --frontend winfsp 或 --frontend dokan\n"
+                         : "%s: %s does not support ProjFS frontend; use --frontend winfsp or --frontend dokan\n",
+                     kCliName,
+                     plyfs_cli::is_zh()
+                         ? (has_cow ? "--cow 写时复制叠层" : "--rw 可写挂载")
+                         : (has_cow ? "--cow overlay" : "--rw writable mount"));
         return static_cast<int>(ExitCode::SourceRejected);
     }
 
@@ -594,7 +599,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (is_same_or_nested_path_w(cow_dir, mount_point) ||
             is_same_or_nested_path_w(mount_point, cow_dir)) {
             std::fprintf(stderr,
-                         "%s: --cow 路径与挂载点不可相同或互相包含（防递归挂载）: cow=%ls mount=%ls\n",
+                         plyfs_cli::is_zh() ? "%s: --cow 路径与挂载点不可相同或互相包含（防递归挂载）: cow=%ls mount=%ls\n" : "%s: --cow path and mountpoint must not overlap (prevents recursive mount): cow=%ls mount=%ls\n",
                          kCliName, cow_dir.c_str(), mount_point.c_str());
             return static_cast<int>(ExitCode::SourceRejected);
         }
@@ -603,7 +608,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
              is_same_or_nested_path_w(cow_dir, source) ||
              is_same_or_nested_path_w(source, mount_point))) {
             std::fprintf(stderr,
-                         "%s: --cow / 挂载点不可与源目录相同或嵌套（防递归写入死循环）\n",
+                         plyfs_cli::is_zh() ? "%s: --cow / 挂载点不可与源目录相同或嵌套（防递归写入死循环）\n" : "%s: --cow or mountpoint must not overlap with source directory (prevents recursive loop)\n",
                          kCliName);
             return static_cast<int>(ExitCode::SourceRejected);
         }
@@ -613,12 +618,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
                 const std::wstring parent = cow_dir.substr(0, slash);
                 if (!(parent.size() == 2 && parent[1] == L':') &&
                     !ensure_directory_recursive_cli_w(parent)) {
-                    std::fprintf(stderr, "%s: 无法创建 --cow 父目录: %ls\n", kCliName, parent.c_str());
+                    std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: 无法创建 --cow 父目录: %ls\n" : "%s: failed to create --cow parent directory: %ls\n", kCliName, parent.c_str());
                     return static_cast<int>(ExitCode::SourceRejected);
                 }
             }
         } else if (!ensure_directory_recursive_cli_w(cow_dir)) {
-            std::fprintf(stderr, "%s: 无法创建 --cow 目录: %ls\n", kCliName, cow_dir.c_str());
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: 无法创建 --cow 目录: %ls\n" : "%s: failed to create --cow directory: %ls\n", kCliName, cow_dir.c_str());
             return static_cast<int>(ExitCode::SourceRejected);
         }
     }
@@ -627,13 +632,20 @@ int run_direct_mount_inprocess(const std::wstring &source,
         std::wstring lock_path;
         if (!cow_dir_lock.acquire(cow_dir, cow_is_slab_file, source, mount_point, &lock_path)) {
             std::fprintf(stderr,
-                         "%s: --cow 目标已被另一挂载实例占用（排他锁 %ls 冲突），禁止双挂踩脏\n",
+                         plyfs_cli::is_zh() ? "%s: --cow 目标已被另一挂载实例占用（排他锁 %ls 冲突），禁止双挂踩脏\n" : "%s: --cow target is already in use by another mount (exclusive lock %ls conflict)\n",
                          kCliName, lock_path.c_str());
             return static_cast<int>(ExitCode::SourceRejected);
         }
     }
 
     probe_options.want_writable = !readonly_mode && !has_cow;
+    if (probe_options.want_writable && !is_sftp) {
+        std::fprintf(stderr,
+                     plyfs_cli::is_zh()
+                         ? "%s: 提示: 直接 --rw 会原地修改目标镜像/归档（实验性，无 PLYSLAB3 校验与离线抢救兜底）；重要数据建议先备份或改用 --cow <delta.slab>。\n"
+                         : "%s: Notice: direct --rw modifies the target in place (experimental; no PLYSLAB3 ECC or offline salvage). For important data, back up first or use --cow <delta.slab>.\n",
+                     kCliName);
+    }
     probe_options.prefer_host_directory = has_cow;
     if (requested_type == FrontendType::ProjFs) {
         probe_options.is_projfs = true;
@@ -663,7 +675,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     } else {
         probed_ok = fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error);
         if (!probed_ok && !use_custom_frontend) {
-            std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 探测失败: %s\n" : "%s: mount --direct probe failed: %s\n",
                          kCliName, probe_error.c_str());
             return static_cast<int>(ExitCode::SourceRejected);
         }
@@ -673,7 +685,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         ? fastfs::runtime::PluginLoader::executable_plugin_directory()
         : probe_options.plugins_dir;
     if (plugin_dir.empty()) {
-        std::fprintf(stderr, "%s: mount --direct 无法定位 plugins 目录\n", kCliName);
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 无法定位 plugins 目录\n" : "%s: mount --direct could not locate plugins directory\n", kCliName);
         return static_cast<int>(ExitCode::ManagerRejected);
     }
 
@@ -686,7 +698,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             fastfs::runtime::PluginLoadResult load_res{};
             std::string load_err;
             if (!loader.load_fixed(backend_plugin, false, &load_res, &load_err)) {
-                std::fprintf(stderr, "%s: mount --direct 后端插件加载失败 (%ls): %s\n",
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 后端插件加载失败 (%ls): %s\n" : "%s: mount --direct failed to load backend plugin (%ls): %s\n",
                              kCliName, backend_plugin, load_err.c_str());
                 const std::string hint = fastfs::cli::format_gpl_plugin_hint_w(
                     backend_plugin, plyfs_cli::detect_zh_ui());
@@ -701,7 +713,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         fastfs::runtime::PluginLoadResult load_res{};
         std::string load_err;
         if (!loader.load_fixed(dll_name, allow_missing, &load_res, &load_err)) {
-            std::fprintf(stderr, "%s: mount --direct 前端插件加载失败 (%ls): %s\n",
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 前端插件加载失败 (%ls): %s\n" : "%s: mount --direct failed to load frontend plugin (%ls): %s\n",
                          kCliName, dll_name, load_err.c_str());
             const std::string hint = fastfs::cli::format_gpl_plugin_hint_w(
                 dll_name, plyfs_cli::detect_zh_ui());
@@ -729,7 +741,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
                        ? (zh_ui ? "插件文件不存在" : "plugin file not found")
                        : (zh_ui ? "插件未注册对应前端" : "plugin did not register frontend"));
             if (explicit_custom_frontend) {
-                std::fprintf(stderr, "%s: mount --direct 外部前端插件加载失败 (%ls): %s\n",
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 外部前端插件加载失败 (%ls): %s\n" : "%s: mount --direct failed to load external frontend plugin (%ls): %s\n",
                              kCliName, plugin_dll.c_str(), reason.c_str());
                 return static_cast<int>(ExitCode::ManagerRejected);
             }
@@ -742,7 +754,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             use_custom_frontend = false;
             effective_custom_frontend.clear();
             if (!probed_ok) {
-                std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 探测失败: %s\n" : "%s: mount --direct probe failed: %s\n",
                              kCliName, probe_error.c_str());
                 return static_cast<int>(ExitCode::SourceRejected);
             }
@@ -827,7 +839,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         if (!frontend_ready) {
             std::fprintf(stderr,
-                         "%s: 盘符挂载 (%ls) 未找到可用前端（WinFsp / Dokany 2 / Windows ProjFS 均不可用）\n",
+                         plyfs_cli::is_zh() ? "%s: 盘符挂载 (%ls) 未找到可用前端（WinFsp / Dokany 2 / Windows ProjFS 均不可用）\n" : "%s: drive-letter mount (%ls) found no available frontend (WinFsp / Dokany 2 / Windows ProjFS unavailable)\n",
                          kCliName, mount_point.c_str());
             return static_cast<int>(ExitCode::ManagerRejected);
         }
@@ -950,7 +962,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             auto fs = plyfs_fuse_wire::open_fuse_wire_fs(
                 wide_to_utf8_cli(effective_spec), /*read_only=*/true, &fw_err);
             if (!fs) {
-                std::fprintf(stderr, "%s: fusewire:// 连接失败: %s\n",
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: fusewire:// 连接失败: %s\n" : "%s: fusewire:// connection failed: %s\n",
                              kCliName, fw_err.empty() ? "unknown error" : fw_err.c_str());
                 return static_cast<int>(ExitCode::SourceRejected);
             }
@@ -971,7 +983,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         ? create_vfsbridge_by_name(effective_custom_frontend.c_str(), cfg, &bridge_err)
         : create_vfsbridge(requested_type, cfg, &bridge_err);
     if (!frontend) {
-        std::fprintf(stderr, "%s: mount --direct 创建前端失败: %s\n",
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 创建前端失败: %s\n" : "%s: mount --direct failed to create frontend: %s\n",
                      kCliName, bridge_err.c_str());
         if (requested_type == FrontendType::ProjFs) {
             const auto pf = fastfs::security::probe_projfs_environment();
@@ -991,7 +1003,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     std::fflush(stdout);
     std::fflush(stdout);
     if (frontend->mount() != 0) {
-        std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 挂载失败: %s\n" : "%s: mount --direct mount failed: %s\n",
                      kCliName, frontend->last_error().c_str());
         if (requested_type == FrontendType::ProjFs) {
             const auto pf = fastfs::security::probe_projfs_environment();
@@ -1009,7 +1021,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     SetConsoleCtrlHandler(direct_mount_ctrl_handler, TRUE);
     const int rc = frontend->run();
     if (rc != 0 && !frontend->last_error().empty()) {
-        std::fprintf(stderr, "%s: mount --direct 运行失败: %s\n",
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --direct 运行失败: %s\n" : "%s: mount --direct runtime error: %s\n",
                      kCliName, frontend->last_error().c_str());
     }
     frontend->unmount();
@@ -1550,7 +1562,7 @@ int run_probe(int argc, wchar_t **argv)
             std::string fe_name;
             if (index + 1 >= argc ||
                 !ascii_wide_to_lower_string(argv[++index], &fe_name)) {
-                std::fprintf(stderr, PLYFS_CLI_PREFIX "probe --frontend 参数无效\n");
+                std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "probe --frontend 参数无效\n" : PLYFS_CLI_PREFIX "probe --frontend invalid argument\n");
                 print_usage(stderr);
                 return static_cast<int>(ExitCode::Usage);
             }
@@ -1572,7 +1584,7 @@ int run_probe(int argc, wchar_t **argv)
 #endif
             } else {
                 std::fprintf(stderr,
-                             PLYFS_CLI_PREFIX "probe --frontend 仅支持 auto|projfs|dokan|winfsp\n");
+                             plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "probe --frontend 仅支持 auto|projfs|dokan|winfsp\n" : PLYFS_CLI_PREFIX "probe --frontend only supports auto|projfs|dokan|winfsp\n");
                 return static_cast<int>(ExitCode::Usage);
             }
             continue;
@@ -1612,12 +1624,12 @@ int run_probe(int argc, wchar_t **argv)
             source = argv[index];
             continue;
         }
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "probe 参数无效\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "probe 参数无效\n" : PLYFS_CLI_PREFIX "probe invalid arguments\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
     if (source.empty()) {
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "probe 缺少 source\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "probe 缺少 source\n" : PLYFS_CLI_PREFIX "probe missing source\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -1741,12 +1753,12 @@ int run_inspect(int argc, wchar_t **argv)
             source = argv[index];
             continue;
         }
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "inspect 参数无效\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "inspect 参数无效\n" : PLYFS_CLI_PREFIX "inspect invalid arguments\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
     if (source.empty()) {
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "inspect 缺少 source\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "inspect 缺少 source\n" : PLYFS_CLI_PREFIX "inspect missing source\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -2106,7 +2118,7 @@ int run_mount(int argc, wchar_t **argv)
                    index + 1 < argc) {
             std::string fe_name;
             if (!ascii_wide_to_lower_string(argv[++index], &fe_name)) {
-                std::fprintf(stderr, "%s: mount --frontend 参数无效\n", kCliName);
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --frontend 参数无效\n" : "%s: mount --frontend invalid argument\n", kCliName);
                 return static_cast<int>(ExitCode::Usage);
             }
             if (fe_name == "auto") {
@@ -2134,7 +2146,7 @@ int run_mount(int argc, wchar_t **argv)
                     }
                 }
                 if (!valid) {
-                    std::fprintf(stderr, "%s: mount --frontend 名称无效: %s\n", kCliName, fe_name.c_str());
+                    std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --frontend 名称无效: %s\n" : "%s: mount --frontend unknown name: %s\n", kCliName, fe_name.c_str());
                     return static_cast<int>(ExitCode::Usage);
                 }
                 explicit_frontend = FrontendType::Auto;
@@ -2255,7 +2267,7 @@ int run_mount(int argc, wchar_t **argv)
                  cow_upper_mode != "dir" && cow_upper_mode != "ntfs" &&
                  cow_upper_mode != "posix" && cow_upper_mode != "disk" &&
                  cow_upper_mode != "slab")) {
-                std::fprintf(stderr, "%s: mount --cow-upper 仅支持 auto|local|slab\n", kCliName);
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --cow-upper 仅支持 auto|local|slab\n" : "%s: mount --cow-upper only supports auto|local|slab\n", kCliName);
                 return static_cast<int>(ExitCode::Usage);
             }
         } else if (std::wcscmp(argv[index], L"--http-cache") == 0 && index + 1 < argc) {
@@ -2264,7 +2276,7 @@ int run_mount(int argc, wchar_t **argv)
             unionfs_backends::HttpCacheMode parsed_mode = unionfs_backends::HttpCacheMode::Sparse;
             if (!ascii_wide_to_lower_string(raw_m, &m_utf8) ||
                 !unionfs_backends::HttpRangeBlockImagePort::parse_cache_mode(m_utf8, &parsed_mode)) {
-                std::fprintf(stderr, "%s: mount --http-cache 仅支持 sparse|none|full\n", kCliName);
+                std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount --http-cache 仅支持 sparse|none|full\n" : "%s: mount --http-cache only supports sparse|none|full\n", kCliName);
                 return static_cast<int>(ExitCode::Usage);
             }
             http_cache_mode.assign(m_utf8.begin(), m_utf8.end());
@@ -2278,7 +2290,7 @@ int run_mount(int argc, wchar_t **argv)
         } else if (argv[index][0] != L'-' && positional.size() < 2) {
             positional.push_back(argv[index]);
         } else {
-            std::fprintf(stderr, "%s: mount 参数无效\n", kCliName);
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount 参数无效\n" : "%s: mount invalid arguments\n", kCliName);
             print_usage(stderr);
             return static_cast<int>(ExitCode::Usage);
         }
@@ -2286,7 +2298,7 @@ int run_mount(int argc, wchar_t **argv)
     if (!positional.empty()) source = positional[0];
     if (positional.size() >= 2) {
         if ((!direct && !kIsPlyfs) || have_mount_point) {
-            std::fprintf(stderr, "%s: mount 参数无效\n", kCliName);
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: mount 参数无效\n" : "%s: mount invalid arguments\n", kCliName);
             print_usage(stderr);
             return static_cast<int>(ExitCode::Usage);
         }
@@ -2318,7 +2330,7 @@ int run_mount(int argc, wchar_t **argv)
     }
     if (!cow_dir.empty()) {
         if (want_rw) {
-            std::fprintf(stderr, "%s: --cow 不可与 --rw 同时使用（下层保持只读）\n", kCliName);
+            std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: --cow 不可与 --rw 同时使用（下层保持只读）\n" : "%s: --cow cannot be combined with --rw (lower layer stays read-only)\n", kCliName);
             return static_cast<int>(ExitCode::Usage);
         }
         if (persistent || have_reparse_policy || !operation_id_text.empty()) {
@@ -2377,7 +2389,7 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
     if (want_rw) {
         std::fprintf(stderr,
-                     "%s: --rw 可写挂载当前仅支持 --direct 前台直挂或 sftp:// 远程挂载（服务托管挂载保持只读）\n",
+                     plyfs_cli::is_zh() ? "%s: --rw 可写挂载当前仅支持 --direct 前台直挂或 sftp:// 远程挂载（服务托管挂载保持只读）\n" : "%s: --rw writable mount currently requires --direct foreground mode or sftp:// (service mounts stay read-only)\n",
                      kCliName);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -2971,7 +2983,7 @@ int run_list(int argc, wchar_t **argv)
             include_all = true;
             continue;
         }
-        std::fprintf(stderr, "%s: list 参数无效\n", kCliName);
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: list 参数无效\n" : "%s: list invalid arguments\n", kCliName);
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -3168,7 +3180,7 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             mount_id_text = argv[index];
             continue;
         }
-        std::fprintf(stderr, "%s: %s 参数无效\n", kCliName, command);
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: %s 参数无效\n" : "%s: %s invalid arguments\n", kCliName, command);
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -3241,7 +3253,7 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         return failed == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
     }
     if (mount_id_text.empty()) {
-        std::fprintf(stderr, "%s: %s 缺少 mount-id\n", kCliName, command);
+        std::fprintf(stderr, plyfs_cli::is_zh() ? "%s: %s 缺少 mount-id\n" : "%s: %s missing mount-id\n", kCliName, command);
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
@@ -4199,12 +4211,12 @@ int run_cleanup_shadow(int argc, wchar_t **argv)
             target_dir = argv[index];
             continue;
         }
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "cleanup-shadow 参数无效\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "cleanup-shadow 参数无效\n" : PLYFS_CLI_PREFIX "cleanup-shadow invalid arguments\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
     if (target_dir.empty()) {
-        std::fprintf(stderr, PLYFS_CLI_PREFIX "cleanup-shadow 缺少 <directory>\n");
+        std::fprintf(stderr, plyfs_cli::is_zh() ? PLYFS_CLI_PREFIX "cleanup-shadow 缺少 <directory>\n" : PLYFS_CLI_PREFIX "cleanup-shadow missing <directory>\n");
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
