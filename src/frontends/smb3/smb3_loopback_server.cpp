@@ -1989,6 +1989,106 @@ uint32_t Smb3LoopbackServer::cow_delete_entry(const std::string &rel_path) {
     return kStatusSuccess;
 }
 
+uint32_t Smb3LoopbackServer::cow_rename_entry(const std::string &src_rel,
+                                              const std::string &dst_rel,
+                                              bool replace_if_exists) {
+    if (opts_.read_only) return kStatusMediaWriteProtected;
+    if (src_rel.empty() || dst_rel.empty()) return kStatusInvalidParameter;
+    if (src_rel == dst_rel) return kStatusSuccess;
+
+    Smb3EntryMeta dst_meta{};
+    if (!replace_if_exists && merged_stat(dst_rel, &dst_meta)) {
+        return kStatusObjectNameCollision;
+    }
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    auto fit = cow_files_.find(src_rel);
+    if (fit != cow_files_.end()) {
+        auto dfit = cow_files_.find(dst_rel);
+        if (dfit != cow_files_.end()) {
+            cow_bytes_used_ -= dfit->second.size();
+            dfit->second = std::move(fit->second);
+        } else {
+            cow_files_[dst_rel] = std::move(fit->second);
+        }
+        cow_files_.erase(fit);
+        cow_whiteouts_.erase(dst_rel);
+        Smb3EntryMeta lower_src{};
+        if (source_ && source_->stat_entry(src_rel, &lower_src)) {
+            cow_whiteouts_.insert(src_rel);
+        }
+        return kStatusSuccess;
+    }
+
+    if (cow_dirs_.count(src_rel) > 0) {
+        cow_dirs_.erase(src_rel);
+        cow_dirs_.insert(dst_rel);
+        cow_whiteouts_.erase(dst_rel);
+        std::string prefix = src_rel + "/";
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> moved_files;
+        for (auto it = cow_files_.begin(); it != cow_files_.end(); ) {
+            if (it->first.rfind(prefix, 0) == 0) {
+                moved_files.emplace_back(dst_rel + it->first.substr(src_rel.size()), std::move(it->second));
+                it = cow_files_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto &kv : moved_files) {
+            cow_files_[kv.first] = std::move(kv.second);
+            cow_whiteouts_.erase(kv.first);
+        }
+        std::vector<std::string> moved_dirs;
+        for (auto it = cow_dirs_.begin(); it != cow_dirs_.end(); ) {
+            if (it->rfind(prefix, 0) == 0) {
+                moved_dirs.push_back(dst_rel + it->substr(src_rel.size()));
+                it = cow_dirs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &d : moved_dirs) {
+            cow_dirs_.insert(d);
+            cow_whiteouts_.erase(d);
+        }
+        Smb3EntryMeta lower_src{};
+        if (source_ && source_->stat_entry(src_rel, &lower_src)) {
+            cow_whiteouts_.insert(src_rel);
+        }
+        return kStatusSuccess;
+    }
+
+    // Lower read-only file rename: copy into CoW dst_rel and whiteout src_rel
+    Smb3EntryMeta lower_meta{};
+    if (source_ && cow_whiteouts_.count(src_rel) == 0 && source_->stat_entry(src_rel, &lower_meta)) {
+        if (lower_meta.is_dir) {
+            cow_dirs_.insert(dst_rel);
+            cow_whiteouts_.erase(dst_rel);
+            cow_whiteouts_.insert(src_rel);
+            return kStatusSuccess;
+        }
+        if (cow_bytes_used_ + lower_meta.size > opts_.cow_budget_bytes) {
+            return kStatusDiskFull;
+        }
+        std::vector<uint8_t> data(static_cast<size_t>(lower_meta.size));
+        if (!data.empty()) {
+            int64_t n = source_->read_at(src_rel, 0, data.data(), data.size());
+            if (n < 0) return kStatusAccessDenied;
+            data.resize(static_cast<size_t>(n));
+        }
+        auto dfit = cow_files_.find(dst_rel);
+        if (dfit != cow_files_.end()) {
+            cow_bytes_used_ -= dfit->second.size();
+        }
+        cow_bytes_used_ += data.size();
+        cow_files_[dst_rel] = std::move(data);
+        cow_whiteouts_.erase(dst_rel);
+        cow_whiteouts_.insert(src_rel);
+        return kStatusSuccess;
+    }
+    return kStatusObjectNameNotFound;
+}
+
 uint32_t Smb3LoopbackServer::cow_set_eof(const std::string &rel_path, uint64_t new_size) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
     uint32_t st = cow_write_at(rel_path, 0, nullptr, 0);
@@ -3111,15 +3211,24 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             return fail(kStatusNotImplemented);
         }
 
-        cstate->last_status = kStatusSuccess;
-        init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
+        uint32_t max_out = rd32(body + 4);
+        uint32_t reply_status = kStatusSuccess;
+        if (max_out > 0 && out_buf.size() > max_out) {
+            out_buf.resize(max_out);
+            reply_status = 0x80000005u; // STATUS_BUFFER_OVERFLOW
+        }
+
+        cstate->last_status = reply_status;
+        init_smb2_reply_header(*reply, cmd, reply_status, msg_id, req_tree_id, req_session_id,
                                credit_grant, is_related);
         size_t base = reply->size();
         reply->resize(base + 8 + out_buf.size(), 0);
         wr16(*reply, base + 0, 9);
         wr16(*reply, base + 2, static_cast<uint16_t>(kSmb2HeaderSize + 8));
         wr32(*reply, base + 4, static_cast<uint32_t>(out_buf.size()));
-        std::memcpy(reply->data() + base + 8, out_buf.data(), out_buf.size());
+        if (!out_buf.empty()) {
+            std::memcpy(reply->data() + base + 8, out_buf.data(), out_buf.size());
+        }
         return true;
     }
 
@@ -3140,7 +3249,23 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (it == handles_.end()) return fail(kStatusFileClosed);
             rel = it->second.rel_path;
         }
-        if (info_type == 1 && info_class == 13 && buf_len >= 1) {
+        if (info_type == 1 && info_class == 10 && buf_len >= 20) {
+            bool replace_if_exists = (pdu[buf_off] != 0);
+            uint32_t name_len = rd32(pdu + buf_off + 16);
+            if (20u + name_len > buf_len) return fail(kStatusInvalidParameter);
+            std::string raw_dst = utf16le_to_utf8(pdu + buf_off + 20, name_len);
+            std::string dst_rel;
+            if (!normalize_rel_path(raw_dst, &dst_rel) || dst_rel.empty()) {
+                return fail(kStatusObjectNameInvalid);
+            }
+            uint32_t st = cow_rename_entry(rel, dst_rel, replace_if_exists);
+            if (st != kStatusSuccess) return fail(st);
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                auto it = handles_.find(fid);
+                if (it != handles_.end()) it->second.rel_path = dst_rel;
+            }
+        } else if (info_type == 1 && info_class == 13 && buf_len >= 1) {
             if (pdu[buf_off] != 0) {
                 uint32_t st = cow_delete_entry(rel);
                 if (st != kStatusSuccess) return fail(st);

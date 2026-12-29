@@ -338,22 +338,43 @@ public:
         return st;
     }
 
-    uint32_t query_info(uint64_t fid, uint8_t info_type, uint8_t info_class, std::vector<uint8_t> *out) {
+    uint32_t query_info(uint64_t fid, uint8_t info_type, uint8_t info_class, std::vector<uint8_t> *out, uint32_t max_out = 65536u) {
         auto req = make_req(0x0010, 40);
         wr16(req, 64, 41);
         req[66] = info_type;
         req[67] = info_class;
-        wr32(req, 68, 65536u);
+        wr32(req, 68, max_out);
         wr64(req, 88, fid);
         wr64(req, 96, fid);
         std::vector<uint8_t> rep;
         uint32_t st = 1;
         if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
-        if (st == 0 && out && rep.size() >= 72) {
+        if ((st == 0 || st == 0x80000005u) && out && rep.size() >= 72) {
             uint16_t off = rd16(rep.data() + 66);
             uint32_t len = rd32(rep.data() + 68);
             if (off + len <= rep.size()) out->assign(rep.begin() + off, rep.begin() + off + len);
         }
+        return st;
+    }
+
+    uint32_t set_info_rename(uint64_t fid, const std::string &dst_name, bool replace_if_exists) {
+        auto n16 = to_utf16le(dst_name);
+        std::vector<uint8_t> payload(20u + n16.size(), 0);
+        payload[0] = replace_if_exists ? 1 : 0;
+        wr32(payload, 16, static_cast<uint32_t>(n16.size()));
+        if (!n16.empty()) std::memcpy(payload.data() + 20u, n16.data(), n16.size());
+        auto req = make_req(0x0011, 32u + payload.size());
+        wr16(req, 64, 33);
+        req[66] = 1;  // File
+        req[67] = 10; // FileRenameInformation
+        wr32(req, 68, static_cast<uint32_t>(payload.size()));
+        wr16(req, 72, 96);
+        wr64(req, 80, fid);
+        wr64(req, 88, fid);
+        std::memcpy(req.data() + 96, payload.data(), payload.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
         return st;
     }
 
@@ -917,7 +938,7 @@ int main() {
         wopts.bind_address = "127.0.0.1";
         wopts.port = 0;
         wopts.share_name = "plyfs";
-        wopts.read_only = true;
+        wopts.read_only = false;
         Smb3LoopbackServer wsrv(src, wopts);
         CHECK(wsrv.start());
 
@@ -971,6 +992,23 @@ int main() {
         uint32_t wf_tid = 0;
         CHECK(wsrv.process_wire_frame(echo_req.data(), echo_req.size(), &echo_rep, &wf_sid, &wf_tid));
         CHECK(echo_rep.size() == 4u + 68u && rd32(echo_rep.data() + 4u + 8u) == 0u);
+
+        // QUERY_INFO OutputBufferLength truncation -> STATUS_BUFFER_OVERFLOW (0x80000005)
+        CHECK(wcli.create_file("readme.txt", 1, &qfid) == 0);
+        CHECK(wcli.query_info(qfid, 2, 1, &qi, 18u) == 0x80000005u && qi.size() == 18u && rd32(qi.data() + 8) == 0x504C5931u);
+        CHECK(wcli.close_file(qfid) == 0);
+
+        // SET_INFO FileRenameInformation (class 10) for atomic lockfile rename (git init/config)
+        uint64_t rfid = 0;
+        CHECK(wcli.create_file("cfg.lock", 5, &rfid) == 0);
+        CHECK(wcli.write_file(rfid, 0, "GIT_CONFIG_OK") == 0);
+        CHECK(wcli.set_info_rename(rfid, "cfg.final", true) == 0);
+        CHECK(wcli.close_file(rfid) == 0);
+        CHECK(wcli.create_file("cfg.lock", 1, &rfid) == 0xC0000034u);
+        CHECK(wcli.create_file("cfg.final", 1, &rfid) == 0);
+        std::vector<uint8_t> rdata;
+        CHECK(wcli.read_file(rfid, 0, 13, &rdata) == 0 && std::string(rdata.begin(), rdata.end()) == "GIT_CONFIG_OK");
+        CHECK(wcli.close_file(rfid) == 0);
 
         wsrv.stop();
     }

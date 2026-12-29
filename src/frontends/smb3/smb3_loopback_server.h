@@ -397,6 +397,7 @@ private:
     uint32_t cow_write_at(const std::string &rel_path, uint64_t offset, const uint8_t *data, size_t len);
     uint32_t cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate);
     uint32_t cow_delete_entry(const std::string &rel_path);
+    uint32_t cow_rename_entry(const std::string &src_rel, const std::string &dst_rel, bool replace_if_exists);
     uint32_t cow_set_eof(const std::string &rel_path, uint64_t new_size);
     uint32_t cow_duplicate_extents(const std::string &src_path,
                                    uint64_t src_off,
