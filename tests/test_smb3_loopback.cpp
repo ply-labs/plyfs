@@ -229,11 +229,12 @@ public:
         return tree_id_ != 0 && session_id_ != 0;
     }
 
-    uint32_t create_file(const std::string &path, uint32_t disposition, uint64_t *fid_out, uint64_t *eof_out = nullptr) {
+    uint32_t create_file(const std::string &path, uint32_t disposition, uint64_t *fid_out, uint64_t *eof_out = nullptr, uint32_t create_opts = 0) {
         auto p16 = to_utf16le(path);
         auto req = make_req(0x0005, 56 + p16.size());
         wr16(req, 64, 57);
         wr32(req, 100, disposition);
+        wr32(req, 104, create_opts);
         wr16(req, 108, 120);
         wr16(req, 110, static_cast<uint16_t>(p16.size()));
         if (!p16.empty()) std::memcpy(req.data() + 120, p16.data(), p16.size());
@@ -335,6 +336,85 @@ public:
         std::vector<uint8_t> rep;
         uint32_t st = 1;
         if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        return st;
+    }
+
+    uint32_t query_info(uint64_t fid, uint8_t info_type, uint8_t info_class, std::vector<uint8_t> *out, uint32_t max_out = 65536u) {
+        auto req = make_req(0x0010, 40);
+        wr16(req, 64, 41);
+        req[66] = info_type;
+        req[67] = info_class;
+        wr32(req, 68, max_out);
+        wr64(req, 88, fid);
+        wr64(req, 96, fid);
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        if ((st == 0 || st == 0x80000005u) && out && rep.size() >= 72) {
+            uint16_t off = rd16(rep.data() + 66);
+            uint32_t len = rd32(rep.data() + 68);
+            if (off + len <= rep.size()) out->assign(rep.begin() + off, rep.begin() + off + len);
+        }
+        return st;
+    }
+
+    uint32_t set_info_rename(uint64_t fid, const std::string &dst_name, bool replace_if_exists) {
+        auto n16 = to_utf16le(dst_name);
+        std::vector<uint8_t> payload(20u + n16.size(), 0);
+        payload[0] = replace_if_exists ? 1 : 0;
+        wr32(payload, 16, static_cast<uint32_t>(n16.size()));
+        if (!n16.empty()) std::memcpy(payload.data() + 20u, n16.data(), n16.size());
+        auto req = make_req(0x0011, 32u + payload.size());
+        wr16(req, 64, 33);
+        req[66] = 1;  // File
+        req[67] = 10; // FileRenameInformation
+        wr32(req, 68, static_cast<uint32_t>(payload.size()));
+        wr16(req, 72, 96);
+        wr64(req, 80, fid);
+        wr64(req, 88, fid);
+        std::memcpy(req.data() + 96, payload.data(), payload.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        return st;
+    }
+
+    uint32_t set_info(uint64_t fid, uint8_t info_type, uint8_t info_class, const std::vector<uint8_t> &buf) {
+        auto req = make_req(0x0011, 32 + buf.size());
+        wr16(req, 64, 33);
+        req[66] = info_type;
+        req[67] = info_class;
+        wr32(req, 68, static_cast<uint32_t>(buf.size()));
+        wr16(req, 72, 96);
+        wr64(req, 80, fid);
+        wr64(req, 88, fid);
+        if (!buf.empty()) std::memcpy(req.data() + 96, buf.data(), buf.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        return st;
+    }
+
+    uint32_t query_dir_ex(uint64_t fid, uint8_t info_class, uint8_t flags, const std::string &pat, std::vector<uint8_t> *out) {
+        auto p16 = to_utf16le(pat);
+        auto req = make_req(0x000E, 32 + p16.size());
+        wr16(req, 64, 33);
+        req[66] = info_class;
+        req[67] = flags;
+        wr64(req, 72, fid);
+        wr64(req, 80, fid);
+        wr16(req, 88, 96);
+        wr16(req, 90, static_cast<uint16_t>(p16.size()));
+        wr32(req, 92, 65536u);
+        if (!p16.empty()) std::memcpy(req.data() + 96, p16.data(), p16.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        if (st == 0 && out && rep.size() >= 72) {
+            uint16_t off = rd16(rep.data() + 66);
+            uint32_t len = rd32(rep.data() + 68);
+            if (off + len <= rep.size()) out->assign(rep.begin() + off, rep.begin() + off + len);
+        }
         return st;
     }
 
@@ -865,6 +945,283 @@ int main() {
         }
 
         fs::remove_all(tmp, ec);
+    }
+
+    // 6. Windows mrxsmb20 compatibility: QUERY_INFO classes (4/5/6/7/9/18/22/34/35/48/55/59 + FS 1/3/4/5/7),
+    //    O(1) QUERY_DIRECTORY exact/wildcard/FileNamesInformation, case-insensitive TREE_CONNECT,
+    //    and direct process_wire_frame() dispatch.
+    {
+        Smb3ServerOptions wopts;
+        wopts.bind_address = "127.0.0.1";
+        wopts.port = 0;
+        wopts.share_name = "plyfs";
+        wopts.read_only = false;
+        Smb3LoopbackServer wsrv(src, wopts);
+        CHECK(wsrv.start());
+
+        MiniSmb2Client wcli;
+        CHECK(wcli.connect_to("127.0.0.1", wsrv.port()));
+        // Case-insensitive share name
+        CHECK(wcli.handshake("\\\\127.0.0.1\\PLYFS", nullptr));
+
+        uint64_t qfid = 0;
+        CHECK(wcli.create_file("readme.txt", 1, &qfid) == 0);
+
+        std::vector<uint8_t> qi;
+        CHECK(wcli.query_info(qfid, 1, 4, &qi) == 0 && qi.size() == 40u);   // FileBasicInformation
+        CHECK(wcli.query_info(qfid, 1, 5, &qi) == 0 && qi.size() == 24u && rd64(qi.data() + 8) == 16u); // FileStandardInformation
+        CHECK(wcli.query_info(qfid, 1, 6, &qi) == 0 && qi.size() == 8u && rd64(qi.data()) == qfid);     // FileInternalInformation
+        CHECK(wcli.query_info(qfid, 1, 7, &qi) == 0 && qi.size() == 4u);   // FileEaInformation
+        CHECK(wcli.query_info(qfid, 1, 9, &qi) == 0 && qi.size() == 4u + 22u && rd32(qi.data()) == 22u);  // FileNameInformation ("\readme.txt")
+        CHECK(wcli.query_info(qfid, 1, 18, &qi) == 0 && qi.size() == 100u + 22u && rd64(qi.data() + 48) == 16u); // FileAllInformation
+        CHECK(wcli.query_info(qfid, 1, 22, &qi) == 0xC00000BBu);           // FileStreamInformation -> STATUS_NOT_SUPPORTED
+        CHECK(wcli.query_info(qfid, 1, 34, &qi) == 0 && qi.size() == 56u && rd64(qi.data() + 40) == 16u); // FileNetworkOpenInformation
+        CHECK(wcli.query_info(qfid, 1, 35, &qi) == 0 && qi.size() == 8u);  // FileAttributeTagInformation
+        CHECK(wcli.query_info(qfid, 1, 48, &qi) == 0 && qi.size() == 4u + 22u && rd32(qi.data()) == 22u); // FileNormalizedNameInformation
+        CHECK(wcli.query_info(qfid, 1, 55, &qi) == 0 && qi.size() == 72u && rd64(qi.data() + 48) == 16u); // FileStatInformation
+        CHECK(wcli.query_info(qfid, 1, 59, &qi) == 0 && qi.size() == 24u && rd64(qi.data()) == 0x504C5931ULL && rd64(qi.data() + 8) == qfid); // FileIdInformation
+
+        // Filesystem QUERY_INFO classes (info_type == 2)
+        CHECK(wcli.query_info(qfid, 2, 1, &qi) == 0 && qi.size() >= 18u && rd32(qi.data() + 8) == 0x504C5931u); // FileFsVolumeInformation
+        CHECK(wcli.query_info(qfid, 2, 3, &qi) == 0 && qi.size() == 24u);  // FileFsSizeInformation
+        CHECK(wcli.query_info(qfid, 2, 4, &qi) == 0 && qi.size() == 8u && rd32(qi.data()) == 7u); // FileFsDeviceInformation
+        CHECK(wcli.query_info(qfid, 2, 5, &qi) == 0 && qi.size() >= 12u);  // FileFsAttributeInformation
+        CHECK(wcli.query_info(qfid, 2, 7, &qi) == 0 && qi.size() == 32u);  // FileFsFullSizeInformation
+        CHECK(wcli.close_file(qfid) == 0);
+
+        // QUERY_DIRECTORY exact-name O(1) fast path + FileNamesInformation (12) + wildcard
+        uint64_t dfid = 0;
+        CHECK(wcli.create_file("", 1, &dfid) == 0);
+        std::vector<uint8_t> dbuf;
+        CHECK(wcli.query_dir_ex(dfid, 12, 0x01, "readme.txt", &dbuf) == 0 && dbuf.size() == 12u + 20u && rd32(dbuf.data() + 8) == 20u);
+        CHECK(wcli.query_dir_ex(dfid, 12, 0x00, "readme.txt", &dbuf) == 0x80000006u);
+        CHECK(wcli.query_dir_ex(dfid, 37, 0x01, "shard_0.*", &dbuf) == 0 && !dbuf.empty());
+        CHECK(wcli.query_dir_ex(dfid, 37, 0x01, "no_such_pattern_*", &dbuf) == 0xC000000Fu);
+        CHECK(wcli.close_file(dfid) == 0);
+
+        // Empty CoW subdirectory wildcard listing must return "." and ".." (Windows FindFirstFileW/Git opendir)
+        uint64_t edfid = 0;
+        CHECK(wcli.create_file("empty_sub", 2, &edfid, nullptr, 0x00000001u) == 0);
+        CHECK(wcli.query_dir_ex(edfid, 37, 0x01, "*", &dbuf) == 0 && !dbuf.empty());
+        CHECK(wcli.query_dir_ex(edfid, 37, 0x00, "*", &dbuf) == 0x80000006u);
+        CHECK(wcli.close_file(edfid) == 0);
+
+        // QUERY_INFO info_type=3 (Security Descriptor 72B + STATUS_BUFFER_TOO_SMALL probe)
+        uint64_t sfid = 0;
+        CHECK(wcli.create_file("readme.txt", 1, &sfid) == 0);
+        std::vector<uint8_t> sd_buf;
+        CHECK(wcli.query_info(sfid, 3, 0, &sd_buf) == 0 && sd_buf.size() == 72u && sd_buf[0] == 1u);
+        CHECK(wcli.close_file(sfid) == 0);
+
+        // CoW case-insensitive lookup + FileLinkInformation (class 11) + FileBasicInformation mtime (class 4)
+        uint64_t cfid = 0;
+        CHECK(wcli.create_file("MixedCaseGap.txt", 5, &cfid) == 0);
+        CHECK(wcli.write_file(cfid, 0, "GAP_PAYLOAD") == 0);
+        // Set mtime = 1700000000 via FileBasicInformation (class 4)
+        std::vector<uint8_t> bi(40, 0);
+        uint64_t ft_1700 = (1700000000ULL + 11644473600ULL) * 10000000ULL;
+        wr64(bi, 16, ft_1700);
+        CHECK(wcli.set_info(cfid, 1, 4, bi) == 0);
+        // Create hardlink via FileLinkInformation (class 11)
+        std::vector<uint8_t> lnk16 = to_utf16le("linked_gap.txt");
+        std::vector<uint8_t> lnk_buf(20 + lnk16.size(), 0);
+        lnk_buf[0] = 0; // ReplaceIfExists = false
+        wr32(lnk_buf, 16, static_cast<uint32_t>(lnk16.size()));
+        std::memcpy(lnk_buf.data() + 20, lnk16.data(), lnk16.size());
+        CHECK(wcli.set_info(cfid, 1, 11, lnk_buf) == 0);
+        CHECK(wcli.close_file(cfid) == 0);
+
+        // Read CoW file via lowercase path & verify mtime persisted
+        uint64_t lcfid = 0;
+        CHECK(wcli.create_file("mixedcasegap.txt", 1, &lcfid) == 0);
+        std::vector<uint8_t> lc_got;
+        CHECK(wcli.read_file(lcfid, 0, 64, &lc_got) == 0 && std::string(lc_got.begin(), lc_got.end()) == "GAP_PAYLOAD");
+        std::vector<uint8_t> bi_out;
+        CHECK(wcli.query_info(lcfid, 1, 4, &bi_out) == 0 && bi_out.size() == 40u && rd64(bi_out.data() + 16) == ft_1700);
+        CHECK(wcli.close_file(lcfid) == 0);
+
+        // Verify linked_gap.txt content
+        uint64_t hlfid = 0;
+        CHECK(wcli.create_file("linked_gap.txt", 1, &hlfid) == 0);
+        std::vector<uint8_t> hl_got;
+        CHECK(wcli.read_file(hlfid, 0, 64, &hl_got) == 0 && std::string(hl_got.begin(), hl_got.end()) == "GAP_PAYLOAD");
+        CHECK(wcli.close_file(hlfid) == 0);
+
+        // FileLinkInformationEx (72), FileRenameInformationEx (65), FileDispositionInformationEx (64)
+        uint64_t ex_fid = 0;
+        CHECK(wcli.create_file("ex_src.txt", 5, &ex_fid) == 0);
+        CHECK(wcli.write_file(ex_fid, 0, "EX_PAYLOAD") == 0);
+        std::vector<uint8_t> lk_name = to_utf16le("ex_link.txt");
+        std::vector<uint8_t> lk_buf(20 + lk_name.size(), 0);
+        lk_buf[0] = 1; // FILE_LINK_REPLACE_IF_EXISTS
+        wr32(lk_buf, 16, static_cast<uint32_t>(lk_name.size()));
+        std::memcpy(lk_buf.data() + 20, lk_name.data(), lk_name.size());
+        CHECK(wcli.set_info(ex_fid, 1, 72, lk_buf) == 0);
+        std::vector<uint8_t> rn_name = to_utf16le("ex_renamed.txt");
+        std::vector<uint8_t> rn_buf(20 + rn_name.size(), 0);
+        rn_buf[0] = 1; // FILE_RENAME_REPLACE_IF_EXISTS
+        wr32(rn_buf, 16, static_cast<uint32_t>(rn_name.size()));
+        std::memcpy(rn_buf.data() + 20, rn_name.data(), rn_name.size());
+        CHECK(wcli.set_info(ex_fid, 1, 65, rn_buf) == 0);
+        std::vector<uint8_t> del_buf(4, 0);
+        del_buf[0] = 0x03; // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS
+        CHECK(wcli.set_info(ex_fid, 1, 64, del_buf) == 0);
+        CHECK(wcli.close_file(ex_fid) == 0);
+        uint64_t gone_fid = 0;
+        CHECK(wcli.create_file("ex_renamed.txt", 1, &gone_fid) == 0xC0000034u);
+        uint64_t exl_fid = 0;
+        CHECK(wcli.create_file("ex_link.txt", 1, &exl_fid) == 0);
+        std::vector<uint8_t> exl_got;
+        CHECK(wcli.read_file(exl_fid, 0, 64, &exl_got) == 0 && std::string(exl_got.begin(), exl_got.end()) == "EX_PAYLOAD");
+        CHECK(wcli.close_file(exl_fid) == 0);
+
+        // Direct process_wire_frame() dispatch (SMB2 ECHO)
+        std::vector<uint8_t> echo_req(64 + 4, 0);
+        echo_req[0] = 0xFE; echo_req[1] = 'S'; echo_req[2] = 'M'; echo_req[3] = 'B';
+        wr16(echo_req, 4, 64);
+        wr16(echo_req, 12, 0x000Du);
+        wr16(echo_req, 64, 4);
+        std::vector<uint8_t> echo_rep(4, 0);
+        uint64_t wf_sid = 0;
+        uint32_t wf_tid = 0;
+        CHECK(wsrv.process_wire_frame(echo_req.data(), echo_req.size(), &echo_rep, &wf_sid, &wf_tid));
+        CHECK(echo_rep.size() == 4u + 68u && rd32(echo_rep.data() + 4u + 8u) == 0u);
+
+        // QUERY_INFO OutputBufferLength truncation -> STATUS_BUFFER_OVERFLOW (0x80000005)
+        CHECK(wcli.create_file("readme.txt", 1, &qfid) == 0);
+        CHECK(wcli.query_info(qfid, 2, 1, &qi, 18u) == 0x80000005u && qi.size() == 18u && rd32(qi.data() + 8) == 0x504C5931u);
+        CHECK(wcli.close_file(qfid) == 0);
+
+        // SET_INFO FileRenameInformation (class 10) for atomic lockfile rename (git init/config)
+        uint64_t rfid = 0;
+        CHECK(wcli.create_file("cfg.lock", 5, &rfid) == 0);
+        CHECK(wcli.write_file(rfid, 0, "GIT_CONFIG_OK") == 0);
+        CHECK(wcli.set_info_rename(rfid, "cfg.final", true) == 0);
+        CHECK(wcli.close_file(rfid) == 0);
+        CHECK(wcli.create_file("cfg.lock", 1, &rfid) == 0xC0000034u);
+        CHECK(wcli.create_file("cfg.final", 1, &rfid) == 0);
+        std::vector<uint8_t> rdata;
+        CHECK(wcli.read_file(rfid, 0, 13, &rdata) == 0 && std::string(rdata.begin(), rdata.end()) == "GIT_CONFIG_OK");
+        CHECK(wcli.close_file(rfid) == 0);
+
+        wsrv.stop();
+    }
+
+    // Regression test: QUERY_INFO SMB2_0_INFO_FILESYSTEM non-size classes (1, 4, 5)
+    // must NOT call source_->total_virtual_bytes() (which previously caused ~400ms
+    // stalls per Win32 stat/open on large HostDirReadonlySource trees).
+    {
+        class CountingReadonlySource final : public ISmb3ReadonlySource {
+        public:
+            mutable std::atomic<int> total_bytes_calls{0};
+            bool stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const override {
+                if (rel_path.empty()) {
+                    out->name = "";
+                    out->is_dir = true;
+                    out->size = 0;
+                    return true;
+                }
+                if (rel_path == "probe.txt") {
+                    out->name = "probe.txt";
+                    out->is_dir = false;
+                    out->size = 4;
+                    return true;
+                }
+                return false;
+            }
+            bool list_dir(const std::string &rel_path, std::vector<Smb3EntryMeta> *out) const override {
+                if (!rel_path.empty()) return false;
+                Smb3EntryMeta e{};
+                e.name = "probe.txt";
+                e.is_dir = false;
+                e.size = 4;
+                out->push_back(e);
+                return true;
+            }
+            int64_t read_at(const std::string &rel_path, uint64_t offset, uint8_t *buf, size_t len) const override {
+                if (rel_path != "probe.txt") return -1;
+                static const char kData[] = "test";
+                if (offset >= 4) return 0;
+                size_t n = std::min<size_t>(len, static_cast<size_t>(4 - offset));
+                std::memcpy(buf, kData + offset, n);
+                return static_cast<int64_t>(n);
+            }
+            uint64_t total_virtual_bytes() const override {
+                total_bytes_calls.fetch_add(1);
+                return 4096ULL * 1024ULL;
+            }
+        };
+
+        auto csrc = std::make_shared<CountingReadonlySource>();
+        Smb3ServerOptions copts;
+        copts.read_only = true;
+        Smb3LoopbackServer csrv(csrc, copts);
+        CHECK(csrv.start());
+        MiniSmb2Client ccli;
+        CHECK(ccli.connect_to("127.0.0.1", csrv.port()));
+        CHECK(ccli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+        uint64_t cfid = 0;
+        CHECK(ccli.create_file("probe.txt", 1, &cfid) == 0);
+        std::vector<uint8_t> cqi;
+        CHECK(ccli.query_info(cfid, 2, 1, &cqi) == 0); // FileFsVolumeInformation
+        CHECK(ccli.query_info(cfid, 2, 4, &cqi) == 0); // FileFsDeviceInformation
+        CHECK(ccli.query_info(cfid, 2, 5, &cqi) == 0); // FileFsAttributeInformation
+        CHECK(csrc->total_bytes_calls.load() == 0);
+
+        CHECK(ccli.query_info(cfid, 2, 7, &cqi) == 0); // FileFsFullSizeInformation
+        CHECK(csrc->total_bytes_calls.load() == 1);
+        CHECK(ccli.query_info(cfid, 2, 3, &cqi) == 0); // FileFsSizeInformation
+        CHECK(csrc->total_bytes_calls.load() == 2);
+        CHECK(ccli.close_file(cfid) == 0);
+        csrv.stop();
+    }
+
+    // Regression test: CoW file mtime must remain stable across subsequent stat/QUERY_INFO
+    // calls (required by Git index stat-cache / git stash create / git merge).
+    {
+        std::filesystem::path mdir = std::filesystem::temp_directory_path() / "plyfs_smb3_mtime_test";
+        std::filesystem::create_directories(mdir);
+        auto msrc = std::make_shared<HostDirReadonlySource>(mdir.string());
+        Smb3ServerOptions mopts;
+        mopts.read_only = false;
+        Smb3LoopbackServer msrv(msrc, mopts);
+        CHECK(msrv.start());
+        MiniSmb2Client mcli;
+        CHECK(mcli.connect_to("127.0.0.1", msrv.port()));
+        CHECK(mcli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+        uint64_t mfid = 0;
+        CHECK(mcli.create_file("stable_mtime.txt", 5, &mfid) == 0);
+        CHECK(mcli.write_file(mfid, 0, "hello") == 0);
+        std::vector<uint8_t> bi1;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi1) == 0 && bi1.size() >= 40);
+        uint64_t lwt1 = 0;
+        std::memcpy(&lwt1, bi1.data() + 16, 8);
+        CHECK(mcli.close_file(mfid) == 0);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+        CHECK(mcli.create_file("stable_mtime.txt", 1, &mfid) == 0);
+        std::vector<uint8_t> bi2;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi2) == 0 && bi2.size() >= 40);
+        uint64_t lwt2 = 0;
+        std::memcpy(&lwt2, bi2.data() + 16, 8);
+        CHECK(lwt1 == lwt2);
+
+        // Rename preserves stable mtime
+        CHECK(mcli.set_info_rename(mfid, "stable_mtime_renamed.txt", true) == 0);
+        CHECK(mcli.close_file(mfid) == 0);
+        CHECK(mcli.create_file("stable_mtime_renamed.txt", 1, &mfid) == 0);
+        std::vector<uint8_t> bi3;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi3) == 0 && bi3.size() >= 40);
+        uint64_t lwt3 = 0;
+        std::memcpy(&lwt3, bi3.data() + 16, 8);
+        CHECK(lwt3 == lwt1);
+        CHECK(mcli.close_file(mfid) == 0);
+        msrv.stop();
+        std::error_code rm_ec;
+        std::filesystem::remove_all(mdir, rm_ec);
     }
 
     std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";

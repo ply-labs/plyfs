@@ -239,6 +239,8 @@ private:
     mutable std::unordered_map<
         std::string,
         std::pair<std::shared_ptr<OpenFd>, std::list<std::string>::iterator>> pool_;
+    mutable std::once_flag total_bytes_once_;
+    mutable uint64_t cached_total_bytes_ = 0;
 };
 
 struct Smb3ServerOptions {
@@ -259,6 +261,7 @@ struct Smb3ServerOptions {
     uint32_t shm_ring_entries = 64u;    ///< Power-of-two entries per SHM ring
     uint64_t shm_ring_arena_bytes = 4ULL * 1024ULL * 1024ULL;  ///< 4 MiB staging arena per ring
     bool enable_auto_prefetch = true;   ///< Trigger advise_read() on sequential read streaks
+    uint16_t max_dialect = 0x0311u;     ///< Maximum SMB2/3 dialect to negotiate (0x0202..0x0311)
 };
 
 struct Smb3ServerStats {
@@ -307,6 +310,14 @@ public:
 
     /// Normalize a Windows/SMB relative path; returns false on traversal ("..").
     static bool normalize_rel_path(const std::string &raw, std::string *out);
+
+    /// Dispatch one raw SMB1/SMB2/SMB3 wire frame (without 4-byte NetBIOS prefix) into *reply.
+    /// Callers pre-size *reply to 4 bytes if they want to prepend the NetBIOS length header in-place.
+    bool process_wire_frame(const uint8_t *req_data,
+                            size_t req_len,
+                            std::vector<uint8_t> *reply,
+                            uint64_t *conn_session_id,
+                            uint32_t *conn_tree_id);
 
 private:
     struct OpenHandle {
@@ -388,6 +399,9 @@ private:
     uint32_t cow_write_at(const std::string &rel_path, uint64_t offset, const uint8_t *data, size_t len);
     uint32_t cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate);
     uint32_t cow_delete_entry(const std::string &rel_path);
+    std::string resolve_cow_key_locked(const std::string &rel_path) const;
+    uint32_t cow_rename_entry(const std::string &src_rel, const std::string &dst_rel, bool replace_if_exists);
+    uint32_t cow_link_entry(const std::string &src_rel, const std::string &dst_rel, bool replace_if_exists);
     uint32_t cow_set_eof(const std::string &rel_path, uint64_t new_size);
     uint32_t cow_duplicate_extents(const std::string &src_path,
                                    uint64_t src_off,
@@ -427,6 +441,7 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> cow_files_;
     std::set<std::string> cow_dirs_;
     std::set<std::string> cow_whiteouts_;
+    std::unordered_map<std::string, uint64_t> cow_mtimes_;
     uint64_t cow_bytes_used_ = 0;
 
     // Hybrid SHM fast-path portal & lock-free ring registry
