@@ -18,8 +18,10 @@
 #include "cowgit_store.h"
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -1172,27 +1174,122 @@ std::string handle_tool_call(const std::string &tool_name,
                 "ask_user", "enable_or_force_audit",
                 "Enable via `cowgit workspace audit --enable` or pass force=true for a one-off metadata-only scan.");
         }
-        const fs::path env_tool = resolve_env_tool_script();
-        if (env_tool.empty()) {
-            return make_structured_error_result("ERR_TOOL_NOT_FOUND", "plyfs-env.py not found",
-                                                "ask_user", "install_plyfs_env",
-                                                "Ensure tools/plyfs-env.py is installed.");
+        std::error_code root_ec;
+        const fs::path root_abs = normalize_abs_path(path_from_utf8(target_path));
+        if (!fs::exists(root_abs, root_ec) || !fs::is_directory(root_abs, root_ec)) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT",
+                "not a directory: " + to_generic_string(root_abs),
+                "auto_retry", "fix_arguments",
+                "Pass an existing directory path.");
         }
+        const int depth_cap = static_cast<int>(max_depth > 0 ? max_depth : 4);
+        const std::size_t entry_cap = static_cast<std::size_t>(max_entries > 0 ? max_entries : 500);
+        struct AuditEntry {
+            std::string rel;
+            std::string type;
+            std::uint64_t size_bytes;
+            std::string mode;
+            std::string mtime_utc;
+        };
+        std::vector<AuditEntry> entries;
+        entries.reserve(std::min<std::size_t>(entry_cap, 256));
+        bool truncated = false;
+
+        auto fmt_mtime_utc = [](const fs::path &fp) -> std::string {
+            std::error_code ec;
+            const auto ft = fs::last_write_time(fp, ec);
+            if (ec) return "";
+            const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            const std::time_t tt = std::chrono::system_clock::to_time_t(sctp);
+            std::tm tm_utc{};
 #ifdef _WIN32
-        const std::string py_exe = "py";
+            gmtime_s(&tm_utc, &tt);
 #else
-        const std::string py_exe = "python3";
+            gmtime_r(&tt, &tm_utc);
 #endif
-        auto res = run_process({
-            py_exe, to_generic_string(env_tool), "audit-meta", target_path,
-            "--max-depth", std::to_string(max_depth > 0 ? max_depth : 4),
-            "--max-entries", std::to_string(max_entries > 0 ? max_entries : 500),
-            "--json"
-        });
-        if (res.exit_code != 0) {
-            return make_classified_error_result("plyfs-env audit-meta failed: " + res.stderr_str);
+            char buf[32];
+            if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) return "";
+            return std::string(buf);
+        };
+
+        auto fmt_octal_mode = [](fs::perms prm) -> std::string {
+            const unsigned v = static_cast<unsigned>(prm) & 0777u;
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "0o%03o", v);
+            return std::string(buf);
+        };
+
+        std::function<void(const fs::path &, const std::string &, int)> walk =
+            [&](const fs::path &cur, const std::string &rel_prefix, int depth) {
+                if (depth > depth_cap) return;
+                if (entries.size() >= entry_cap) {
+                    truncated = true;
+                    return;
+                }
+                std::error_code it_ec;
+                std::vector<fs::directory_entry> kids;
+                for (const auto &de : fs::directory_iterator(cur, it_ec)) {
+                    if (it_ec) break;
+                    kids.push_back(de);
+                }
+                if (it_ec) return;
+                std::sort(kids.begin(), kids.end(),
+                          [](const fs::directory_entry &a, const fs::directory_entry &b) {
+                              return a.path().filename().generic_string() < b.path().filename().generic_string();
+                          });
+                for (const auto &de : kids) {
+                    if (entries.size() >= entry_cap) {
+                        truncated = true;
+                        return;
+                    }
+                    const std::string name = de.path().filename().generic_string();
+                    const std::string rel = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
+                    std::error_code st_ec;
+                    const fs::file_status st = fs::symlink_status(de.path(), st_ec);
+                    if (st_ec) continue;
+                    const bool is_link = fs::is_symlink(st);
+                    const bool is_dir = !is_link && fs::is_directory(st);
+                    std::uint64_t sz = 0;
+                    if (!is_dir && !is_link) {
+                        std::error_code sz_ec;
+                        const auto fsz = fs::file_size(de.path(), sz_ec);
+                        if (!sz_ec) sz = static_cast<std::uint64_t>(fsz);
+                    }
+                    entries.push_back(AuditEntry{
+                        rel,
+                        is_link ? "symlink" : (is_dir ? "dir" : "file"),
+                        sz,
+                        fmt_octal_mode(st.permissions()),
+                        fmt_mtime_utc(de.path())
+                    });
+                    if (is_dir && depth < depth_cap) {
+                        walk(de.path(), rel, depth + 1);
+                    }
+                }
+            };
+
+        walk(root_abs, "", 1);
+
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"root\":" << json::quote(to_generic_string(root_abs))
+           << ",\"content_read\":false"
+           << ",\"engine\":\"native_cpp17\""
+           << ",\"entry_count\":" << entries.size()
+           << ",\"truncated\":" << (truncated ? "true" : "false")
+           << ",\"entries\":[";
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"path\":" << json::quote(entries[i].rel)
+               << ",\"type\":" << json::quote(entries[i].type)
+               << ",\"size_bytes\":" << entries[i].size_bytes
+               << ",\"mode\":" << json::quote(entries[i].mode)
+               << ",\"mtime_utc\":" << json::quote(entries[i].mtime_utc) << "}";
         }
-        return make_tool_result(res.stdout_str, false);
+        os << "],\"expected_policy_schema\":{\"seal\":[\"<rel_path>\"],\"scratch\":[\"<rel_path>\"],\"exclude\":[\"<rel_path>\"]}}";
+        return make_tool_result(os.str(), false);
     }
 
     if (tool_name == "workspace_init") {
