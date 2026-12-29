@@ -318,10 +318,26 @@ std::string unescape_proc_mount_field(const std::string &raw) {
 
 bool is_mounted_in_proc(const fs::path &mount_point) {
     const std::string want = to_generic_string(normalize_abs_path(mount_point));
-    std::ifstream ifs("/proc/mounts");
-    if (!ifs) return false;
+    std::string mounts_txt;
+    const int mfd = ::open("/proc/mounts", O_RDONLY | O_CLOEXEC);
+    if (mfd < 0) return false;
+    char mbuf[4096];
+    for (;;) {
+        const ssize_t n = ::read(mfd, mbuf, sizeof(mbuf));
+        if (n > 0) {
+            mounts_txt.append(mbuf, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            ::close(mfd);
+            return false;
+        }
+    }
+    ::close(mfd);
+    std::istringstream mstream(mounts_txt);
     std::string line;
-    while (std::getline(ifs, line)) {
+    while (std::getline(mstream, line)) {
         std::istringstream iss(line);
         std::string src, mp;
         if (iss >> src >> mp) {
@@ -336,10 +352,37 @@ bool is_mountpoint_enotconn(const fs::path &mount_point) {
     return ::lstat(mount_point.c_str(), &st) != 0 && errno == ENOTCONN;
 }
 
+// Read a /proc pseudo-file via raw POSIX open/read/close so an ESRCH race when a
+// concurrent process exits between open() and read() returns false instead of
+// throwing std::__ios_failure from libstdc++ basic_filebuf::underflow().
+bool read_proc_file_noexcept(const fs::path &p, std::string *out) {
+    if (!out) return false;
+    out->clear();
+    const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            out->append(buf, static_cast<std::size_t>(n));
+            if (out->size() >= 1024 * 1024) break;
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            out->clear();
+            return false;
+        }
+    }
+    ::close(fd);
+    return true;
+}
+
 bool read_proc_stat_fields(long long pid, char *state_out, long long *start_ticks_out) {
     if (pid <= 0) return false;
     std::string stat_txt;
-    if (!read_text_file(fs::path("/proc") / std::to_string(pid) / "stat", &stat_txt)) {
+    if (!read_proc_file_noexcept(fs::path("/proc") / std::to_string(pid) / "stat", &stat_txt)) {
         return false;
     }
     const std::size_t rparen = stat_txt.rfind(')');
@@ -365,9 +408,10 @@ bool read_proc_stat_fields(long long pid, char *state_out, long long *start_tick
 
 bool proc_cmdline_is_overlay_worker(long long pid) {
     if (pid <= 0) return false;
-    std::ifstream ifs(fs::path("/proc") / std::to_string(pid) / "cmdline", std::ios::binary);
-    if (!ifs) return false;
-    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::string raw;
+    if (!read_proc_file_noexcept(fs::path("/proc") / std::to_string(pid) / "cmdline", &raw)) {
+        return false;
+    }
     if (raw.empty()) return false;
     return raw.find("plyfs-fuse-overlay") != std::string::npos;
 }
@@ -1131,7 +1175,7 @@ std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &mount_point
         if (!matched) continue;
 
         std::string comm;
-        read_text_file(proc_ent.path() / "comm", &comm);
+        read_proc_file_noexcept(proc_ent.path() / "comm", &comm);
         while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
         if (comm.empty()) comm = "pid-" + name;
         holders.push_back(LockHolderInfo{pid, comm});

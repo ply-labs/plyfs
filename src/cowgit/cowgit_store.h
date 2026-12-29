@@ -61,9 +61,15 @@ struct WorkspaceConfig {
     std::string env_format = "auto";
     std::string default_upper;
     int auto_seal_threshold_mb = 50;
+    bool llm_safety_audit = false;
     std::string default_frontend = "auto";
     std::vector<std::string> default_share_ignored;
 };
+
+/// Build deterministic Dev Drive artifact cache redirection env vars under `<cowgit_root>/caches/`.
+/// Leaves host credential/config files (e.g. ~/.m2/settings.xml, ~/.ssh, ~/.npmrc) untouched.
+std::vector<std::pair<std::string, std::string>> build_workspace_cache_env(
+    const fs::path &cowgit_root, bool ensure_dirs = true);
 
 /// Construct a filesystem path from a UTF-8 string safely on all platforms
 /// (uses MultiByteToWideChar(CP_UTF8) on Windows so non-ASCII paths never throw

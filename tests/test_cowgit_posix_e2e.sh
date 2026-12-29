@@ -281,6 +281,7 @@ expected = {
     "env_status_du", "env_park", "env_wake", "env_npm_ci", "env_dedup",
     "plaza_status", "plaza_post", "plaza_claim", "plaza_release",
     "workspace_init", "env_inspect", "env_resolve", "env_capture", "salvage", "restore",
+    "workspace_env", "env_audit_meta",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 

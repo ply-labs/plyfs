@@ -17,9 +17,20 @@
 #include "cowgit_profiles.h"
 #include "cowgit_store.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -403,6 +414,20 @@ std::string build_tools_list_json() {
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\"],\"properties\":{"
         "\"target\":{\"type\":\"string\",\"description\":\"Managed repo path or entry ID to restore to native Git.\"},"
         "\"keep_store\":{\"type\":\"boolean\",\"description\":\"Keep .cowgit store backup after restoring (default false).\"}"
+        "}}},"
+        "{\"name\":\"workspace_env\","
+        "\"description\":\"Return Dev Drive artifact cache redirection environment variables (XDG_CACHE_HOME, MAVEN_ARGS localRepository, GRADLE_USER_HOME, NPM/PNPM/PIP/UV/Go/sccache/ccache) for a managed workspace without moving host credentials.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"dir\":{\"type\":\"string\",\"description\":\"Managed workspace path or any directory inside it (defaults to CWD).\"}"
+        "}}},"
+        "{\"name\":\"env_audit_meta\","
+        "\"description\":\"Opt-in metadata-only directory tree collector for LLM classification (seal vs scratch vs exclude). Never opens or reads file contents/passwords. Disabled by default unless workspace llm_safety_audit=true or force=true.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Directory path to inspect metadata for.\"},"
+        "\"workspace_dir\":{\"type\":\"string\",\"description\":\"Optional managed workspace root to check llm_safety_audit opt-in flag.\"},"
+        "\"max_depth\":{\"type\":\"integer\",\"description\":\"Maximum directory depth to scan (default 4).\"},"
+        "\"max_entries\":{\"type\":\"integer\",\"description\":\"Maximum metadata entries to return (default 500).\"},"
+        "\"force\":{\"type\":\"boolean\",\"description\":\"Explicitly run metadata scan even when workspace llm_safety_audit is disabled (default false).\"}"
         "}}}"
         "]}";
 }
@@ -1102,6 +1127,180 @@ std::string handle_tool_call(const std::string &tool_name,
         return make_tool_result(os.str(), false);
     }
 
+    if (tool_name == "workspace_env") {
+        std::string dir_arg;
+        json::get_string(args_json, "dir", &dir_arg);
+        std::error_code ec;
+        const fs::path probe = dir_arg.empty() ? normalize_abs_path(fs::current_path(ec)) : normalize_abs_path(dir_arg);
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        if (!found_ws || !load_workspace_config(cg_root, &wcfg)) {
+            return make_structured_error_result(
+                "ERR_WORKSPACE_NOT_FOUND",
+                "no CowGit workspace found at or above " + to_generic_string(probe),
+                "ask_user", "init_workspace",
+                "Call workspace_init on an empty directory first.");
+        }
+        const auto env_pairs = build_workspace_cache_env(cg_root, true);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"workspace_dir\":" << json::quote(to_generic_string(cg_root.parent_path()))
+           << ",\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"llm_safety_audit\":" << (wcfg.llm_safety_audit ? "true" : "false")
+           << ",\"env\":{";
+        for (std::size_t i = 0; i < env_pairs.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json::quote(env_pairs[i].first) << ":" << json::quote(env_pairs[i].second);
+        }
+        os << "}}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_audit_meta") {
+        std::string target_path;
+        std::string ws_arg;
+        long long max_depth = 4;
+        long long max_entries = 500;
+        bool force = false;
+        json::get_string(args_json, "path", &target_path);
+        json::get_string(args_json, "workspace_dir", &ws_arg);
+        json::get_int64(args_json, "max_depth", &max_depth);
+        json::get_int64(args_json, "max_entries", &max_entries);
+        json::get_bool(args_json, "force", &force);
+        if (target_path.empty()) {
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "missing required argument: path",
+                                                "auto_retry", "fix_arguments", "Pass target directory path.");
+        }
+        const fs::path probe = ws_arg.empty() ? normalize_abs_path(target_path) : normalize_abs_path(ws_arg);
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        const bool enabled = (found_ws && load_workspace_config(cg_root, &wcfg) && wcfg.llm_safety_audit);
+        if (!enabled && !force) {
+            return make_structured_error_result(
+                "ERR_AUDIT_DISABLED",
+                "LLM metadata safety audit is disabled by default (Dev Drive mode).",
+                "ask_user", "enable_or_force_audit",
+                "Enable via `cowgit workspace audit --enable` or pass force=true for a one-off metadata-only scan.");
+        }
+        std::error_code root_ec;
+        const fs::path root_abs = normalize_abs_path(path_from_utf8(target_path));
+        if (!fs::exists(root_abs, root_ec) || !fs::is_directory(root_abs, root_ec)) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT",
+                "not a directory: " + to_generic_string(root_abs),
+                "auto_retry", "fix_arguments",
+                "Pass an existing directory path.");
+        }
+        const int depth_cap = static_cast<int>(max_depth > 0 ? max_depth : 4);
+        const std::size_t entry_cap = static_cast<std::size_t>(max_entries > 0 ? max_entries : 500);
+        struct AuditEntry {
+            std::string rel;
+            std::string type;
+            std::uint64_t size_bytes;
+            std::string mode;
+            std::string mtime_utc;
+        };
+        std::vector<AuditEntry> entries;
+        entries.reserve(std::min<std::size_t>(entry_cap, 256));
+        bool truncated = false;
+
+        auto fmt_mtime_utc = [](const fs::path &fp) -> std::string {
+            std::error_code ec;
+            const auto ft = fs::last_write_time(fp, ec);
+            if (ec) return "";
+            const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            const std::time_t tt = std::chrono::system_clock::to_time_t(sctp);
+            std::tm tm_utc{};
+#ifdef _WIN32
+            gmtime_s(&tm_utc, &tt);
+#else
+            gmtime_r(&tt, &tm_utc);
+#endif
+            char buf[32];
+            if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) return "";
+            return std::string(buf);
+        };
+
+        auto fmt_octal_mode = [](fs::perms prm) -> std::string {
+            const unsigned v = static_cast<unsigned>(prm) & 0777u;
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "0o%03o", v);
+            return std::string(buf);
+        };
+
+        std::function<void(const fs::path &, const std::string &, int)> walk =
+            [&](const fs::path &cur, const std::string &rel_prefix, int depth) {
+                if (depth > depth_cap) return;
+                if (entries.size() >= entry_cap) {
+                    truncated = true;
+                    return;
+                }
+                std::error_code it_ec;
+                std::vector<fs::directory_entry> kids;
+                for (const auto &de : fs::directory_iterator(cur, it_ec)) {
+                    if (it_ec) break;
+                    kids.push_back(de);
+                }
+                if (it_ec) return;
+                std::sort(kids.begin(), kids.end(),
+                          [](const fs::directory_entry &a, const fs::directory_entry &b) {
+                              return a.path().filename().generic_string() < b.path().filename().generic_string();
+                          });
+                for (const auto &de : kids) {
+                    if (entries.size() >= entry_cap) {
+                        truncated = true;
+                        return;
+                    }
+                    const std::string name = de.path().filename().generic_string();
+                    const std::string rel = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
+                    std::error_code st_ec;
+                    const fs::file_status st = fs::symlink_status(de.path(), st_ec);
+                    if (st_ec) continue;
+                    const bool is_link = fs::is_symlink(st);
+                    const bool is_dir = !is_link && fs::is_directory(st);
+                    std::uint64_t sz = 0;
+                    if (!is_dir && !is_link) {
+                        std::error_code sz_ec;
+                        const auto fsz = fs::file_size(de.path(), sz_ec);
+                        if (!sz_ec) sz = static_cast<std::uint64_t>(fsz);
+                    }
+                    entries.push_back(AuditEntry{
+                        rel,
+                        is_link ? "symlink" : (is_dir ? "dir" : "file"),
+                        sz,
+                        fmt_octal_mode(st.permissions()),
+                        fmt_mtime_utc(de.path())
+                    });
+                    if (is_dir && depth < depth_cap) {
+                        walk(de.path(), rel, depth + 1);
+                    }
+                }
+            };
+
+        walk(root_abs, "", 1);
+
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"root\":" << json::quote(to_generic_string(root_abs))
+           << ",\"content_read\":false"
+           << ",\"engine\":\"native_cpp17\""
+           << ",\"entry_count\":" << entries.size()
+           << ",\"truncated\":" << (truncated ? "true" : "false")
+           << ",\"entries\":[";
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"path\":" << json::quote(entries[i].rel)
+               << ",\"type\":" << json::quote(entries[i].type)
+               << ",\"size_bytes\":" << entries[i].size_bytes
+               << ",\"mode\":" << json::quote(entries[i].mode)
+               << ",\"mtime_utc\":" << json::quote(entries[i].mtime_utc) << "}";
+        }
+        os << "],\"expected_policy_schema\":{\"seal\":[\"<rel_path>\"],\"scratch\":[\"<rel_path>\"],\"exclude\":[\"<rel_path>\"]}}";
+        return make_tool_result(os.str(), false);
+    }
+
     if (tool_name == "workspace_init") {
         std::string dir_str;
         bool force = false;
@@ -1388,6 +1587,65 @@ std::string handle_tool_call(const std::string &tool_name,
 #endif
         }
 
+        struct ScopedWsEnv {
+            struct Saved { std::string k; bool had; std::string v; };
+            std::vector<Saved> saved;
+            bool injected = false;
+            explicit ScopedWsEnv(const fs::path &root) {
+                WorkspaceConfig wc;
+                if (!load_workspace_config(root, &wc) || !wc.is_workspace) return;
+                const auto pairs = build_workspace_cache_env(root, true);
+                for (const auto &kv : pairs) {
+#ifdef _WIN32
+                    int kn = MultiByteToWideChar(CP_UTF8, 0, kv.first.data(), static_cast<int>(kv.first.size()), nullptr, 0);
+                    std::wstring wk(static_cast<std::size_t>(kn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, kv.first.data(), static_cast<int>(kv.first.size()), wk.data(), kn);
+                    DWORD cur_len = GetEnvironmentVariableW(wk.c_str(), nullptr, 0);
+                    bool had = (cur_len > 0);
+                    std::string old_u8;
+                    if (had) {
+                        std::wstring wold(cur_len, L'\0');
+                        DWORD got = GetEnvironmentVariableW(wk.c_str(), wold.data(), cur_len);
+                        if (got > 0) {
+                            int un = WideCharToMultiByte(CP_UTF8, 0, wold.data(), static_cast<int>(got), nullptr, 0, nullptr, nullptr);
+                            old_u8.resize(static_cast<std::size_t>(un));
+                            WideCharToMultiByte(CP_UTF8, 0, wold.data(), static_cast<int>(got), old_u8.data(), un, nullptr, nullptr);
+                        }
+                    }
+                    saved.push_back(Saved{kv.first, had, old_u8});
+                    int vn = MultiByteToWideChar(CP_UTF8, 0, kv.second.data(), static_cast<int>(kv.second.size()), nullptr, 0);
+                    std::wstring wv(static_cast<std::size_t>(vn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, kv.second.data(), static_cast<int>(kv.second.size()), wv.data(), vn);
+                    SetEnvironmentVariableW(wk.c_str(), wv.c_str());
+#else
+                    const char *cur = std::getenv(kv.first.c_str());
+                    saved.push_back(Saved{kv.first, cur != nullptr, cur ? std::string(cur) : std::string()});
+                    ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+#endif
+                }
+                injected = !pairs.empty();
+            }
+            ~ScopedWsEnv() {
+                for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+#ifdef _WIN32
+                    int kn = MultiByteToWideChar(CP_UTF8, 0, it->k.data(), static_cast<int>(it->k.size()), nullptr, 0);
+                    std::wstring wk(static_cast<std::size_t>(kn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, it->k.data(), static_cast<int>(it->k.size()), wk.data(), kn);
+                    if (it->had) {
+                        int vn = MultiByteToWideChar(CP_UTF8, 0, it->v.data(), static_cast<int>(it->v.size()), nullptr, 0);
+                        std::wstring wv(static_cast<std::size_t>(vn), L'\0');
+                        MultiByteToWideChar(CP_UTF8, 0, it->v.data(), static_cast<int>(it->v.size()), wv.data(), vn);
+                        SetEnvironmentVariableW(wk.c_str(), wv.c_str());
+                    } else {
+                        SetEnvironmentVariableW(wk.c_str(), nullptr);
+                    }
+#else
+                    if (it->had) ::setenv(it->k.c_str(), it->v.c_str(), 1);
+                    else ::unsetenv(it->k.c_str());
+#endif
+                }
+            }
+        } ws_env_guard(cg_root);
         const ProcessResult proc = run_process(exec_argv, fs::path(entry.mount_point_abs), static_cast<int>(timeout_ms_i));
         bool out_trunc = false, err_trunc = false;
         const std::string out_s = truncate_output_bounded(proc.stdout_str, max_out, &out_trunc);
@@ -1426,7 +1684,8 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"stdout\":" << json::quote(out_s)
                << ",\"stderr\":" << json::quote(err_s)
                << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
-               << ",\"destroyed\":" << (destroyed ? "true" : "false");
+               << ",\"destroyed\":" << (destroyed ? "true" : "false")
+           << ",\"workspace_env_injected\":" << (ws_env_guard.injected ? "true" : "false");
             if (!destroyed) {
                 os << ",\"sandbox_id\":" << json::quote(entry.id)
                    << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
@@ -1445,7 +1704,8 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"stderr\":" << json::quote(err_s)
            << ",\"truncated\":" << ((out_trunc || err_trunc) ? "true" : "false")
            << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
-           << ",\"destroyed\":" << (destroyed ? "true" : "false");
+           << ",\"destroyed\":" << (destroyed ? "true" : "false")
+           << ",\"workspace_env_injected\":" << (ws_env_guard.injected ? "true" : "false");
         if (!destroyed) {
             os << ",\"sandbox_id\":" << json::quote(entry.id)
                << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
