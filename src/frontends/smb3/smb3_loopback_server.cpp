@@ -3392,8 +3392,9 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 std::string key = resolve_cow_key_locked(rel);
                 cow_mtimes_[key] = unix_sec;
             }
-        } else if (info_type == 1 && info_class == 10 && buf_len >= 20) {
-            bool replace_if_exists = (pdu[buf_off] != 0);
+        } else if (info_type == 1 && (info_class == 10 || info_class == 65) && buf_len >= 20) {
+            // FileRenameInformation (10) / FileRenameInformationEx (65)
+            bool replace_if_exists = (info_class == 65) ? ((rd32(pdu + buf_off) & 0x00000001u) != 0) : (pdu[buf_off] != 0);
             uint32_t name_len = rd32(pdu + buf_off + 16);
             if (20u + name_len > buf_len) return fail(kStatusInvalidParameter);
             std::string raw_dst = utf16le_to_utf8(pdu + buf_off + 20, name_len);
@@ -3408,8 +3409,9 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 auto it = handles_.find(fid);
                 if (it != handles_.end()) it->second.rel_path = dst_rel;
             }
-        } else if (info_type == 1 && info_class == 11 && buf_len >= 20) {
-            bool replace_if_exists = (pdu[buf_off] != 0);
+        } else if (info_type == 1 && (info_class == 11 || info_class == 72) && buf_len >= 20) {
+            // FileLinkInformation (11) / FileLinkInformationEx (72)
+            bool replace_if_exists = (info_class == 72) ? ((rd32(pdu + buf_off) & 0x00000001u) != 0) : (pdu[buf_off] != 0);
             uint32_t name_len = rd32(pdu + buf_off + 16);
             if (20u + name_len > buf_len) return fail(kStatusInvalidParameter);
             std::string raw_dst = utf16le_to_utf8(pdu + buf_off + 20, name_len);
@@ -3421,6 +3423,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (st != kStatusSuccess) return fail(st);
         } else if (info_type == 1 && info_class == 13 && buf_len >= 1) {
             if (pdu[buf_off] != 0) {
+                uint32_t st = cow_delete_entry(rel);
+                if (st != kStatusSuccess) return fail(st);
+            }
+        } else if (info_type == 1 && info_class == 64 && buf_len >= 4) {
+            // FileDispositionInformationEx (64): bit 0 = FILE_DISPOSITION_DELETE
+            if ((rd32(pdu + buf_off) & 0x00000001u) != 0) {
                 uint32_t st = cow_delete_entry(rel);
                 if (st != kStatusSuccess) return fail(st);
             }

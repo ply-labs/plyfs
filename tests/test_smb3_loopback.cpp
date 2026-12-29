@@ -1047,6 +1047,34 @@ int main() {
         CHECK(wcli.read_file(hlfid, 0, 64, &hl_got) == 0 && std::string(hl_got.begin(), hl_got.end()) == "GAP_PAYLOAD");
         CHECK(wcli.close_file(hlfid) == 0);
 
+        // FileLinkInformationEx (72), FileRenameInformationEx (65), FileDispositionInformationEx (64)
+        uint64_t ex_fid = 0;
+        CHECK(wcli.create_file("ex_src.txt", 5, &ex_fid) == 0);
+        CHECK(wcli.write_file(ex_fid, 0, "EX_PAYLOAD") == 0);
+        std::vector<uint8_t> lk_name = to_utf16le("ex_link.txt");
+        std::vector<uint8_t> lk_buf(20 + lk_name.size(), 0);
+        lk_buf[0] = 1; // FILE_LINK_REPLACE_IF_EXISTS
+        wr32(lk_buf, 16, static_cast<uint32_t>(lk_name.size()));
+        std::memcpy(lk_buf.data() + 20, lk_name.data(), lk_name.size());
+        CHECK(wcli.set_info(ex_fid, 1, 72, lk_buf) == 0);
+        std::vector<uint8_t> rn_name = to_utf16le("ex_renamed.txt");
+        std::vector<uint8_t> rn_buf(20 + rn_name.size(), 0);
+        rn_buf[0] = 1; // FILE_RENAME_REPLACE_IF_EXISTS
+        wr32(rn_buf, 16, static_cast<uint32_t>(rn_name.size()));
+        std::memcpy(rn_buf.data() + 20, rn_name.data(), rn_name.size());
+        CHECK(wcli.set_info(ex_fid, 1, 65, rn_buf) == 0);
+        std::vector<uint8_t> del_buf(4, 0);
+        del_buf[0] = 0x03; // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS
+        CHECK(wcli.set_info(ex_fid, 1, 64, del_buf) == 0);
+        CHECK(wcli.close_file(ex_fid) == 0);
+        uint64_t gone_fid = 0;
+        CHECK(wcli.create_file("ex_renamed.txt", 1, &gone_fid) == 0xC0000034u);
+        uint64_t exl_fid = 0;
+        CHECK(wcli.create_file("ex_link.txt", 1, &exl_fid) == 0);
+        std::vector<uint8_t> exl_got;
+        CHECK(wcli.read_file(exl_fid, 0, 64, &exl_got) == 0 && std::string(exl_got.begin(), exl_got.end()) == "EX_PAYLOAD");
+        CHECK(wcli.close_file(exl_fid) == 0);
+
         // Direct process_wire_frame() dispatch (SMB2 ECHO)
         std::vector<uint8_t> echo_req(64 + 4, 0);
         echo_req[0] = 0xFE; echo_req[1] = 'S'; echo_req[2] = 'M'; echo_req[3] = 'B';
