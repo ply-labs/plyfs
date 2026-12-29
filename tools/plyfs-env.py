@@ -185,27 +185,88 @@ def cmd_capture(args: argparse.Namespace) -> int:
     out_img = store / f"{key}{ext}"
     meta_path = store / f"{key}.json"
 
-    n_files, n_dirs, src_bytes = dir_stats(src)
-    if out_img.is_file() and not args.force:
-        print(f"[cache hit] {out_img} (already captured for key {key})")
-    else:
-        mkfs = find_mkfs_tool()
-        cmd = [
-            sys.executable,
-            str(mkfs),
-            "pack",
-            str(src),
-            "-t",
-            fmt,
-            "-o",
-            str(out_img),
-        ]
-        if args.no_inspect:
-            cmd.append("--no-inspect")
-        rc = subprocess.call(cmd)
-        if rc != 0 or not out_img.is_file():
-            print(f"error: packing failed (rc={rc})", file=sys.stderr)
-            return rc if rc != 0 else 1
+    policy_path = Path(args.policy_file).resolve() if getattr(args, "policy_file", None) else None
+    excluded_rels: set[str] = set()
+    if policy_path:
+        if not policy_path.is_file():
+            print(f"error: policy file not found: {policy_path}", file=sys.stderr)
+            return 2
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        for key_name in ("exclude", "scratch"):
+            for item in pol.get(key_name, []) or []:
+                norm = str(item).replace("\\", "/").strip("/")
+                if norm:
+                    excluded_rels.add(norm)
+
+    def _is_excluded(rel_posix: str) -> bool:
+        if not excluded_rels:
+            return False
+        if rel_posix in excluded_rels:
+            return True
+        parts = rel_posix.split("/")
+        for idx in range(1, len(parts)):
+            if "/".join(parts[:idx]) in excluded_rels:
+                return True
+        return False
+
+    pack_src = src
+    tmp_stage_dir = None
+    try:
+        if excluded_rels:
+            import tempfile as _tempfile
+            tmp_stage_dir = Path(_tempfile.mkdtemp(prefix="plyfs-env-policy-"))
+            for dp, dnames, fnames in os.walk(src, followlinks=False):
+                dp_path = Path(dp)
+                rel_dp = dp_path.relative_to(src).as_posix()
+                rel_dp = "" if rel_dp == "." else rel_dp
+                # Prune excluded subdirectories in-place
+                kept_dirs = []
+                for dn in dnames:
+                    sub_rel = f"{rel_dp}/{dn}" if rel_dp else dn
+                    if not _is_excluded(sub_rel):
+                        kept_dirs.append(dn)
+                        (tmp_stage_dir / sub_rel).mkdir(parents=True, exist_ok=True)
+                dnames[:] = kept_dirs
+                for fn in fnames:
+                    f_rel = f"{rel_dp}/{fn}" if rel_dp else fn
+                    if _is_excluded(f_rel):
+                        continue
+                    src_f = dp_path / fn
+                    dst_f = tmp_stage_dir / f_rel
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    if src_f.is_symlink():
+                        os.symlink(os.readlink(src_f), dst_f)
+                    else:
+                        try:
+                            os.link(src_f, dst_f)
+                        except OSError:
+                            shutil.copy2(src_f, dst_f)
+            pack_src = tmp_stage_dir
+
+        n_files, n_dirs, src_bytes = dir_stats(pack_src)
+        if out_img.is_file() and not args.force and not excluded_rels:
+            print(f"[cache hit] {out_img} (already captured for key {key})")
+        else:
+            mkfs = find_mkfs_tool()
+            cmd = [
+                sys.executable,
+                str(mkfs),
+                "pack",
+                str(pack_src),
+                "-t",
+                fmt,
+                "-o",
+                str(out_img),
+            ]
+            if args.no_inspect:
+                cmd.append("--no-inspect")
+            rc = subprocess.call(cmd)
+            if rc != 0 or not out_img.is_file():
+                print(f"error: packing failed (rc={rc})", file=sys.stderr)
+                return rc if rc != 0 else 1
+    finally:
+        if tmp_stage_dir and tmp_stage_dir.exists():
+            shutil.rmtree(tmp_stage_dir, ignore_errors=True)
 
     img_bytes = out_img.stat().st_size
     ratio = (img_bytes / src_bytes) if src_bytes > 0 else 0.0
@@ -278,8 +339,9 @@ def cmd_seal(args: argparse.Namespace) -> int:
             name=args.name or src.name,
             mount=args.mount or src.name,
             bind=args.bind,
-            force=False,
+            force=bool(getattr(args, "policy_file", None)),
             no_inspect=True,
+            policy_file=getattr(args, "policy_file", None),
         )
         return cmd_capture(cap_ns)
     if not args.bind and (args.mount or args.name):
@@ -918,6 +980,67 @@ def cmd_wake(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_meta(args: argparse.Namespace) -> int:
+    """Metadata-only directory tree scanner for opt-in LLM classification (NEVER reads file contents)."""
+    root = Path(args.source).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"not a directory: {root}")
+    max_depth = max(1, int(args.max_depth))
+    max_entries = max(1, int(args.max_entries))
+    entries = []
+    truncated = False
+
+    def _walk(cur: Path, rel_prefix: str, depth: int) -> None:
+        nonlocal truncated
+        if depth > max_depth or len(entries) >= max_entries:
+            if len(entries) >= max_entries:
+                truncated = True
+            return
+        try:
+            it = sorted(os.scandir(cur), key=lambda e: e.name)
+        except OSError:
+            return
+        for de in it:
+            if len(entries) >= max_entries:
+                truncated = True
+                return
+            rel = f"{rel_prefix}/{de.name}" if rel_prefix else de.name
+            try:
+                st = de.stat(follow_symlinks=False)
+                is_link = de.is_symlink()
+                is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
+                kind = "symlink" if is_link else ("dir" if is_dir else "file")
+                entries.append({
+                    "path": rel,
+                    "type": kind,
+                    "size_bytes": 0 if is_dir else int(st.st_size),
+                    "mode": oct(st.st_mode & 0o777),
+                    "mtime_utc": dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc).isoformat(),
+                })
+                if is_dir and depth < max_depth:
+                    _walk(Path(de.path), rel, depth + 1)
+            except OSError:
+                continue
+
+    _walk(root, "", 1)
+    out = {
+        "ok": True,
+        "root": root.as_posix(),
+        "content_read": False,
+        "entry_count": len(entries),
+        "truncated": truncated,
+        "entries": entries,
+        "expected_policy_schema": {"seal": ["<rel_path>"], "scratch": ["<rel_path>"], "exclude": ["<rel_path>"]},
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Metadata-only scan of {root} ({len(entries)} entries, content_read=False, truncated={truncated})")
+        for e in entries[:40]:
+            print(f"  [{e['type']:7s}] {e['size_bytes']:>10d}  {e['path']}")
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="plyfs-env", description="PlyFS dependency environment store")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -931,6 +1054,7 @@ def main() -> int:
     pc.add_argument("--bind", help="Target repo root to update .cowgit.toml [env.<name>]")
     pc.add_argument("--force", action="store_true", help="Repack even if key already exists in store")
     pc.add_argument("--no-inspect", action="store_true", help="Skip plyfs inspect validation during pack")
+    pc.add_argument("--policy-file", help="Optional JSON policy file ({exclude, scratch, seal}) from LLM assessment")
     pc.set_defaults(func=cmd_capture)
 
     seal = sub.add_parser("seal", help="Snapshot a directory (pure-MIT symlink-safe auto fallback when mkdwarfs absent)")
@@ -940,6 +1064,7 @@ def main() -> int:
     seal.add_argument("--bind", help="Point an [env.*] entry in this repo at the new manifest")
     seal.add_argument("--mount", help="Relative mount path for --bind (default: source basename)")
     seal.add_argument("--name", help="Section name for --bind (default: sanitized source basename)")
+    seal.add_argument("--policy-file", help="Optional JSON policy file ({exclude, scratch, seal}) from LLM assessment")
     seal.add_argument("--json", action="store_true")
     seal.set_defaults(func=cmd_seal)
 
@@ -1024,6 +1149,13 @@ def main() -> int:
     pwake.add_argument("--file", help="Optional single relative file path to extract")
     pwake.add_argument("--json", action="store_true")
     pwake.set_defaults(func=cmd_wake)
+
+    pam = sub.add_parser("audit-meta", help="Metadata-only tree scan for opt-in LLM classification (never reads file contents)")
+    pam.add_argument("source", nargs="?", default=".", help="Directory to scan (default: .)")
+    pam.add_argument("--max-depth", type=int, default=4, help="Maximum directory depth (default: 4)")
+    pam.add_argument("--max-entries", type=int, default=500, help="Maximum entries returned (default: 500)")
+    pam.add_argument("--json", action="store_true")
+    pam.set_defaults(func=cmd_audit_meta)
 
     from plyfs_env_cli_ext import register_wave2_3_subparsers
     register_wave2_3_subparsers(

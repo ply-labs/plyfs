@@ -112,3 +112,15 @@
   - `create_mcp_sandbox` 与 MCP `worktree_add` 接入 `resolve_auto_env_matches`、`detect_ecosystem_profiles` 与 `materialize_scratch_submounts`。
   - 新增 `workspace_init`、`env_inspect`、`env_resolve`、`env_capture`、`salvage`、`restore` 6 个 MCP 工具，返回结构化 JSON（含逃生路径与基线命中状态）。
 - **验收门禁**：Linux FUSE3 + Windows 远端通道全套端到端回归通过。
+
+## Wave 5: Dev Drive Cache Redirection & Opt-In Metadata-Only LLM Assessment
+
+- **Dev Drive Positioning (Zero Friction Default)**:
+  - A managed workspace behaves as a local Dev Drive (`llm_safety_audit: false` by default).
+  - `cowgit workspace env [dir] [--shell sh|powershell|json]` and MCP `workspace_env` emit pure-artifact cache redirection variables (`XDG_CACHE_HOME`, `MAVEN_ARGS=-Dmaven.repo.local=...`, `GRADLE_USER_HOME`, `NPM_CONFIG_CACHE`, `PNPM_STORE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `GOMODCACHE`, `GOCACHE`, `SCCACHE_DIR`, `CCACHE_DIR`) into `<ws>/.cowgit/caches/`, leaving host credentials (`~/.m2/settings.xml`, `~/.ssh`, `~/.npmrc`, `~/.cargo/credentials.toml`) untouched on the native filesystem.
+- **Opt-In Metadata-Only LLM Assessment (Never Reads Passwords)**:
+  - Toggle explicitly via `cowgit workspace audit --enable|--disable` (or `--llm-audit on|off` at `workspace init`).
+  - `plyfs-env audit-meta` / MCP `env_audit_meta` inspects directory metadata strictly via `scandir`/`lstat` (`content_read: false`) without opening or reading any file contents, letting an LLM return a JSON classification policy (`{exclude, scratch, seal}`) enforced by `plyfs-env capture|seal --policy-file <plan.json>`.
+- **Sensitivity Boundary**:
+  - Supported: exclude on seal, native passthrough (`share_ignored`), and lossless `cowgit escape` restoration.
+  - Explicitly out of scope: ECC/Reed-Solomon error correction codes, encrypted secret vaults, or managed credential backup.

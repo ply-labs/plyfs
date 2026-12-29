@@ -608,6 +608,7 @@ bool load_workspace_config(const fs::path &cowgit_root, WorkspaceConfig *out) {
     if (json::get_int64(txt, "auto_seal_threshold_mb", &thr) && thr > 0) {
         out->auto_seal_threshold_mb = static_cast<int>(thr);
     }
+    json::get_bool(txt, "llm_safety_audit", &out->llm_safety_audit);
     json::get_string(txt, "default_frontend", &out->default_frontend);
     json::get_string_array(txt, "default_share_ignored", &out->default_share_ignored);
     return true;
@@ -624,10 +625,43 @@ bool save_workspace_config(const fs::path &cowgit_root,
        << "  \"env_format\": " << json::quote(cfg.env_format.empty() ? "auto" : cfg.env_format) << ",\n"
        << "  \"default_upper\": " << json::quote(cfg.default_upper) << ",\n"
        << "  \"auto_seal_threshold_mb\": " << (cfg.auto_seal_threshold_mb > 0 ? cfg.auto_seal_threshold_mb : 50) << ",\n"
+       << "  \"llm_safety_audit\": " << (cfg.llm_safety_audit ? "true" : "false") << ",\n"
        << "  \"default_frontend\": " << json::quote(cfg.default_frontend) << ",\n"
        << "  \"default_share_ignored\": " << json::string_array(cfg.default_share_ignored) << "\n"
        << "}\n";
     return write_text_file_atomic(cowgit_root / "config.json", os.str(), err_out);
+}
+
+std::vector<std::pair<std::string, std::string>> build_workspace_cache_env(
+    const fs::path &cowgit_root, bool ensure_dirs) {
+    const fs::path caches = normalize_abs_path(cowgit_root) / "caches";
+    const std::vector<std::pair<std::string, fs::path>> dir_specs = {
+        {"XDG_CACHE_HOME", caches / "xdg"},
+        {"GRADLE_USER_HOME", caches / "gradle"},
+        {"NPM_CONFIG_CACHE", caches / "npm"},
+        {"PNPM_STORE_DIR", caches / "pnpm"},
+        {"PIP_CACHE_DIR", caches / "pip"},
+        {"UV_CACHE_DIR", caches / "uv"},
+        {"GOMODCACHE", caches / "go" / "pkg"},
+        {"GOCACHE", caches / "go" / "build"},
+        {"SCCACHE_DIR", caches / "sccache"},
+        {"CCACHE_DIR", caches / "ccache"},
+    };
+    const fs::path m2_repo = caches / "m2" / "repository";
+    if (ensure_dirs) {
+        std::error_code ec;
+        fs::create_directories(m2_repo, ec);
+        for (const auto &kv : dir_specs) {
+            fs::create_directories(kv.second, ec);
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(dir_specs.size() + 1);
+    for (const auto &kv : dir_specs) {
+        out.emplace_back(kv.first, to_generic_string(kv.second));
+    }
+    out.emplace_back("MAVEN_ARGS", "-Dmaven.repo.local=" + to_generic_string(m2_repo));
+    return out;
 }
 
 bool write_entry_state(const StoreEntry &entry, std::string *err_out) {

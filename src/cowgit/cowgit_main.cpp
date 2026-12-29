@@ -1509,13 +1509,118 @@ bool resolve_entry_anywhere(const std::string &id_or_path,
 int cmd_workspace(const std::vector<std::string> &args,
                   const std::string &explicit_store_dir,
                   bool as_json) {
-    if (args.empty() || args[0] != "init") {
-        print_error(as_json, "usage: cowgit workspace init [dir] [--force] [--no-auto-env] [--upper slab|local]");
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        if (as_json) {
+            print_error(true, "usage: cowgit workspace <init|env|audit> [dir] [options]");
+        } else {
+            std::printf("Usage:\n"
+                        "  cowgit workspace init [dir] [--force] [--no-auto-env] [--upper slab|local] [--llm-audit on|off]\n"
+                        "  cowgit workspace env [dir] [--shell sh|powershell|json]\n"
+                        "  cowgit workspace audit [dir] [--enable | --disable | --status]\n");
+        }
+        return args.empty() ? 2 : 0;
+    }
+    if (args[0] == "env") {
+        std::string dir_arg;
+#ifdef _WIN32
+        std::string shell_fmt = as_json ? "json" : "powershell";
+#else
+        std::string shell_fmt = as_json ? "json" : "sh";
+#endif
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if ((args[i] == "--shell" || args[i] == "--format") && i + 1 < args.size()) {
+                shell_fmt = args[++i];
+            } else if (args[i] == "--json") {
+                shell_fmt = "json";
+            } else if (!args[i].empty() && args[i][0] != '-') {
+                dir_arg = args[i];
+            } else {
+                print_error(as_json, "unknown option for workspace env: " + args[i]);
+                return 2;
+            }
+        }
+        const fs::path probe = !dir_arg.empty() ? normalize_abs_path(dir_arg) : normalize_abs_path(fs::current_path());
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        if (!found_ws || !load_workspace_config(cg_root, &wcfg)) {
+            print_error(as_json, "no CowGit workspace found at or above " + to_generic_string(probe) +
+                                 " (run `cowgit workspace init <empty-dir>` first)");
+            return 1;
+        }
+        const auto env_pairs = build_workspace_cache_env(cg_root, true);
+        const fs::path ws_dir = cg_root.parent_path();
+        if (shell_fmt == "json" || as_json) {
+            std::ostringstream os;
+            os << "{\"ok\":true,\"workspace_dir\":" << json::quote(to_generic_string(ws_dir))
+               << ",\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+               << ",\"llm_safety_audit\":" << (wcfg.llm_safety_audit ? "true" : "false")
+               << ",\"env\":{";
+            for (std::size_t i = 0; i < env_pairs.size(); ++i) {
+                if (i > 0) os << ",";
+                os << json::quote(env_pairs[i].first) << ":" << json::quote(env_pairs[i].second);
+            }
+            os << "}}\n";
+            std::printf("%s", os.str().c_str());
+        } else if (shell_fmt == "powershell" || shell_fmt == "pwsh") {
+            for (const auto &kv : env_pairs) {
+                std::printf("$env:%s = \"%s\"\n", kv.first.c_str(), kv.second.c_str());
+            }
+        } else {
+            for (const auto &kv : env_pairs) {
+                std::printf("export %s=\"%s\"\n", kv.first.c_str(), kv.second.c_str());
+            }
+        }
+        return 0;
+    }
+    if (args[0] == "audit") {
+        std::string dir_arg;
+        int mode = 0; // 0=status, 1=enable, -1=disable
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--enable" || args[i] == "on") mode = 1;
+            else if (args[i] == "--disable" || args[i] == "off") mode = -1;
+            else if (args[i] == "--status") mode = 0;
+            else if (!args[i].empty() && args[i][0] != '-') dir_arg = args[i];
+            else {
+                print_error(as_json, "unknown option for workspace audit: " + args[i]);
+                return 2;
+            }
+        }
+        const fs::path probe = !dir_arg.empty() ? normalize_abs_path(dir_arg) : normalize_abs_path(fs::current_path());
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        if (!found_ws || !load_workspace_config(cg_root, &wcfg)) {
+            print_error(as_json, "no CowGit workspace found at or above " + to_generic_string(probe));
+            return 1;
+        }
+        if (mode != 0) {
+            wcfg.llm_safety_audit = (mode > 0);
+            std::string serr;
+            if (!save_workspace_config(cg_root, wcfg, &serr)) {
+                print_error(as_json, serr);
+                return 1;
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\":true,\"cowgit_root\":%s,\"llm_safety_audit\":%s}\n",
+                        json::quote(to_generic_string(cg_root)).c_str(),
+                        wcfg.llm_safety_audit ? "true" : "false");
+        } else {
+            std::printf("Workspace LLM metadata safety audit: %s (%s)\n",
+                        wcfg.llm_safety_audit ? "ENABLED (opt-in)" : "DISABLED (default Dev Drive mode)",
+                        to_generic_string(cg_root).c_str());
+        }
+        return 0;
+    }
+    if (args[0] != "init") {
+        print_error(as_json, "usage: cowgit workspace <init|env|audit> [dir] [options]");
         return 2;
     }
     std::string dir_arg;
     bool force = false;
     bool auto_env = true;
+    bool llm_safety_audit = false;
     std::string default_upper = "slab";
     for (std::size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "-h" || args[i] == "--help") {
@@ -1527,6 +1632,9 @@ int cmd_workspace(const std::vector<std::string> &args,
             auto_env = false;
         } else if ((args[i] == "--upper" || args[i] == "--upper-backend") && i + 1 < args.size()) {
             default_upper = args[++i];
+        } else if (args[i] == "--llm-audit" && i + 1 < args.size()) {
+            const std::string v = args[++i];
+            llm_safety_audit = (v == "on" || v == "true" || v == "1");
         } else if (!args[i].empty() && args[i][0] != '-') {
             dir_arg = args[i];
         } else {
@@ -1576,6 +1684,7 @@ int cmd_workspace(const std::vector<std::string> &args,
     wcfg.auto_env = auto_env;
     wcfg.env_format = "auto";
     wcfg.default_upper = default_upper;
+    wcfg.llm_safety_audit = llm_safety_audit;
     if (wcfg.auto_seal_threshold_mb <= 0) wcfg.auto_seal_threshold_mb = 50;
     if (!save_workspace_config(cg_root, wcfg, &err)) {
         print_error(as_json, err);

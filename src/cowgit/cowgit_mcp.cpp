@@ -403,6 +403,20 @@ std::string build_tools_list_json() {
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\"],\"properties\":{"
         "\"target\":{\"type\":\"string\",\"description\":\"Managed repo path or entry ID to restore to native Git.\"},"
         "\"keep_store\":{\"type\":\"boolean\",\"description\":\"Keep .cowgit store backup after restoring (default false).\"}"
+        "}}},"
+        "{\"name\":\"workspace_env\","
+        "\"description\":\"Return Dev Drive artifact cache redirection environment variables (XDG_CACHE_HOME, MAVEN_ARGS localRepository, GRADLE_USER_HOME, NPM/PNPM/PIP/UV/Go/sccache/ccache) for a managed workspace without moving host credentials.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"dir\":{\"type\":\"string\",\"description\":\"Managed workspace path or any directory inside it (defaults to CWD).\"}"
+        "}}},"
+        "{\"name\":\"env_audit_meta\","
+        "\"description\":\"Opt-in metadata-only directory tree collector for LLM classification (seal vs scratch vs exclude). Never opens or reads file contents/passwords. Disabled by default unless workspace llm_safety_audit=true or force=true.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Directory path to inspect metadata for.\"},"
+        "\"workspace_dir\":{\"type\":\"string\",\"description\":\"Optional managed workspace root to check llm_safety_audit opt-in flag.\"},"
+        "\"max_depth\":{\"type\":\"integer\",\"description\":\"Maximum directory depth to scan (default 4).\"},"
+        "\"max_entries\":{\"type\":\"integer\",\"description\":\"Maximum metadata entries to return (default 500).\"},"
+        "\"force\":{\"type\":\"boolean\",\"description\":\"Explicitly run metadata scan even when workspace llm_safety_audit is disabled (default false).\"}"
         "}}}"
         "]}";
 }
@@ -1100,6 +1114,85 @@ std::string handle_tool_call(const std::string &tool_name,
         os << "],\"recommended_action\":" << json::quote(rec_action)
            << ",\"hint\":" << json::quote(hint) << "}";
         return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "workspace_env") {
+        std::string dir_arg;
+        json::get_string(args_json, "dir", &dir_arg);
+        std::error_code ec;
+        const fs::path probe = dir_arg.empty() ? normalize_abs_path(fs::current_path(ec)) : normalize_abs_path(dir_arg);
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        if (!found_ws || !load_workspace_config(cg_root, &wcfg)) {
+            return make_structured_error_result(
+                "ERR_WORKSPACE_NOT_FOUND",
+                "no CowGit workspace found at or above " + to_generic_string(probe),
+                "ask_user", "init_workspace",
+                "Call workspace_init on an empty directory first.");
+        }
+        const auto env_pairs = build_workspace_cache_env(cg_root, true);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"workspace_dir\":" << json::quote(to_generic_string(cg_root.parent_path()))
+           << ",\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"llm_safety_audit\":" << (wcfg.llm_safety_audit ? "true" : "false")
+           << ",\"env\":{";
+        for (std::size_t i = 0; i < env_pairs.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json::quote(env_pairs[i].first) << ":" << json::quote(env_pairs[i].second);
+        }
+        os << "}}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_audit_meta") {
+        std::string target_path;
+        std::string ws_arg;
+        long long max_depth = 4;
+        long long max_entries = 500;
+        bool force = false;
+        json::get_string(args_json, "path", &target_path);
+        json::get_string(args_json, "workspace_dir", &ws_arg);
+        json::get_int64(args_json, "max_depth", &max_depth);
+        json::get_int64(args_json, "max_entries", &max_entries);
+        json::get_bool(args_json, "force", &force);
+        if (target_path.empty()) {
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "missing required argument: path",
+                                                "auto_retry", "fix_arguments", "Pass target directory path.");
+        }
+        const fs::path probe = ws_arg.empty() ? normalize_abs_path(target_path) : normalize_abs_path(ws_arg);
+        bool found_ws = false;
+        const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+        WorkspaceConfig wcfg;
+        const bool enabled = (found_ws && load_workspace_config(cg_root, &wcfg) && wcfg.llm_safety_audit);
+        if (!enabled && !force) {
+            return make_structured_error_result(
+                "ERR_AUDIT_DISABLED",
+                "LLM metadata safety audit is disabled by default (Dev Drive mode).",
+                "ask_user", "enable_or_force_audit",
+                "Enable via `cowgit workspace audit --enable` or pass force=true for a one-off metadata-only scan.");
+        }
+        const fs::path env_tool = resolve_env_tool_script();
+        if (env_tool.empty()) {
+            return make_structured_error_result("ERR_TOOL_NOT_FOUND", "plyfs-env.py not found",
+                                                "ask_user", "install_plyfs_env",
+                                                "Ensure tools/plyfs-env.py is installed.");
+        }
+#ifdef _WIN32
+        const std::string py_exe = "py";
+#else
+        const std::string py_exe = "python3";
+#endif
+        auto res = run_process({
+            py_exe, to_generic_string(env_tool), "audit-meta", target_path,
+            "--max-depth", std::to_string(max_depth > 0 ? max_depth : 4),
+            "--max-entries", std::to_string(max_entries > 0 ? max_entries : 500),
+            "--json"
+        });
+        if (res.exit_code != 0) {
+            return make_classified_error_result("plyfs-env audit-meta failed: " + res.stderr_str);
+        }
+        return make_tool_result(res.stdout_str, false);
     }
 
     if (tool_name == "workspace_init") {
