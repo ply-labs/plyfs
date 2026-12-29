@@ -1177,6 +1177,53 @@ int main() {
         csrv.stop();
     }
 
+    // Regression test: CoW file mtime must remain stable across subsequent stat/QUERY_INFO
+    // calls (required by Git index stat-cache / git stash create / git merge).
+    {
+        std::filesystem::path mdir = std::filesystem::temp_directory_path() / "plyfs_smb3_mtime_test";
+        std::filesystem::create_directories(mdir);
+        auto msrc = std::make_shared<HostDirReadonlySource>(mdir.string());
+        Smb3ServerOptions mopts;
+        mopts.read_only = false;
+        Smb3LoopbackServer msrv(msrc, mopts);
+        CHECK(msrv.start());
+        MiniSmb2Client mcli;
+        CHECK(mcli.connect_to("127.0.0.1", msrv.port()));
+        CHECK(mcli.handshake("\\\\127.0.0.1\\plyfs", nullptr));
+
+        uint64_t mfid = 0;
+        CHECK(mcli.create_file("stable_mtime.txt", 5, &mfid) == 0);
+        CHECK(mcli.write_file(mfid, 0, "hello") == 0);
+        std::vector<uint8_t> bi1;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi1) == 0 && bi1.size() >= 40);
+        uint64_t lwt1 = 0;
+        std::memcpy(&lwt1, bi1.data() + 16, 8);
+        CHECK(mcli.close_file(mfid) == 0);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+        CHECK(mcli.create_file("stable_mtime.txt", 1, &mfid) == 0);
+        std::vector<uint8_t> bi2;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi2) == 0 && bi2.size() >= 40);
+        uint64_t lwt2 = 0;
+        std::memcpy(&lwt2, bi2.data() + 16, 8);
+        CHECK(lwt1 == lwt2);
+
+        // Rename preserves stable mtime
+        CHECK(mcli.set_info_rename(mfid, "stable_mtime_renamed.txt", true) == 0);
+        CHECK(mcli.close_file(mfid) == 0);
+        CHECK(mcli.create_file("stable_mtime_renamed.txt", 1, &mfid) == 0);
+        std::vector<uint8_t> bi3;
+        CHECK(mcli.query_info(mfid, 1, 4, &bi3) == 0 && bi3.size() >= 40);
+        uint64_t lwt3 = 0;
+        std::memcpy(&lwt3, bi3.data() + 16, 8);
+        CHECK(lwt3 == lwt1);
+        CHECK(mcli.close_file(mfid) == 0);
+        msrv.stop();
+        std::error_code rm_ec;
+        std::filesystem::remove_all(mdir, rm_ec);
+    }
+
     std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";
     return 0;
 }

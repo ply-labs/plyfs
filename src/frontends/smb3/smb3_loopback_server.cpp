@@ -882,6 +882,27 @@ HostDirReadonlySource::acquire_handle(const std::string &rel_path) const {
     return guard;
 }
 
+namespace {
+uint64_t host_path_mtime_unix_sec(const fs::path &p) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (::GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+        uint64_t ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                      static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+        if (ft >= 116444736000000000ULL) {
+            return (ft - 116444736000000000ULL) / 10000000ULL;
+        }
+    }
+#else
+    struct stat st{};
+    if (::stat(p.c_str(), &st) == 0 && st.st_mtime > 0) {
+        return static_cast<uint64_t>(st.st_mtime);
+    }
+#endif
+    return 1700000000ULL;
+}
+} // namespace
+
 bool HostDirReadonlySource::stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const {
     if (!out) return false;
     std::error_code ec;
@@ -891,7 +912,7 @@ bool HostDirReadonlySource::stat_entry(const std::string &rel_path, Smb3EntryMet
     out->name = base_rel(rel_path);
     out->is_dir = fs::is_directory(st);
     out->size = out->is_dir ? 0 : fs::file_size(p, ec);
-    out->mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+    out->mtime_unix_sec = host_path_mtime_unix_sec(p);
     return true;
 }
 
@@ -908,7 +929,7 @@ bool HostDirReadonlySource::list_dir(const std::string &rel_path, std::vector<Sm
         std::error_code sec;
         m.is_dir = ent.is_directory(sec);
         m.size = m.is_dir ? 0 : ent.file_size(sec);
-        m.mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+        m.mtime_unix_sec = host_path_mtime_unix_sec(ent.path());
         out->push_back(std::move(m));
     }
     return true;
@@ -1943,8 +1964,12 @@ uint32_t Smb3LoopbackServer::cow_create_entry(const std::string &rel_path, bool 
         std::lock_guard<std::mutex> lk(state_mu_);
         std::string key = resolve_cow_key_locked(rel_path);
         cow_whiteouts_.erase(key);
+        const uint64_t now_sec = static_cast<uint64_t>(std::time(nullptr));
         if (is_dir) {
             cow_dirs_.insert(key);
+            if (cow_mtimes_.find(key) == cow_mtimes_.end()) {
+                cow_mtimes_[key] = now_sec;
+            }
             return kStatusSuccess;
         }
         auto it = cow_files_.find(key);
@@ -1952,11 +1977,13 @@ uint32_t Smb3LoopbackServer::cow_create_entry(const std::string &rel_path, bool 
             if (truncate) {
                 cow_bytes_used_ -= it->second.size();
                 it->second.clear();
+                cow_mtimes_[key] = now_sec;
             }
             return kStatusSuccess;
         }
         std::vector<uint8_t> data;
-        Smb3EntryMeta meta;
+        Smb3EntryMeta meta{};
+        bool from_lower = false;
         if (!truncate && source_ && source_->stat_entry(rel_path, &meta) && !meta.is_dir && meta.size > 0) {
             if (cow_bytes_used_ + meta.size > opts_.cow_budget_bytes) {
                 return kStatusDiskFull;
@@ -1965,9 +1992,11 @@ uint32_t Smb3LoopbackServer::cow_create_entry(const std::string &rel_path, bool 
             int64_t n = source_->read_at(rel_path, 0, data.data(), data.size());
             if (n < 0) return kStatusAccessDenied;
             data.resize(static_cast<size_t>(n));
+            from_lower = true;
         }
         cow_bytes_used_ += data.size();
         cow_files_.emplace(rel_path, std::move(data));
+        cow_mtimes_[rel_path] = (from_lower && meta.mtime_unix_sec > 0) ? meta.mtime_unix_sec : now_sec;
     }
     {
         std::lock_guard<std::mutex> plk(portal_mu_);
@@ -2010,6 +2039,9 @@ uint32_t Smb3LoopbackServer::cow_write_at(const std::string &rel_path,
         }
         if (len > 0) {
             std::memcpy(it->second.data() + offset, data, len);
+        }
+        if (len > 0 || cow_mtimes_.find(it->first) == cow_mtimes_.end()) {
+            cow_mtimes_[it->first] = static_cast<uint64_t>(std::time(nullptr));
         }
     }
     {
@@ -2064,6 +2096,14 @@ uint32_t Smb3LoopbackServer::cow_rename_entry(const std::string &src_rel,
         }
         cow_files_.erase(fit);
         cow_whiteouts_.erase(dst_rel);
+        auto mit = cow_mtimes_.find(src_rel);
+        if (mit != cow_mtimes_.end()) {
+            uint64_t mt = mit->second;
+            cow_mtimes_.erase(mit);
+            cow_mtimes_[dst_rel] = mt;
+        } else {
+            cow_mtimes_[dst_rel] = static_cast<uint64_t>(std::time(nullptr));
+        }
         Smb3EntryMeta lower_src{};
         if (source_ && source_->stat_entry(src_rel, &lower_src)) {
             cow_whiteouts_.insert(src_rel);
@@ -2102,6 +2142,21 @@ uint32_t Smb3LoopbackServer::cow_rename_entry(const std::string &src_rel,
             cow_dirs_.insert(d);
             cow_whiteouts_.erase(d);
         }
+        std::vector<std::pair<std::string, uint64_t>> moved_mtimes;
+        for (auto it = cow_mtimes_.begin(); it != cow_mtimes_.end(); ) {
+            if (it->first == src_rel) {
+                moved_mtimes.emplace_back(dst_rel, it->second);
+                it = cow_mtimes_.erase(it);
+            } else if (it->first.rfind(prefix, 0) == 0) {
+                moved_mtimes.emplace_back(dst_rel + it->first.substr(src_rel.size()), it->second);
+                it = cow_mtimes_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &kv : moved_mtimes) {
+            cow_mtimes_[kv.first] = kv.second;
+        }
         Smb3EntryMeta lower_src{};
         if (source_ && source_->stat_entry(src_rel, &lower_src)) {
             cow_whiteouts_.insert(src_rel);
@@ -2133,6 +2188,7 @@ uint32_t Smb3LoopbackServer::cow_rename_entry(const std::string &src_rel,
         }
         cow_bytes_used_ += data.size();
         cow_files_[dst_rel] = std::move(data);
+        cow_mtimes_[dst_rel] = lower_meta.mtime_unix_sec > 0 ? lower_meta.mtime_unix_sec : static_cast<uint64_t>(std::time(nullptr));
         cow_whiteouts_.erase(dst_rel);
         cow_whiteouts_.insert(src_rel);
         return kStatusSuccess;
@@ -2194,6 +2250,7 @@ uint32_t Smb3LoopbackServer::cow_set_eof(const std::string &rel_path, uint64_t n
         cow_bytes_used_ -= (it->second.size() - new_size);
         it->second.resize(static_cast<size_t>(new_size));
     }
+    cow_mtimes_[key] = static_cast<uint64_t>(std::time(nullptr));
     return kStatusSuccess;
 }
 
