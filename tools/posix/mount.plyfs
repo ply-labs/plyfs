@@ -1,7 +1,7 @@
 #!/bin/sh
 # PlyFS util-linux mount(8) / mount.fuse3 helper (MIT).
 # Enables:
-#   mount -t plyfs <source> <mountpoint> [-o ro,upper=/path,allow_other,allow_remote]
+#   mount -t plyfs <source> <mountpoint> [-o ro,upper=/path,rw_direct,allow_other,allow_remote]
 #   mount -t fuse.plyfs <source> <mountpoint> [-o ...]
 #   /etc/fstab entries with fstype `plyfs` or `fuse.plyfs`
 
@@ -27,6 +27,7 @@ Install or symlink as /usr/sbin/mount.plyfs (and /usr/sbin/mount.fuse.plyfs) to 
 Supported -o options (comma-separated):
   ro                      Mount read-only (passes --ro)
   rw                      Mount writable via CoW overlay (default for images)
+  rw_direct | inplace     Mount image writable in-place (Experimental, passes --rw)
   upper=<dir> | cow=<dir> Persistent CoW upper directory (passes --upper <dir>)
   lower_type=<type>       Explicit lower format hint (passes --lower-type <type>)
   allow_other             Allow other users to access mount (passes --allow-other)
@@ -59,6 +60,7 @@ find_plyfs_bin() {
 SOURCE=""
 MOUNTPOINT=""
 OPT_RO=0
+OPT_RW_DIRECT=0
 OPT_FG=0
 OPT_UPPER=""
 OPT_LOWER_TYPE=""
@@ -76,6 +78,9 @@ parse_opts() {
                 ;;
             ro)
                 OPT_RO=1
+                ;;
+            rw_direct|inplace|in_place)
+                OPT_RW_DIRECT=1
                 ;;
             fg|foreground)
                 OPT_FG=1
@@ -188,7 +193,9 @@ set -- "$PLYFS_EXE" mount "$SOURCE" "$MOUNTPOINT"
 if [ "$OPT_FG" -eq 0 ]; then
     set -- "$@" -b
 fi
-if [ "$OPT_RO" -eq 1 ] && [ -d "$SOURCE" ]; then
+if [ "$OPT_RW_DIRECT" -eq 1 ]; then
+    set -- "$@" --rw
+elif [ "$OPT_RO" -eq 1 ] && [ -d "$SOURCE" ]; then
     set -- "$@" --ro
 fi
 if [ -n "$OPT_UPPER" ]; then

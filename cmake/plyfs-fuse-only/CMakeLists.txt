@@ -260,7 +260,7 @@ add_executable(plyfs-fuse-overlay
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyfs_fuse_overlay_main.cpp"
 )
 target_compile_options(plyfs-fuse-overlay PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(plyfs-fuse-overlay PRIVATE plyfs_fuse_overlay_core)
+target_link_libraries(plyfs-fuse-overlay PRIVATE plyfs_fuse_overlay_core plyfs_fuse_posix)
 
 add_library(plyfs_fuse_fastgit STATIC ${PLYFS_FUSE_FASTGIT_SOURCES})
 target_include_directories(plyfs_fuse_fastgit PUBLIC

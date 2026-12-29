@@ -18,10 +18,12 @@
 #include "control/control_protocol.h"
 #include "control/uds_auth.h"
 #include "fuse3_overlay_ops.h"
+#include "fuse3_posix_bridge.h"
 #include "git_lower.h"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
 #include "image_lower.h"
 #include <common/http_range_port.h>
+#include <common/posix_image_factory.h>
 #endif
 #include "lower_source.h"
 #include "overlay_store.h"
@@ -428,6 +430,7 @@ struct OverlayMountArgs {
     std::string cache_file;
     std::string http_cache_mode;
     bool fallback_download = false;
+    bool rw_direct = false;
     std::string ready_file;
     std::string control_sock;
     std::vector<std::string> exclude_top;
@@ -480,6 +483,8 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.http_cache_mode = args[++i];
         } else if (arg == "--fallback-download") {
             cfg.fallback_download = true;
+        } else if (arg == "--rw" || arg == "--in-place") {
+            cfg.rw_direct = true;
         } else if (arg == "--ready-file" && need_val()) {
             cfg.ready_file = args[++i];
         } else if (arg == "--control-sock" && need_val()) {
@@ -605,7 +610,8 @@ struct MountedOverlayInstance {
             starts_with_ci(cfg.lower_path, "s3://") || starts_with_ci(cfg.lower_path, "dav://") ||
             starts_with_ci(cfg.lower_path, "davs://") || starts_with_ci(cfg.lower_path, "webdav://") ||
             starts_with_ci(cfg.lower_path, "webdavs://") || starts_with_ci(cfg.lower_path, "ftp://") ||
-            starts_with_ci(cfg.lower_path, "ftps://");
+            starts_with_ci(cfg.lower_path, "ftps://") ||
+            starts_with_ci(cfg.lower_path, "sftp://");
         if (is_http_src && !cfg.allow_remote) {
             if (err_out) *err_out = "remote network lower requires explicit --allow-remote";
             return false;
@@ -1204,6 +1210,73 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
     return 0;
 }
 
+
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+static std::atomic<bool> g_rw_direct_stop{false};
+static void on_rw_direct_signal(int) {
+    g_rw_direct_stop.store(true, std::memory_order_relaxed);
+}
+
+static int run_rw_direct_mount(const OverlayMountArgs &cfg) {
+    std::fprintf(stderr,
+        "[plyfs] Note: In-place --rw mode is Experimental (no CoW rollback); "
+        "keep backups of important archives/images.\n");
+    std::fflush(stderr);
+
+    unionfs_backends::HttpRangeOptions http_opts =
+        unionfs_backends::HttpRangeBlockImagePort::default_options_from_env();
+    std::string fmt;
+    std::string err;
+    auto fs = unionfs_backends::open_posix_image_fs(
+        cfg.lower_path, cfg.lower_type, /*readonly=*/false, &fmt, &err, &http_opts);
+    if (!fs) {
+        std::fprintf(stderr, "plyfs --rw: open failed: %s\n",
+                     err.empty() ? "unrecognized format" : err.c_str());
+        return 1;
+    }
+    if (fs->is_readonly()) {
+        std::fprintf(stderr,
+            "plyfs --rw: format '%s' does not support in-place --rw on Linux; "
+            "omit --rw to mount with CoW overlay.\n",
+            fmt.empty() ? "unknown" : fmt.c_str());
+        return 2;
+    }
+
+    plyfs_fuse::Fuse3PosixMountOptions mopts;
+    mopts.mount_point = cfg.mount_dir;
+    mopts.fs_name = fmt.empty() ? "plyfs-rw" : ("plyfs-rw-" + fmt);
+    mopts.read_only = false;
+    mopts.allow_other = cfg.allow_other;
+    mopts.single_thread = cfg.single_thread;
+    mopts.install_signal_handlers = false;
+
+    plyfs_fuse::Fuse3PosixMount mount(std::move(fs), mopts);
+    const int rc = mount.start();
+    if (rc != 0) {
+        std::fprintf(stderr, "plyfs --rw: mount failed: %s\n", mount.last_error().c_str());
+        return 1;
+    }
+
+    if (!cfg.ready_file.empty()) {
+        if (FILE *fp = std::fopen(cfg.ready_file.c_str(), "wb")) {
+            std::fputs("ready\n", fp);
+            std::fclose(fp);
+        }
+    }
+
+    g_rw_direct_stop.store(false, std::memory_order_relaxed);
+    std::signal(SIGINT, on_rw_direct_signal);
+    std::signal(SIGTERM, on_rw_direct_signal);
+    while (!g_rw_direct_stop.load(std::memory_order_relaxed) && mount.is_running()) {
+        ::usleep(50000);
+    }
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
+    mount.stop();
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     std::vector<std::string> raw_args;
     raw_args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
@@ -1224,7 +1297,7 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.daemon_sock.empty() &&
-        (cfg.lower_path.empty() || cfg.upper_dir.empty() || cfg.mount_dir.empty())) {
+        (cfg.lower_path.empty() || (!cfg.rw_direct && cfg.upper_dir.empty()) || cfg.mount_dir.empty())) {
         print_usage(argv[0]);
         return 2;
     }
@@ -1260,6 +1333,10 @@ int main(int argc, char **argv) {
     int exit_rc = 0;
     if (!cfg.daemon_sock.empty()) {
         exit_rc = run_multi_mount_daemon(cfg, argv[0]);
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+    } else if (cfg.rw_direct) {
+        exit_rc = run_rw_direct_mount(cfg);
+#endif
     } else {
         MountedOverlayInstance single;
         std::string open_err;

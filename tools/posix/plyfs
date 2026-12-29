@@ -45,7 +45,7 @@ EOF
 usage: plyfs <command> [args...]
 
 Commands:
-  mount <source> <mountpoint> [--upper <dir>] [--ro] [-b|--bg] [extra-args...]
+  mount <source> <mountpoint> [--upper <dir>] [--ro] [--rw] [-b|--bg] [extra-args...]
       Mount a local directory or disk/filesystem image via FUSE3 (auto-creates mountpoint).
       Images auto-select overlay (using --upper or an ephemeral temp dir) and auto-pick
       the first recognizable partition when #part= is omitted.
@@ -82,11 +82,12 @@ print_command_help() {
     case "${1:-}" in
         mount)
             cat <<'EOF'
-usage: plyfs mount <source> <mountpoint> [--upper <dir>] [--ro] [-b|--bg] [extra-args...]
+usage: plyfs mount <source> <mountpoint> [--upper <dir>] [--ro] [--rw] [-b|--bg] [extra-args...]
 
 Mount a directory or disk/filesystem image via Linux FUSE3.
   --upper <dir>   Persist Copy-On-Write changes into <dir> (default: ephemeral temp dir)
   --ro            Mount directory source strictly read-only via plyfs-fuse-ro
+  --rw            Mount image writable in-place without CoW (Experimental, e.g. ZIP)
   -b, --bg        Run in background and return once FUSE3 mount is ready
 
 Examples:
@@ -370,6 +371,7 @@ case "$CMD" in
         BG_MODE=0
         UPPER=""
         RO_ONLY=0
+        RW_DIRECT=0
         HAS_LTYPE=0
         SRC=""
         MNT=""
@@ -399,6 +401,9 @@ case "$CMD" in
                 --ro|--readonly)
                     RO_ONLY=1
                     ;;
+                --rw|--in-place)
+                    RW_DIRECT=1
+                    ;;
                 --lower-type)
                     HAS_LTYPE=1
                     set -- "$@" "$arg"
@@ -426,6 +431,34 @@ case "$CMD" in
 
         if [ ! -e "$MNT" ]; then
             mkdir -p "$MNT"
+        fi
+
+        if [ "$RW_DIRECT" -eq 1 ]; then
+            if [ "$BG_MODE" -eq 1 ]; then
+                READY_FILE=$(mktemp "${TMPDIR:-/tmp}/plyfs-ready.XXXXXX")
+                rm -f "$READY_FILE"
+                "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --mount "$MNT" --rw --ready-file "$READY_FILE" "$@" </dev/null >/dev/null 2>&1 &
+                BG_PID=$!
+                WAIT_N=0
+                while [ "$WAIT_N" -lt 200 ]; do
+                    if [ -f "$READY_FILE" ]; then
+                        rm -f "$READY_FILE"
+                        echo "plyfs: mounted $SRC at $MNT in-place (--rw, Experimental, pid=$BG_PID)"
+                        exit 0
+                    fi
+                    if ! kill -0 "$BG_PID" 2>/dev/null; then
+                        rm -f "$READY_FILE"
+                        echo "plyfs mount: --rw mount exited before becoming ready" >&2
+                        exit 1
+                    fi
+                    sleep 0.05
+                    WAIT_N=$((WAIT_N + 1))
+                done
+                rm -f "$READY_FILE"
+                echo "plyfs mount: timed out waiting for --rw mount readiness at $MNT" >&2
+                exit 1
+            fi
+            exec "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --mount "$MNT" --rw "$@"
         fi
 
         if [ "$RO_ONLY" -eq 1 ]; then
