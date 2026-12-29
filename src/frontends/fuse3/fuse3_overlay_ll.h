@@ -27,6 +27,8 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <list>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +82,7 @@ public:
         std::string path;
         mode_t mode = 0;
         bool unlinked = false;
+        bool pinned_rw = false;
         uint64_t cached_ro_handle = 0;
         uint64_t cached_rw_handle = 0;
     };
@@ -114,7 +117,7 @@ public:
                          uint64_t offset);
 
     /// 绑定 create_file 返回的可写句柄到 inode。
-    void attach_rw_handle(const std::shared_ptr<InodeNode> &node, uint64_t handle);
+    void attach_rw_handle(const std::shared_ptr<InodeNode> &node, uint64_t handle, bool pinned = false);
 
     /// 刷新 inode 上缓存的可写句柄。
     int flush_inode_handle(const std::shared_ptr<InodeNode> &node);
@@ -126,6 +129,9 @@ public:
 
 private:
     static double resolve_cache_timeout(double explicit_sec);
+    void touch_cached_handle_lru(fuse_ino_t ino);
+    void remove_cached_handle_lru(fuse_ino_t ino);
+    static constexpr std::size_t kMaxCachedInodeHandles = 256;
 
     OverlayStore *store_ = nullptr;
     std::string ready_file_path_;
@@ -143,6 +149,10 @@ private:
     std::unordered_map<fuse_ino_t, std::shared_ptr<InodeNode>> by_ino_;
     std::unordered_map<std::string, fuse_ino_t> by_path_;
     std::atomic<fuse_ino_t> next_ino_{FUSE_ROOT_ID + 1};
+
+    mutable std::mutex handle_lru_mu_;
+    std::list<fuse_ino_t> handle_lru_;
+    std::unordered_map<fuse_ino_t, std::list<fuse_ino_t>::iterator> handle_lru_pos_;
 };
 
 } // namespace plyfs_fuse

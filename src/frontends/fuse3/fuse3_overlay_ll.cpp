@@ -245,9 +245,15 @@ void ll_setattr(fuse_req_t req,
         return;
     }
     std::string path;
+    bool is_unlinked = false;
     {
         std::shared_lock<std::shared_mutex> lk(node->mu);
         path = node->path;
+        is_unlinked = node->unlinked;
+    }
+    if (is_unlinked) {
+        fuse_reply_err(req, ENOENT);
+        return;
     }
 
     if (to_set & FUSE_SET_ATTR_SIZE) {
@@ -560,7 +566,10 @@ void ll_create(fuse_req_t req,
     const std::string child_path = FuseOverlayLowLevel::join_child_path(ppath, name);
 
     int flags = fi->flags;
-    if (ll->writeback_cache()) {
+    if (ll->writeback_cache() || ll->no_open_support()) {
+        // Under writeback_cache or no_open_support, the handle may serve both
+        // pread_inode and pwrite_inode at explicit offsets: always open O_RDWR
+        // and strip O_APPEND (Linux pwrite() ignores offset when O_APPEND is set).
         if ((flags & O_ACCMODE) == O_WRONLY) {
             flags = (flags & ~O_ACCMODE) | O_RDWR;
         }
@@ -591,9 +600,12 @@ void ll_create(fuse_req_t req,
     st.st_ino = cnode->ino;
 
     if (ll->no_open_support()) {
-        // Attach the newly created writable handle to the inode so subsequent
-        // writeback flushes (even after 0444 chmod/rename) reuse it without reopening.
-        ll->attach_rw_handle(cnode, handle);
+        // When fc->no_open is active, Linux FUSE never sends FUSE_RELEASE even for
+        // FUSE_CREATE files. Never leak raw handles in fi->fh: bind to cnode's
+        // LRU-bounded cached_rw_handle so handles are recycled cleanly (<= 256 open).
+        const bool need_pin_0444_posix =
+            ll->writeback_cache() && !ll->store()->is_slab_upper() && ((mode & 0200) == 0);
+        ll->attach_rw_handle(cnode, handle, need_pin_0444_posix);
         fi->fh = 0;
     } else {
         fi->fh = handle;
@@ -862,12 +874,29 @@ void ll_readdir_common(fuse_req_t req,
             used += esz;
         } else {
             const std::string child_path = FuseOverlayLowLevel::join_child_path(dir_path, ve.name.c_str());
+            auto cnode = ll->get_or_create_inode(child_path, fallback_mode, /*inc_lookup=*/false);
             struct stat st{};
-            if (ll->store()->stat_path(child_path.c_str(), &st) != 0) {
-                st.st_mode = fallback_mode;
-                st.st_size = static_cast<off_t>(ve.size);
+            mode_t known_mode = 0;
+            {
+                std::shared_lock<std::shared_mutex> nlk(cnode->mu);
+                known_mode = cnode->mode;
             }
-            auto cnode = ll->get_or_create_inode(child_path, st.st_mode, /*inc_lookup=*/false);
+            if (known_mode != 0 && cnode->nlookup.load(std::memory_order_relaxed) > 0) {
+                st.st_mode = known_mode;
+                st.st_size = static_cast<off_t>(ve.size);
+                st.st_nlink = S_ISDIR(known_mode) ? 2 : 1;
+                st.st_uid = ::geteuid();
+                st.st_gid = ::getegid();
+                st.st_blksize = 4096;
+            } else {
+                if (ll->store()->stat_path(child_path.c_str(), &st) != 0) {
+                    st.st_mode = fallback_mode;
+                    st.st_size = static_cast<off_t>(ve.size);
+                } else {
+                    std::unique_lock<std::shared_mutex> nlk(cnode->mu);
+                    cnode->mode = st.st_mode;
+                }
+            }
             st.st_ino = cnode->ino;
 
             struct fuse_entry_param e{};
@@ -1015,12 +1044,13 @@ bool FuseOverlayLowLevel::mount(const std::string &mount_dir,
     ops.rmdir = ll_rmdir;
     ops.symlink = ll_symlink;
     ops.rename = ll_rename;
+    ops.release = ll_release;
     if (!no_open_support_) {
         ops.open = ll_open;
         ops.flush = ll_flush;
-        ops.release = ll_release;
     } else {
         // libfuse3 requires ops.open != NULL (returning ENOSYS) to trigger kernel fc->no_open!
+        // ops.release still runs for CREATE handles without disabling fc->no_open on read opens.
         ops.open = ll_open_enosys;
     }
     ops.read = ll_read;
@@ -1175,8 +1205,10 @@ void FuseOverlayLowLevel::unlink_inode_by_path(const std::string &full_path) {
         }
     }
     if (node) {
+        remove_cached_handle_lru(node->ino);
         std::unique_lock<std::shared_mutex> nlk(node->mu);
         node->unlinked = true;
+        node->pinned_rw = false;
         if (store_) {
             if (node->cached_ro_handle != 0) {
                 store_->release_handle(node->cached_ro_handle);
@@ -1278,6 +1310,7 @@ ssize_t FuseOverlayLowLevel::pread_inode(const std::shared_ptr<InodeNode> &node,
             node->cached_ro_handle = h;
         }
     }
+    touch_cached_handle_lru(node->ino);
     std::shared_lock<std::shared_mutex> lk(node->mu);
     const uint64_t h = (node->cached_rw_handle != 0) ? node->cached_rw_handle : node->cached_ro_handle;
     if (h == 0) return -EBADF;
@@ -1289,33 +1322,50 @@ ssize_t FuseOverlayLowLevel::pwrite_inode(const std::shared_ptr<InodeNode> &node
                                           size_t size,
                                           uint64_t offset) {
     if (!node || !store_) return -EIO;
-    std::unique_lock<std::shared_mutex> lk(node->mu);
-    if (node->cached_rw_handle == 0) {
-        if (node->cached_ro_handle != 0) {
-            store_->release_handle(node->cached_ro_handle);
-            node->cached_ro_handle = 0;
+    bool opened_new = false;
+    ssize_t n = 0;
+    {
+        std::unique_lock<std::shared_mutex> lk(node->mu);
+        if (node->cached_rw_handle == 0) {
+            if (node->cached_ro_handle != 0) {
+                store_->release_handle(node->cached_ro_handle);
+                node->cached_ro_handle = 0;
+            }
+            uint64_t h = 0;
+            const int r = store_->open_file(node->path.c_str(), O_RDWR, &h);
+            if (r != 0) return r;
+            node->cached_rw_handle = h;
+            opened_new = true;
         }
-        uint64_t h = 0;
-        const int r = store_->open_file(node->path.c_str(), O_RDWR, &h);
-        if (r != 0) return r;
-        node->cached_rw_handle = h;
+        n = store_->pwrite_handle(node->cached_rw_handle, buf, size, offset);
     }
-    return store_->pwrite_handle(node->cached_rw_handle, buf, size, offset);
+    if (opened_new) {
+        touch_cached_handle_lru(node->ino);
+    }
+    return n;
 }
 
-void FuseOverlayLowLevel::attach_rw_handle(const std::shared_ptr<InodeNode> &node, uint64_t handle) {
+void FuseOverlayLowLevel::attach_rw_handle(const std::shared_ptr<InodeNode> &node,
+                                           uint64_t handle,
+                                           bool pinned) {
     if (!node) return;
-    std::unique_lock<std::shared_mutex> lk(node->mu);
-    if (store_) {
-        if (node->cached_ro_handle != 0) {
-            store_->release_handle(node->cached_ro_handle);
-            node->cached_ro_handle = 0;
+    {
+        std::unique_lock<std::shared_mutex> lk(node->mu);
+        if (store_) {
+            if (node->cached_ro_handle != 0) {
+                store_->release_handle(node->cached_ro_handle);
+                node->cached_ro_handle = 0;
+            }
+            if (node->cached_rw_handle != 0 && node->cached_rw_handle != handle) {
+                store_->release_handle(node->cached_rw_handle);
+            }
         }
-        if (node->cached_rw_handle != 0 && node->cached_rw_handle != handle) {
-            store_->release_handle(node->cached_rw_handle);
-        }
+        node->cached_rw_handle = handle;
+        node->pinned_rw = pinned;
     }
-    node->cached_rw_handle = handle;
+    if (!pinned) {
+        touch_cached_handle_lru(node->ino);
+    }
 }
 
 int FuseOverlayLowLevel::flush_inode_handle(const std::shared_ptr<InodeNode> &node) {
@@ -1327,8 +1377,55 @@ int FuseOverlayLowLevel::flush_inode_handle(const std::shared_ptr<InodeNode> &no
     return 0;
 }
 
+void FuseOverlayLowLevel::touch_cached_handle_lru(fuse_ino_t ino) {
+    std::vector<fuse_ino_t> victims;
+    {
+        std::lock_guard<std::mutex> lk(handle_lru_mu_);
+        auto it = handle_lru_pos_.find(ino);
+        if (it != handle_lru_pos_.end()) {
+            handle_lru_.splice(handle_lru_.begin(), handle_lru_, it->second);
+        } else {
+            handle_lru_.push_front(ino);
+            handle_lru_pos_[ino] = handle_lru_.begin();
+        }
+        while (handle_lru_.size() > kMaxCachedInodeHandles) {
+            const fuse_ino_t v = handle_lru_.back();
+            handle_lru_.pop_back();
+            handle_lru_pos_.erase(v);
+            if (v != ino) {
+                victims.push_back(v);
+            }
+        }
+    }
+    for (fuse_ino_t v : victims) {
+        auto vnode = find_inode(v);
+        if (!vnode || !store_) continue;
+        std::unique_lock<std::shared_mutex> nlk(vnode->mu);
+        if (vnode->cached_ro_handle != 0) {
+            store_->release_handle(vnode->cached_ro_handle);
+            vnode->cached_ro_handle = 0;
+        }
+        if (vnode->cached_rw_handle != 0 && !vnode->pinned_rw) {
+            // Do NOT call flush_handle() (fsync) on LRU eviction — release_handle()
+            // closes the fd cleanly without forcing an unrequested disk fsync per file.
+            store_->release_handle(vnode->cached_rw_handle);
+            vnode->cached_rw_handle = 0;
+        }
+    }
+}
+
+void FuseOverlayLowLevel::remove_cached_handle_lru(fuse_ino_t ino) {
+    std::lock_guard<std::mutex> lk(handle_lru_mu_);
+    auto it = handle_lru_pos_.find(ino);
+    if (it != handle_lru_pos_.end()) {
+        handle_lru_.erase(it->second);
+        handle_lru_pos_.erase(it);
+    }
+}
+
 void FuseOverlayLowLevel::release_inode_handles(const std::shared_ptr<InodeNode> &node) {
     if (!node || !store_) return;
+    remove_cached_handle_lru(node->ino);
     std::unique_lock<std::shared_mutex> lk(node->mu);
     if (node->cached_ro_handle != 0) {
         store_->release_handle(node->cached_ro_handle);
@@ -1339,6 +1436,7 @@ void FuseOverlayLowLevel::release_inode_handles(const std::shared_ptr<InodeNode>
         store_->release_handle(node->cached_rw_handle);
         node->cached_rw_handle = 0;
     }
+    node->pinned_rw = false;
 }
 
 void FuseOverlayLowLevel::flush_and_release_all_handles() {

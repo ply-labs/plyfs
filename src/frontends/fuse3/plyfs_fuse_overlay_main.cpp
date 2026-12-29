@@ -610,6 +610,7 @@ struct OverlayMountArgs {
     double cache_timeout_sec = -1.0;
     bool lowlevel = false;
     bool writeback_cache = true;
+    bool writeback_cache_explicit = false;
     bool no_open_support = true;
     std::string daemon_sock;
     bool exit_when_empty = false;
@@ -724,8 +725,10 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             }
         } else if (arg == "--no-writeback-cache") {
             cfg.writeback_cache = false;
+            cfg.writeback_cache_explicit = true;
         } else if (arg == "--writeback-cache") {
             cfg.writeback_cache = true;
+            cfg.writeback_cache_explicit = true;
         } else if (arg == "--with-open") {
             cfg.no_open_support = false;
         } else if (arg == "--no-open") {
@@ -1079,7 +1082,14 @@ struct MountedOverlayInstance {
             ll_cfg.store = store.get();
             ll_cfg.ready_file_path = cfg.ready_file;
             ll_cfg.kernel_cache_timeout_sec = cfg.cache_timeout_sec;
-            ll_cfg.writeback_cache = cfg.writeback_cache;
+            // Default writeback_cache=false when no_open_support=true:
+            // - On SlabUpper, sync WAL writes avoid evict_inode SETATTR storms and
+            //   background flush contention (3.2x faster git_obj_r2).
+            // - On POSIX upper, sync writes avoid pinning 0444 FDs across deferred
+            //   writeback, keeping open FDs strictly bounded by the 256-entry LRU.
+            ll_cfg.writeback_cache = cfg.writeback_cache_explicit
+                ? cfg.writeback_cache
+                : (!cfg.no_open_support && !store->is_slab_upper());
             ll_cfg.no_open_support = cfg.no_open_support;
             ll_fuse = std::make_unique<plyfs_fuse::FuseOverlayLowLevel>(ll_cfg);
             if (!ll_fuse->mount(cfg.mount_dir, prog_name, cfg.allow_other, cfg.debug, err_out)) {
