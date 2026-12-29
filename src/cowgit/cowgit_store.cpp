@@ -888,7 +888,7 @@ bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out) {
             std::ostringstream sm;
             sm << "CowGit WinFsp entry '" << entry.id << "' is currently unmounted.\n"
                << "Mountpoint kept absent intentionally to prevent Windows directory lock.\n"
-               << "Remount: cowgit mount "" << entry.mount_point_abs << ""\n"
+               << "Remount: cowgit mount \"" << entry.mount_point_abs << "\"\n"
                << "Escape guide: see ESCAPE_HATCH.txt in this workspace folder.\n";
             return write_text_file_atomic(sibling_marker, sm.str(), err_out);
         }
