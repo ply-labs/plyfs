@@ -311,6 +311,7 @@ void ll_setattr(fuse_req_t req,
         return;
     }
     st.st_ino = ino;
+    ll->notify_mutation(path);
     fuse_reply_attr(req, &st, ll->attr_timeout());
 }
 
@@ -369,6 +370,7 @@ void ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) 
     }
     auto cnode = ll->get_or_create_inode(child_path, st.st_mode, /*inc_lookup=*/true);
     st.st_ino = cnode->ino;
+    ll->notify_mutation(child_path);
 
     struct fuse_entry_param e{};
     e.ino = cnode->ino;
@@ -398,6 +400,7 @@ void ll_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
     const std::string child_path = FuseOverlayLowLevel::join_child_path(ppath, name);
     ll->unlink_inode_by_path(child_path);
     const int r = ll->store()->unlink_path(child_path.c_str());
+    if (r == 0) ll->notify_mutation(child_path);
     fuse_reply_err(req, r == 0 ? 0 : -r);
 }
 
@@ -421,6 +424,7 @@ void ll_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
     const int r = ll->store()->rmdir_path(child_path.c_str());
     if (r == 0) {
         ll->unlink_inode_by_path(child_path);
+        ll->notify_mutation(child_path);
     }
     fuse_reply_err(req, r == 0 ? 0 : -r);
 }
@@ -497,6 +501,8 @@ void ll_rename(fuse_req_t req,
     const int r = ll->store()->rename_path(old_path.c_str(), new_path.c_str(), flags);
     if (r == 0) {
         ll->rename_inode_paths(old_path, new_path);
+        ll->notify_mutation(old_path);
+        ll->notify_mutation(new_path);
     }
     fuse_reply_err(req, r == 0 ? 0 : -r);
 }
@@ -620,6 +626,7 @@ void ll_create(fuse_req_t req,
     e.attr = st;
     e.attr_timeout = ll->attr_timeout();
     e.entry_timeout = ll->entry_timeout();
+    ll->notify_mutation(child_path);
     fuse_reply_create(req, &e, fi);
 }
 
@@ -694,6 +701,11 @@ void ll_write(fuse_req_t req,
     if (n < 0) {
         fuse_reply_err(req, static_cast<int>(-n));
         return;
+    }
+    if (auto wnode = ll->find_inode(ino)) {
+        std::string wpath;
+        { std::shared_lock<std::shared_mutex> lk(wnode->mu); wpath = wnode->path; }
+        ll->notify_mutation(wpath);
     }
     fuse_reply_write(req, static_cast<size_t>(n));
 }

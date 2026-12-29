@@ -14,6 +14,7 @@
 #include <plyfs/plyfs_c.h>
 
 #include <atomic>
+#include <functional>
 #include <fuse3/fuse.h>
 #include <string>
 
@@ -27,6 +28,7 @@ struct FuseOverlayContext {
     std::string ready_file_path;
     std::atomic<bool> ready_written{false};
     double kernel_cache_timeout_sec = -1.0;
+    std::function<void(const std::string &)> on_mutation;
 };
 
 void fill_overlay_fuse_operations(struct fuse_operations *ops);

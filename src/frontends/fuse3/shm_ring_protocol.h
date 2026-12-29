@@ -1,7 +1,7 @@
 /**
  * @file shm_ring_protocol.h
  *
- * Tier 3 SHM-L1/L2 Shared-Memory Acceleration Protocol (Linux).
+ * Tier 3 SHM-L1/L2 Shared-Memory Acceleration Protocol (Linux, C11 + C++17 dual-compatible).
  *
  * Strict page-aligned privilege separation:
  *   [0, l2_offset)      -> ShmHeader + L1 Seqlock Hash Table + L1 Data Arena (Client maps PROT_READ)
@@ -10,76 +10,80 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
 #include <atomic>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-
+#define PLYFS_SHM_ATOMIC(T) std::atomic<T>
+#define PLYFS_SHM_ALIGNAS(N) __attribute__((aligned(N)))
 namespace plyfs_shm {
+#else
+#include <stdatomic.h>
+#define PLYFS_SHM_ATOMIC(T) _Atomic T
+#define PLYFS_SHM_ALIGNAS(N) __attribute__((aligned(N)))
+#endif
 
-static constexpr uint64_t kShmMagic = 0x504C5953484D3031ULL; // "PLYSHM01"
-static constexpr uint32_t kShmVersion = 1u;
+#define PLYFS_SHM_MAGIC               0x504C5953484D3031ULL /* "PLYSHM01" */
+#define PLYFS_SHM_VERSION             1u
+#define PLYFS_SHM_L1_SLOT_COUNT       16384u
+#define PLYFS_SHM_L1_SLOT_MASK        (PLYFS_SHM_L1_SLOT_COUNT - 1u)
+#define PLYFS_SHM_L1_ARENA_SIZE       (32ULL * 1024ULL * 1024ULL)
+#define PLYFS_SHM_MAX_INLINE_BYTES    65536u
+#define PLYFS_SHM_MAX_PATH_BYTES      1023u
+#define PLYFS_SHM_L2_SLOT_COUNT       64u
+#define PLYFS_SHM_L2_SLOT_MASK        (PLYFS_SHM_L2_SLOT_COUNT - 1u)
 
-static constexpr uint32_t kL1SlotCount = 16384u;                    // power of 2
-static constexpr uint32_t kL1SlotMask = kL1SlotCount - 1u;
-static constexpr uint64_t kL1ArenaSize = 32ULL * 1024ULL * 1024ULL; // 32 MiB
-static constexpr uint32_t kMaxInlineDataBytes = 65536u;             // 64 KiB
-static constexpr uint32_t kMaxPathBytes = 1023u;
+/* L1Slot::flags */
+#define PLYFS_SHM_L1_FLAG_PRESENT     (1u << 0)
+#define PLYFS_SHM_L1_FLAG_NEGATIVE    (1u << 1)
+#define PLYFS_SHM_L1_FLAG_HAS_DATA    (1u << 2)
+#define PLYFS_SHM_L1_FLAG_IS_DIR      (1u << 3)
 
-static constexpr uint32_t kL2SlotCount = 64u;
-static constexpr uint32_t kL2SlotMask = kL2SlotCount - 1u;
+/* L2Slot::state */
+#define PLYFS_SHM_L2_STATE_FREE       0u
+#define PLYFS_SHM_L2_STATE_CLAIMED    1u
+#define PLYFS_SHM_L2_STATE_SUBMITTED  2u
+#define PLYFS_SHM_L2_STATE_DONE       3u
 
-// L1Slot::flags
-static constexpr uint32_t kL1FlagPresent  = 1u << 0;
-static constexpr uint32_t kL1FlagNegative = 1u << 1;
-static constexpr uint32_t kL1FlagHasData  = 1u << 2;
-static constexpr uint32_t kL1FlagIsDir    = 1u << 3;
+/* L2Slot::op */
+#define PLYFS_SHM_L2_OP_STAT          1u
+#define PLYFS_SHM_L2_OP_READ_FILE     2u
+#define PLYFS_SHM_L2_OP_WRITE_FILE    3u
+#define PLYFS_SHM_L2_OP_UNLINK        4u
+#define PLYFS_SHM_L2_OP_RENAME        5u
+#define PLYFS_SHM_L2_OP_MKDIR         6u
+#define PLYFS_SHM_L2_OP_RMDIR         7u
 
-// L2Slot::state
-static constexpr uint32_t kL2StateFree      = 0u;
-static constexpr uint32_t kL2StateClaimed   = 1u;
-static constexpr uint32_t kL2StateSubmitted = 2u;
-static constexpr uint32_t kL2StateDone      = 3u;
-
-// L2Slot::op
-static constexpr uint32_t kL2OpStat      = 1u;
-static constexpr uint32_t kL2OpReadFile  = 2u;
-static constexpr uint32_t kL2OpWriteFile = 3u;
-static constexpr uint32_t kL2OpUnlink    = 4u;
-static constexpr uint32_t kL2OpRename    = 5u;
-static constexpr uint32_t kL2OpMkdir     = 6u;
-static constexpr uint32_t kL2OpRmdir     = 7u;
-
-inline uint64_t fnv1a_hash64(const char *s, size_t len) noexcept {
+static inline uint64_t plyfs_shm_fnv1a64(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint8_t>(s[i]);
+        h ^= (uint8_t)s[i];
         h *= 1099511628211ULL;
     }
     return h ? h : 1ULL;
 }
 
-// Read-only region header (client maps PROT_READ)
-struct alignas(4096) ShmHeader {
+typedef struct PLYFS_SHM_ALIGNAS(4096) PlyfsShmHeader {
     uint64_t magic;
     uint32_t version;
     uint32_t server_pid;
-    std::atomic<uint32_t> ready;      // 1 = active, 0 = shutting down
-    std::atomic<uint32_t> reserved0;
-    std::atomic<uint64_t> epoch;      // bumped on every mutation or L1 reset
+    PLYFS_SHM_ATOMIC(uint32_t) ready;
+    PLYFS_SHM_ATOMIC(uint32_t) reserved0;
+    PLYFS_SHM_ATOMIC(uint64_t) epoch;
     uint32_t l1_slot_count;
     uint32_t l2_slot_count;
     uint64_t l1_slots_offset;
     uint64_t l1_arena_offset;
     uint64_t l1_arena_size;
-    uint64_t l2_offset;               // start of PROT_READ|PROT_WRITE region
+    uint64_t l2_offset;
     uint64_t l2_slots_offset;
     uint64_t total_size;
-    std::atomic<uint64_t> l1_arena_head;
-};
+    PLYFS_SHM_ATOMIC(uint64_t) l1_arena_head;
+} PlyfsShmHeader;
 
-struct alignas(64) L1Slot {
-    std::atomic<uint32_t> seq; // seqlock: odd = writing, even = stable
+typedef struct PLYFS_SHM_ALIGNAS(64) PlyfsL1Slot {
+    PLYFS_SHM_ATOMIC(uint32_t) seq;
     uint32_t flags;
     uint64_t hash;
     uint32_t path_off;
@@ -95,19 +99,18 @@ struct alignas(64) L1Slot {
     int64_t mtime_sec;
     int64_t mtime_nsec;
     uint64_t pad1;
-};
+} PlyfsL1Slot;
 
-// Read-write L2 control header at l2_offset (client maps PROT_READ|PROT_WRITE)
-struct alignas(4096) L2RingControl {
-    std::atomic<uint32_t> doorbell;        // incremented by clients on submit
-    std::atomic<uint32_t> server_sleeping; // 1 if server is in futex_wait
-    std::atomic<uint32_t> alloc_cursor;    // round-robin slot claim cursor
-    std::atomic<uint32_t> reserved0;
-    std::atomic<uint64_t> total_requests;
-};
+typedef struct PLYFS_SHM_ALIGNAS(4096) PlyfsL2RingControl {
+    PLYFS_SHM_ATOMIC(uint32_t) doorbell;
+    PLYFS_SHM_ATOMIC(uint32_t) server_sleeping;
+    PLYFS_SHM_ATOMIC(uint32_t) alloc_cursor;
+    PLYFS_SHM_ATOMIC(uint32_t) reserved0;
+    PLYFS_SHM_ATOMIC(uint64_t) total_requests;
+} PlyfsL2RingControl;
 
-struct alignas(64) L2Slot {
-    std::atomic<uint32_t> state;
+typedef struct PLYFS_SHM_ALIGNAS(64) PlyfsL2Slot {
+    PLYFS_SHM_ATOMIC(uint32_t) state;
     uint32_t op;
     int32_t err;
     uint32_t arg_mode;
@@ -124,8 +127,46 @@ struct alignas(64) L2Slot {
     uint32_t st_gid;
     char path1[1024];
     char path2[1024];
-    uint8_t data[kMaxInlineDataBytes];
-};
+    uint8_t data[PLYFS_SHM_MAX_INLINE_BYTES];
+} PlyfsL2Slot;
+
+#ifdef __cplusplus
+static constexpr uint64_t kShmMagic = PLYFS_SHM_MAGIC;
+static constexpr uint32_t kShmVersion = PLYFS_SHM_VERSION;
+static constexpr uint32_t kL1SlotCount = PLYFS_SHM_L1_SLOT_COUNT;
+static constexpr uint32_t kL1SlotMask = PLYFS_SHM_L1_SLOT_MASK;
+static constexpr uint64_t kL1ArenaSize = PLYFS_SHM_L1_ARENA_SIZE;
+static constexpr uint32_t kMaxInlineDataBytes = PLYFS_SHM_MAX_INLINE_BYTES;
+static constexpr uint32_t kMaxPathBytes = PLYFS_SHM_MAX_PATH_BYTES;
+static constexpr uint32_t kL2SlotCount = PLYFS_SHM_L2_SLOT_COUNT;
+static constexpr uint32_t kL2SlotMask = PLYFS_SHM_L2_SLOT_MASK;
+
+static constexpr uint32_t kL1FlagPresent  = PLYFS_SHM_L1_FLAG_PRESENT;
+static constexpr uint32_t kL1FlagNegative = PLYFS_SHM_L1_FLAG_NEGATIVE;
+static constexpr uint32_t kL1FlagHasData  = PLYFS_SHM_L1_FLAG_HAS_DATA;
+static constexpr uint32_t kL1FlagIsDir    = PLYFS_SHM_L1_FLAG_IS_DIR;
+
+static constexpr uint32_t kL2StateFree      = PLYFS_SHM_L2_STATE_FREE;
+static constexpr uint32_t kL2StateClaimed   = PLYFS_SHM_L2_STATE_CLAIMED;
+static constexpr uint32_t kL2StateSubmitted = PLYFS_SHM_L2_STATE_SUBMITTED;
+static constexpr uint32_t kL2StateDone      = PLYFS_SHM_L2_STATE_DONE;
+
+static constexpr uint32_t kL2OpStat      = PLYFS_SHM_L2_OP_STAT;
+static constexpr uint32_t kL2OpReadFile  = PLYFS_SHM_L2_OP_READ_FILE;
+static constexpr uint32_t kL2OpWriteFile = PLYFS_SHM_L2_OP_WRITE_FILE;
+static constexpr uint32_t kL2OpUnlink    = PLYFS_SHM_L2_OP_UNLINK;
+static constexpr uint32_t kL2OpRename    = PLYFS_SHM_L2_OP_RENAME;
+static constexpr uint32_t kL2OpMkdir     = PLYFS_SHM_L2_OP_MKDIR;
+static constexpr uint32_t kL2OpRmdir     = PLYFS_SHM_L2_OP_RMDIR;
+
+using ShmHeader = PlyfsShmHeader;
+using L1Slot = PlyfsL1Slot;
+using L2RingControl = PlyfsL2RingControl;
+using L2Slot = PlyfsL2Slot;
+
+inline uint64_t fnv1a_hash64(const char *s, size_t len) noexcept {
+    return plyfs_shm_fnv1a64(s, len);
+}
 
 static inline uint64_t align_up_4k(uint64_t v) noexcept {
     return (v + 4095ULL) & ~4095ULL;
@@ -150,3 +191,4 @@ inline ShmLayout compute_layout() noexcept {
 }
 
 } // namespace plyfs_shm
+#endif

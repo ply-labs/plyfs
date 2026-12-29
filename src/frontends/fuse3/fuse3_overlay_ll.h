@@ -22,6 +22,7 @@
 #include "overlay_store.h"
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,12 @@ public:
 
     /// 通知内核使指定路径集合的 dentry/inode 缓存失效（用于 SNAP_ROLLBACK）。
     void invalidate_paths(const std::vector<std::string> &paths);
+
+    using MutationHook = std::function<void(const std::string &)>;
+    void set_mutation_hook(MutationHook fn) { mutation_hook_ = std::move(fn); }
+    void notify_mutation(const std::string &path) const {
+        if (mutation_hook_) mutation_hook_(path);
+    }
 
     // ---- 供静态 C 回调访问的内部状态 ----
     struct InodeNode {
@@ -143,6 +150,7 @@ private:
     bool no_open_support_ = true;
 
     struct fuse_session *se_ = nullptr;
+    MutationHook mutation_hook_;
     bool mounted_ = false;
 
     mutable std::shared_mutex table_mu_;

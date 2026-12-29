@@ -101,7 +101,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel] [--no-writeback-cache] [--with-open] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -123,6 +123,7 @@ public:
 
     void set_fuse(struct fuse *f) { fuse_.store(f, std::memory_order_release); }
     void set_lowlevel(plyfs_fuse::FuseOverlayLowLevel *ll) { ll_fuse_.store(ll, std::memory_order_release); }
+    void set_shm_server(plyfs_fuse::ShmAccelServer *s) { shm_server_.store(s, std::memory_order_release); }
 
     int listen_fd() const { return listen_fd_; }
 
@@ -376,6 +377,9 @@ private:
                     for (const auto &e : ll_after_dirty) inv_vec.push_back(e.path);
                     ll_rb->invalidate_paths(inv_vec);
                 }
+                if (auto *sh = shm_server_.load()) {
+                    sh->invalidate_all();
+                }
                 resp.fields["name"] = name;
             }
         } else if (req.cmd == "SNAP_DELETE") {
@@ -571,6 +575,7 @@ private:
     plyfs_fuse::OverlayStore *store_ = nullptr;
     std::atomic<struct fuse *> fuse_{nullptr};
     std::atomic<plyfs_fuse::FuseOverlayLowLevel *> ll_fuse_{nullptr};
+    std::atomic<plyfs_fuse::ShmAccelServer *> shm_server_{nullptr};
     int listen_fd_ = -1;
     int wake_pipe_[2]{-1, -1};
     std::atomic<bool> stop_{false};
@@ -1128,6 +1133,19 @@ struct MountedOverlayInstance {
                 stop_and_close();
                 return false;
             }
+            auto *sh_ptr = shm_server.get();
+            if (ll_fuse) {
+                ll_fuse->set_mutation_hook([sh_ptr](const std::string &p) {
+                    sh_ptr->invalidate_path(p);
+                });
+            } else {
+                ctx.on_mutation = [sh_ptr](const std::string &p) {
+                    sh_ptr->invalidate_path(p);
+                };
+            }
+            if (ctl) {
+                ctl->set_shm_server(sh_ptr);
+            }
         }
             return true;
         }
@@ -1184,6 +1202,19 @@ struct MountedOverlayInstance {
                 stop_and_close();
                 return false;
             }
+            auto *sh_ptr = shm_server.get();
+            if (ll_fuse) {
+                ll_fuse->set_mutation_hook([sh_ptr](const std::string &p) {
+                    sh_ptr->invalidate_path(p);
+                });
+            } else {
+                ctx.on_mutation = [sh_ptr](const std::string &p) {
+                    sh_ptr->invalidate_path(p);
+                };
+            }
+            if (ctl) {
+                ctl->set_shm_server(sh_ptr);
+            }
         }
         return true;
     }
@@ -1200,6 +1231,9 @@ struct MountedOverlayInstance {
     }
 
     void stop_and_close() {
+        if (ctl) ctl->set_shm_server(nullptr);
+        if (ll_fuse) ll_fuse->set_mutation_hook({});
+        ctx.on_mutation = {};
         if (shm_server) {
             shm_server->stop();
             shm_server.reset();
