@@ -557,7 +557,7 @@ McpErrorClassification classify_mcp_runtime_error(const std::string &err) {
         low.find("frontend") != std::string::npos) {
         return {"ERR_DRIVER_UNAVAILABLE", "ask_user", "check_doctor_or_install_driver",
                 "Run cowgit_doctor to inspect available_frontends. Do NOT silently install OS drivers; "
-                "on Windows suggest 'irm https://plyfs.github.io/install-full.ps1 | iex' and ask the user, "
+                "on Windows suggest 'irm https://ply-labs.github.io/install-full.ps1 | iex' and ask the user, "
                 "or fall back to native Git for routine edits."};
     }
     if (low.find("already exists") != std::string::npos) {
@@ -646,7 +646,7 @@ std::string make_plyfs_cli_error_result(const std::string &subcmd, const Process
             "ERR_BINARY_NOT_FOUND", combined,
             "ask_user", "install_plyfs_cli",
             "PlyFS CLI ('plyfs') was not found. Ask the user before installing: "
-            "Windows 'irm https://plyfs.github.io/install-full.ps1 | iex', Linux/macOS 'curl -fsSL https://plyfs.github.io/install.sh | sh'.");
+            "Windows 'irm https://ply-labs.github.io/install-full.ps1 | iex', Linux/macOS 'curl -fsSL https://ply-labs.github.io/install.sh | sh'.");
     }
     if (low.find("install-full.ps1") != std::string::npos ||
         low.find("plugins-gpl") != std::string::npos ||
@@ -658,7 +658,7 @@ std::string make_plyfs_cli_error_result(const std::string &subcmd, const Process
             "ERR_EDITION_GPL_REQUIRED", combined,
             "ask_user", "suggest_full_gpl_install",
             "This format requires an optional GPL/LGPL plugin. Do NOT install silently; "
-            "suggest 'irm https://plyfs.github.io/install-full.ps1 | iex' (Windows) and ask the user.");
+            "suggest 'irm https://ply-labs.github.io/install-full.ps1 | iex' (Windows) and ask the user.");
     }
     if (low.find("not found") != std::string::npos ||
         low.find("no such file") != std::string::npos ||

@@ -621,7 +621,7 @@ std::string default_manifest_url(std::string_view edition, std::string_view chan
     const std::string ch = to_lower_ascii(channel);
     const std::string safe_ed = (ed == "full-gpl") ? "full-gpl" : "mit";
     const std::string safe_ch = (ch == "beta") ? "beta" : "stable";
-    return "https://plyfs.github.io/updates/" + safe_ch + "-" + safe_ed + ".json";
+    return "https://ply-labs.github.io/updates/" + safe_ch + "-" + safe_ed + ".json";
 }
 
 UpdateEvaluation evaluate_signed_update_manifest(

@@ -33,7 +33,7 @@ inline bool is_gpl_optional_plugin_utf8(std::string_view dll_name)
 }
 
 inline constexpr const char *kInstallFullCommand =
-    "irm https://plyfs.github.io/install-full.ps1 | iex";
+    "irm https://ply-labs.github.io/install-full.ps1 | iex";
 
 inline std::string format_gpl_plugin_hint(std::string_view dll_name, bool zh)
 {

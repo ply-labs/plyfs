@@ -185,7 +185,7 @@ int main() {
             "{\"ok\":true,\"command\":\"update\",\"decision\":\"up_to_date\","
             "\"current_version\":\"0.5.8\",\"latest_version\":\"0.5.8\","
             "\"verified_key_id\":\"release-2026\",\"requires_driver_upgrade\":false,"
-            "\"release_notes_url\":\"https://github.com/plyfs/plyfs/releases/tag/v0.5.8\"}\n";
+            "\"release_notes_url\":\"https://github.com/ply-labs/plyfs/releases/tag/v0.5.8\"}\n";
         check(parse_update_check_json(j_up, &r1) &&
               r1.ok && r1.decision == "up_to_date" &&
               r1.current_version == "0.5.8" &&
@@ -198,12 +198,12 @@ int main() {
             "{\"ok\":true,\"command\":\"update\",\"decision\":\"update_available\","
             "\"current_version\":\"0.5.8\",\"latest_version\":\"0.6.0\","
             "\"verified_key_id\":\"release-2026\",\"requires_driver_upgrade\":true,"
-            "\"release_notes_url\":\"https://github.com/plyfs/plyfs/releases/tag/v0.6.0\"}";
+            "\"release_notes_url\":\"https://github.com/ply-labs/plyfs/releases/tag/v0.6.0\"}";
         check(parse_update_check_json(j_avail, &r2) &&
               r2.ok && r2.decision == "update_available" &&
               r2.latest_version == "0.6.0" &&
               r2.requires_driver_upgrade &&
-              r2.release_notes_url == "https://github.com/plyfs/plyfs/releases/tag/v0.6.0",
+              r2.release_notes_url == "https://github.com/ply-labs/plyfs/releases/tag/v0.6.0",
               "parse_update_check_json parses update_available and driver flag");
 
         UpdateCheckResult r3;

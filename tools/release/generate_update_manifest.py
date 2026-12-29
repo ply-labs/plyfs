@@ -10,7 +10,7 @@ Example:
     --edition full-gpl \
     --channel stable \
     --win-x64-file dist/plyfs-setup-full-0.5.5-x64.exe \
-    --win-x64-url https://github.com/plyfs/plyfs/releases/download/v0.5.5/plyfs-setup-full-0.5.5-x64.exe \
+    --win-x64-url https://github.com/ply-labs/plyfs/releases/download/v0.5.5/plyfs-setup-full-0.5.5-x64.exe \
     --out dist/stable-full-gpl.json \
     --key-id release-2026
 """
@@ -63,7 +63,7 @@ def main() -> int:
 
     digest, size = sha256_and_size(win_path)
     published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    notes_url = args.release_notes_url or f"https://github.com/plyfs/plyfs/releases/tag/v{args.version.lstrip('v')}"
+    notes_url = args.release_notes_url or f"https://github.com/ply-labs/plyfs/releases/tag/v{args.version.lstrip('v')}"
 
     manifest = {
         "schema_version": 1,

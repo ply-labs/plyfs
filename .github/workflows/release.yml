@@ -483,19 +483,19 @@ jobs:
                 --channel "$CHAN" \
                 --edition "$ED" \
                 --win-x64-file "$SETUP_EXE" \
-                --win-x64-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
-                --release-notes-url "https://github.com/plyfs/plyfs/releases/tag/v${VER}" \
+                --win-x64-url "https://github.com/ply-labs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
+                --release-notes-url "https://github.com/ply-labs/plyfs/releases/tag/v${VER}" \
                 --key-id release-2026 \
                 --out "release-assets/${CHAN}-${ED}.json"
             done
           fi
-      - name: Sync signed update manifests to plyfs.github.io/updates/ (when deploy token is configured)
+      - name: Sync signed update manifests to ply-labs.github.io/updates/ (when deploy token is configured)
         env:
           PLYFS_PAGES_DEPLOY_TOKEN: ${{ secrets.PLYFS_PAGES_DEPLOY_TOKEN }}
         run: |
           set -euo pipefail
           if [[ -z "${PLYFS_PAGES_DEPLOY_TOKEN:-}" ]]; then
-            echo "Notice: PLYFS_PAGES_DEPLOY_TOKEN is not set; skipping automatic sync to plyfs/plyfs.github.io/updates/."
+            echo "Notice: PLYFS_PAGES_DEPLOY_TOKEN is not set; skipping automatic sync to ply-labs/ply-labs.github.io/updates/."
             exit 0
           fi
           VER="${GITHUB_REF_NAME#v}"
@@ -507,7 +507,7 @@ jobs:
             echo "Notice: no signed manifests generated for ${CHAN}; skipping Pages sync."
             exit 0
           fi
-          git clone --depth 1 "https://x-access-token:${PLYFS_PAGES_DEPLOY_TOKEN}@github.com/plyfs/plyfs.github.io.git" pages-repo
+          git clone --depth 1 "https://x-access-token:${PLYFS_PAGES_DEPLOY_TOKEN}@github.com/ply-labs/ply-labs.github.io.git" pages-repo
           mkdir -p pages-repo/updates
           cp -f "${MANIFESTS[@]}" pages-repo/updates/
           cd pages-repo
@@ -515,7 +515,7 @@ jobs:
           git config user.email "release-bot@plyfs.dev"
           git add updates/
           if git diff --cached --quiet; then
-            echo "plyfs.github.io/updates/ already up to date."
+            echo "ply-labs.github.io/updates/ already up to date."
             exit 0
           fi
           git commit -m "updates: publish signed ${CHAN} manifests for v${VER}"
