@@ -36,7 +36,7 @@
 >   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
 >   - **全发行版通用全静态版 `static`**（`*-static.tar.gz`，基于 `musl` 静态链接，`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 与 WSL2 Alpine 运行；`install.sh` 在老 `glibc < 2.28` 或缺少 `libfuse3.so.3` 时自动回退；提供 `.tar.gz`/`.apk`）。
 >   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）、完整 `cowgit` FUSE3 沙盒与 Worktree（非 root 普通用户实测全通），以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
-> - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：完整原生 APFS `clonefile(2)` `cowgit` 沙盒/Worktree 与 11 工具 MCP（Apple Silicon CI 全通）、免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 Wave-2。）*
+> - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：完整原生 APFS `clonefile(2)` `cowgit` 沙盒/Worktree 与 30 工具 MCP（Apple Silicon CI 全通）、免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 Wave-2。）*
 
 `plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`），底层由 **26,000+ 行从零自研的纯 MIT C++17 容器与文件系统解析器**驱动（非 `libguestfs` 或外部压缩命令行套壳），统一提供 Windows FUSE（`WinFsp` / `Dokany 2` / 免驱 `ProjFS`）与 Linux `FUSE3` 命令行（`plyfs` / `plyfs.exe`）、稳定 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及分块 LRU 缓存（`CachedPosixFsOps`）。
 
@@ -240,4 +240,4 @@ PKG_CONFIG_PATH="<prefix>/lib/pkgconfig" pkg-config --cflags --libs fuse3   # FU
 
 ## 投票决定 Wave-2 优先方向
 
-随着 **CowGit + 11 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.4.0`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！
+随着 **CowGit + 30 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.4.0`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！

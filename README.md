@@ -27,7 +27,7 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 | **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.4.0`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
 | **Archives & Chained Disk Images** (`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`) | **Ready (`v0.4.0`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
 | **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, WinFsp / Dokany + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.4.0`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
-| **CowGit, Self-Healing `PLYSLAB3` & AI Agent Sandboxes** (`cowgit` / `git-cow`, single-file `PLYSLAB3` with RS(255,223)+RAID-6 ECC, O(1) virtual `switch`/`reset`/`clean`, offline `salvage`, WinFsp FSMonitor v2, Linux FUSE3 `--upper slab`, `.plyenv` DwarFS snapshots, 19-tool MCP + `cowgit setup`) | **Ready (`v0.5.0`)** | `cowgit worktree add ../feat -b feat && cowgit slab verify ../feat` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**PLYSLAB3 Report**](docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md) |
+| **CowGit, Self-Healing `PLYSLAB3` & AI Agent Sandboxes** (`cowgit` / `git-cow`, single-file `PLYSLAB3` with RS(255,223)+RAID-6 ECC, O(1) virtual `switch`/`reset`/`clean`, offline `salvage`, WinFsp FSMonitor v2, Linux FUSE3 `--upper slab`, `.plyenv` DwarFS snapshots, 30-tool MCP + `cowgit setup`) | **Ready (`v0.5.0`)** | `cowgit worktree add ../feat -b feat && cowgit slab verify ../feat` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**PLYSLAB3 Report**](docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md) |
 | **Cross-Platform VFS / FUSE SDK & Python Bindings** (C11 `plyfs_vfs_c.h`, drop-in `<fuse3/fuse.h>`/`<fuse.h>` + L2 `/dev/fuse` wire bridge, zero-compiler `bindings/python`) | **Ready (`v0.4.0`)** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK Guide**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
 > **v0.5.9 OS Support Matrix & Platform Readiness**:
@@ -36,7 +36,7 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 >   - **`glibc >= 2.28`** (built on AlmaLinux 8; covers RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, Arch; `.tar.gz`/`.deb`/`.rpm`).
 >   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox` & WSL2 Alpine; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
 >   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay), full `cowgit` FUSE3 sandboxes & worktrees (unprivileged non-root verified), plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
-> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 19-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
+> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 30-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`) backed by **26,000+ LOC of from-scratch pure-MIT C++17 container & filesystem parsers** (zero `libguestfs` or external archive-CLI wrapping), unified Windows FUSE (`WinFsp` / `Dokany 2` / driverless `ProjFS`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and chunked LRU caching (`CachedPosixFsOps`).
 
@@ -93,20 +93,20 @@ flowchart LR
 | GPT / MBR Partition Tables | `plyfs-backends` (`partition_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android Sparse Image | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android `super` Dynamic Partition | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
-| FAT32 / FAT16 (writable) | `plyfs-backends` (`fat`) | MIT | Win | Beta |
+| FAT32 / FAT16 (writable) | `plyfs-backends` (`fat`) | MIT | Win | Experimental (in-place `--rw`) |
 | SquashFS | `plyfs-backends` (`squashfs` + `libsquash`) | MIT + BSD-2-Clause / Unlicense | Win | Beta |
-| ZIP (`Store`/`Deflate` lazy checkpoints/`Zstd`, ZIP64, `0x7075` UTF-8) | `plyfs-backends` (`zip_fs`) | MIT | Win / Linux / macOS | Beta |
+| ZIP (`Store`/`Deflate` lazy checkpoints/`Zstd`, ZIP64, `0x7075` UTF-8) | `plyfs-backends` (`zip_fs`) | MIT | Win / Linux / macOS | Beta (RO) · Experimental (`--rw`) |
 | TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends` (`archive_basic`) | MIT | Win | Beta |
-| SFTP / SSHFS (`sftp://`, `plyfs sshfs`) | `plyfs-backends` (`sftp-backend` + `libssh2`) | MIT (+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL) | Win (CLI) / POSIX (SDK) | Beta |
+| SFTP / SSHFS (`sftp://`, `plyfs sshfs`) | `plyfs-backends` (`sftp-backend` + `libssh2`) | MIT (+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL) | Win (CLI) / POSIX (SDK) | Beta (RO) · Experimental (`--rw`) |
 | HTTP/HTTPS Range Remote Block (3-tier `sparse`/`none`/`full` cache) | `plyfs-backends` (`http_range_port`) | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends` (`encrypted_container`) | MIT (+ optional OpenSSL) | Win | Experimental |
 | Git Object / Pack Tree | `plyfs-backends` (`git-backend`) | MIT | Win / Linux | Beta |
 | DwarFS (`.dwarfs`) | `plyfs-plugins-gpl` (`dwarfs-backend`) | MIT bridge + GPL-3.0-or-later `dwarfs.dll` | Win | Beta |
-| NTFS (`ntfs-3g`) | `plyfs-plugins-gpl` (`ntfs-backend`) | GPL-2.0-or-later | Win | Beta |
-| Ext4 (`fuse2fs` / `e2fsprogs`) | `plyfs-plugins-gpl` (`fuse2fs-backend`) | GPL-2.0-or-later | Win | Beta |
+| NTFS (`ntfs-3g`) | `plyfs-plugins-gpl` (`ntfs-backend`) | GPL-2.0-or-later | Win | Experimental (in-place `--rw`) |
+| Ext4 (`fuse2fs` / `e2fsprogs`) | `plyfs-plugins-gpl` (`fuse2fs-backend`) | GPL-2.0-or-later | Win | Experimental (in-place `--rw`) |
 | WinFsp / Dokany Frontends | `plyfs-plugins-gpl` | GPL-3.0 + FLOSS / LGPL-3.0 | Win | Beta |
 
-> **Maturity criteria**: **Fuzzed** marks parsers that passed 1,000,000 Clang 19 `libFuzzer + ASan/UBSan` mutations without crashes or UB (`20M` total runs).
+> **Maturity criteria**: **Fuzzed** marks parsers that passed 1,000,000 Clang 19 `libFuzzer + ASan/UBSan` mutations without crashes or UB (`20M` total runs). **Beta** marks CI- and real-machine-verified read-only/primary mounts. **Experimental** marks automated/stress-verified features without long-term production soak or `PLYSLAB3` ECC protection (in-place `--rw` backends, external drop-in FUSE builds, encrypted containers, and read-only macOS loopback NFSv3) — for important images, keep backups or prefer `--cow <delta.slab>`.
 
 ### Archive Performance Expectations & Format Guidance
 
@@ -224,7 +224,7 @@ with plyfs.open("https://example.com/dataset.zip", cache="sparse") as vfs:
 
 ### 5. Drop-in Linux FUSE2/FUSE3 & Userspace `/dev/fuse` 7.31 (`plyfs::fuse3` / `pkg-config fuse3`)
 
-Compile standard C99/C++ Linux FUSE filesystems (High-level FUSE3 `<fuse3/fuse.h>`, legacy FUSE2 `FUSE_USE_VERSION 26`, and Low-level `<fuse3/fuse_lowlevel.h>`) with zero `#ifdef _WIN32` and mount them across Windows (`WinFsp` / `Dokan` / `ProjFS`), Linux (`FUSE3`), and macOS (kext-less loopback `NFSv3`), or attach any external `/dev/fuse` 7.31 wire daemon via `fusewire://host:port`. See [`examples/fuse3-dropin/README.md`](examples/fuse3-dropin/README.md):
+Compile standard C99/C++ Linux FUSE filesystems (High-level FUSE3 `<fuse3/fuse.h>`, legacy FUSE2 `FUSE_USE_VERSION 26`, and Low-level `<fuse3/fuse_lowlevel.h>`) with zero `#ifdef _WIN32` and mount them across Windows (`WinFsp` / `Dokan` / `ProjFS`), Linux (`FUSE3`), and macOS (read-only kext-less loopback `NFSv3`), or attach any external `/dev/fuse` 7.31 wire daemon via `fusewire://host:port`. See [`examples/fuse3-dropin/README.md`](examples/fuse3-dropin/README.md):
 
 ```cmake
 find_package(plyfs-sdk REQUIRED CONFIG)
@@ -246,4 +246,4 @@ Official releases are built publicly via GitHub Actions from tagged commits and 
 
 ## Vote on the Wave-2 Roadmap
 
-With **CowGit + 11-tool Agent MCP**, **Native Win32 Settings UI**, **Seekable Zstd**, and **Modern SFTP/SSHFS** now shipped in **`v0.4.0`**, what should we prioritize next: **PlyFS Desktop GUI**, **macOS kext-less Apple `FSKit` mounting**, **solid-archive (`7z` / `RAR5`) fast random-read**, or **more writable filesystems**? Join the pinned polls in GitHub Discussions!
+With **`PLYSLAB3` self-healing ECC**, **CowGit + 30-tool Agent MCP**, **Native Win32 Settings UI**, **Seekable Zstd**, and **Modern SFTP/SSHFS** now shipped in **`v0.5.9`**, what should we prioritize next: **PlyFS Desktop GUI**, **macOS kext-less Apple `FSKit` mounting**, **solid-archive (`7z` / `RAR5`) fast random-read**, or **more writable filesystems**? Join the pinned polls in GitHub Discussions!
