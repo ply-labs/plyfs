@@ -35,7 +35,7 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 > - **Linux (`x86_64` / `arm64`)**:
 >   - **`glibc >= 2.28`** (built on AlmaLinux 8; covers RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, Arch; `.tar.gz`/`.deb`/`.rpm`).
 >   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox` & WSL2 Alpine; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
->   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay), full `cowgit` FUSE3 sandboxes & worktrees (unprivileged non-root verified), plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
+>   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition, COW overlay, and Experimental in-place `--rw`), standard `util-linux` `mount -t plyfs` / `mount -t fuse.plyfs` & `/etc/fstab` integration (`mount.plyfs`, including `-o rw_direct`), dynamic `.so` backend plugin discovery (`plyfs_posix_plugin_v1`), full `cowgit` FUSE3 sandboxes & worktrees (unprivileged non-root verified), plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
 > - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 30-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`) backed by **26,000+ LOC of from-scratch pure-MIT C++17 container & filesystem parsers** (zero `libguestfs` or external archive-CLI wrapping), unified Windows FUSE (`WinFsp` / `Dokany 2` / driverless `ProjFS`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and chunked LRU caching (`CachedPosixFsOps`).
@@ -93,11 +93,11 @@ flowchart LR
 | GPT / MBR Partition Tables | `plyfs-backends` (`partition_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android Sparse Image | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android `super` Dynamic Partition | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
-| FAT32 / FAT16 (writable) | `plyfs-backends` (`fat`) | MIT | Win | Experimental (in-place `--rw`) |
-| SquashFS | `plyfs-backends` (`squashfs` + `libsquash`) | MIT + BSD-2-Clause / Unlicense | Win | Beta |
+| FAT32 / FAT16 (writable on Win) | `plyfs-backends` (`fat`) | MIT | Win / Linux / macOS | Beta (RO) · Experimental (`--rw` Win) |
+| SquashFS (v4.0: `gzip`/`xz`/`lz4`/`zstd`) | `plyfs-backends` (`squashfs`) | MIT | Win / Linux / macOS | Beta |
 | ZIP (`Store`/`Deflate` lazy checkpoints/`Zstd`, ZIP64, `0x7075` UTF-8) | `plyfs-backends` (`zip_fs`) | MIT | Win / Linux / macOS | Beta (RO) · Experimental (`--rw`) |
-| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends` (`archive_basic`) | MIT | Win | Beta |
-| SFTP / SSHFS (`sftp://`, `plyfs sshfs`) | `plyfs-backends` (`sftp-backend` + `libssh2`) | MIT (+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL) | Win (CLI) / POSIX (SDK) | Beta (RO) · Experimental (`--rw`) |
+| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends` (`tar_fs` / `archive_basic`) | MIT | Win / Linux / macOS | Beta |
+| SFTP / SSHFS (`sftp://`, `plyfs sshfs`) | `plyfs-backends` (`sftp-backend` + `libssh2`) | MIT (+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL) | Win / Linux / macOS | Beta (RO) · Experimental (`--rw`) |
 | HTTP/HTTPS Range Remote Block (3-tier `sparse`/`none`/`full` cache) | `plyfs-backends` (`http_range_port`) | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends` (`encrypted_container`) | MIT (+ optional OpenSSL) | Win | Experimental |
 | Git Object / Pack Tree | `plyfs-backends` (`git-backend`) | MIT | Win / Linux | Beta |
@@ -146,6 +146,7 @@ This repo bundles [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2) (
 ```bash
 plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS (zero driver/FUSE needed)
 plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (auto-creates mountpoint & picks #part=1)
+mount -t plyfs assets/demo-qcow2-iso.qcow2 /tmp/mnt # Linux standard mount(8) / /etc/fstab (mount.plyfs)
 ```
 
 ## Developer Guide (5 Ways to Embed or Extend)

@@ -14,7 +14,7 @@
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.5.9-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.5.9_amd64.deb` / `sudo dnf install ./plyfs-0.5.9-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.5.9-x86_64.apk`
-> - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원, `WinFsp 2.2 > Dokany 2 > ProjFS` + 네이티브 설정 UI `plyfs settings`), Linux `glibc >= 2.28` 및 무의존성 `static` (`x86_64`/`arm64`, 구형 glibc에서는 `install.sh`가 자동으로 `static` 선택; 비루트 FUSE3 마운트 및 `cowgit` 검증 완료), macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 Wave-2 예정)
+> - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원, `WinFsp 2.2 > Dokany 2 > ProjFS` + 네이티브 설정 UI `plyfs settings`), Linux `glibc >= 2.28` 및 무의존성 `static` (`x86_64`/`arm64`, 구형 glibc에서는 `install.sh`가 자동으로 `static` 선택; 비루트 FUSE3 마운트·`mount -t plyfs`/`/etc/fstab` (`mount.plyfs`)·실험적 `--rw` 직접 쓰기·동적 `.so` 플러그인 로딩 및 `cowgit` 검증 완료), macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 Wave-2 예정)
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
 
@@ -48,7 +48,7 @@ flowchart LR
 
 ## 28+ 지원 포맷 요약
 
-- **순수 MIT 컨테이너 및 아카이브** ([`plyfs-backends`](https://github.com/plyfs/plyfs-backends)): `APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (실험적)`.
+- **순수 MIT 컨테이너 및 아카이브** ([`plyfs-backends`](https://github.com/plyfs/plyfs-backends)): `APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS (v4.0: gzip/xz/lz4/zstd)`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP, --rw)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `SFTP / SSHFS (sftp://)`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (실험적)`.
 - **보안 검증**: 20개 핵심 파서와 경로 검증기가 Clang 19 **`libFuzzer + ASan/UBSan` 각 100만 회(총 2,000만 회)** 실행에서 크래시/UB 0건을 기록했습니다.
 - **선택형 GPL/LGPL 플러그인** ([`plyfs-plugins-gpl`](https://github.com/plyfs/plyfs-plugins-gpl)): `DwarFS (.dwarfs)`, `NTFS (ntfs-3g)`, `Ext4 (fuse2fs)`, `WinFsp` / `Dokany 2` 프론트엔드.
 
@@ -70,6 +70,7 @@ mkfs.erofs -zlz4hc out.erofs <dir>           # Pure-MIT 읽기 전용 압축 FS
 ```bash
 plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS (FUSE 불필요)
 plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (자동 파티션 선택)
+mount -t plyfs assets/demo-qcow2-iso.qcow2 /tmp/mnt # Linux 표준 mount(8) / /etc/fstab (mount.plyfs)
 ```
 
 ## 개발자 가이드 (C++17 / C11 ABI / Control SDK)
@@ -88,4 +89,4 @@ plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (자동 파티
 
 ## CowGit & Wave-2 로드맵 투표
 
-**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 30개 도구 MCP: [가이드](https://plyfs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.4.0`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!
+**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 30개 도구 MCP: [가이드](https://plyfs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.5.9`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!

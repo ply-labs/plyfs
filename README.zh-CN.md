@@ -35,7 +35,7 @@
 > - **Linux（`x86_64` / `arm64`）**：
 >   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
 >   - **全发行版通用全静态版 `static`**（`*-static.tar.gz`，基于 `musl` 静态链接，`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 与 WSL2 Alpine 运行；`install.sh` 在老 `glibc < 2.28` 或缺少 `libfuse3.so.3` 时自动回退；提供 `.tar.gz`/`.apk`）。
->   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）、完整 `cowgit` FUSE3 沙盒与 Worktree（非 root 普通用户实测全通），以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
+>   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点、COW 覆盖层与 Experimental 原地直写 `--rw`）、标准 `util-linux` `mount -t plyfs` / `mount -t fuse.plyfs` 与 `/etc/fstab` 集成（`mount.plyfs`，支持 `-o rw_direct`）、动态 `.so` 外部插件发现（`plyfs_posix_plugin_v1`）、完整 `cowgit` FUSE3 沙盒与 Worktree（非 root 普通用户实测全通），以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
 > - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：完整原生 APFS `clonefile(2)` `cowgit` 沙盒/Worktree 与 30 工具 MCP（Apple Silicon CI 全通）、免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 Wave-2。）*
 
 `plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`），底层由 **26,000+ 行从零自研的纯 MIT C++17 容器与文件系统解析器**驱动（非 `libguestfs` 或外部压缩命令行套壳），统一提供 Windows FUSE（`WinFsp` / `Dokany 2` / 免驱 `ProjFS`）与 Linux `FUSE3` 命令行（`plyfs` / `plyfs.exe`）、稳定 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及分块 LRU 缓存（`CachedPosixFsOps`）。
@@ -91,11 +91,11 @@ flowchart LR
 | GPT / MBR 分区表 | `plyfs-backends`（`partition_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android Sparse 镜像 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android `super` 动态分区 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
-| FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Windows | Beta |
-| SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Windows | Beta |
-| ZIP（`Store` / `Deflate` 惰性检查点 / `Zstd`，ZIP64，`0x7075` UTF-8） | `plyfs-backends`（`zip_fs`） | MIT | Win / Linux / macOS | Beta |
-| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends`（`archive_basic`） | MIT | Windows | Beta |
-| SFTP / SSHFS（`sftp://`、`plyfs sshfs`） | `plyfs-backends`（`sftp-backend` + `libssh2`） | MIT（+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL） | Windows（CLI）/ POSIX（SDK） | Beta |
+| FAT32 / FAT16（Win 支持可写） | `plyfs-backends`（`fat`） | MIT | Win / Linux / macOS | Beta（只读）· Experimental（Win `--rw`） |
+| SquashFS（v4.0：`gzip`/`xz`/`lz4`/`zstd`） | `plyfs-backends`（`squashfs`） | MIT | Win / Linux / macOS | Beta |
+| ZIP（`Store` / `Deflate` 惰性检查点 / `Zstd`，ZIP64，`0x7075` UTF-8） | `plyfs-backends`（`zip_fs`） | MIT | Win / Linux / macOS | Beta（只读）· Experimental（`--rw`） |
+| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends`（`tar_fs` / `archive_basic`） | MIT | Win / Linux / macOS | Beta |
+| SFTP / SSHFS（`sftp://`、`plyfs sshfs`） | `plyfs-backends`（`sftp-backend` + `libssh2`） | MIT（+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL） | Win / Linux / macOS | Beta（只读）· Experimental（`--rw`） |
 | HTTP/HTTPS Range 远程块设备（`sparse`/`none`/`full` 三档缓存） | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Windows | Experimental |
 | Git 对象/Pack 虚拟树 | `plyfs-backends`（`git-backend`） | MIT | Win / Linux | Beta |
@@ -140,6 +140,7 @@ cmake --install build --prefix /usr/local
 ```bash
 plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS（免驱动/免 FUSE）
 plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3（自动建目录并自动选 #part=1）
+mount -t plyfs assets/demo-qcow2-iso.qcow2 /tmp/mnt # Linux 标准 mount(8) / /etc/fstab（mount.plyfs）
 ```
 
 ## 二次开发指引（5 种接入方式）
@@ -240,4 +241,4 @@ PKG_CONFIG_PATH="<prefix>/lib/pkgconfig" pkg-config --cflags --libs fuse3   # FU
 
 ## 投票决定 Wave-2 优先方向
 
-随着 **CowGit + 30 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.4.0`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！
+随着 **`PLYSLAB3` 自愈 ECC**、**CowGit + 30 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.5.9`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！
