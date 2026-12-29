@@ -175,6 +175,9 @@ add_library(plyfs-sdk SHARED
     "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
 )
+if(EXISTS "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_fs.cpp")
+    target_sources(plyfs-sdk PRIVATE "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_fs.cpp")
+endif()
 target_include_directories(plyfs-sdk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
