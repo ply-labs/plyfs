@@ -118,7 +118,7 @@ void print_usage() {
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
         "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
-        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (19 PlyFS & CowGit tools)\n"
+        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (30 PlyFS & CowGit tools)\n"
         "  mcp status|install|uninstall [--agy|--claude|--codex|--cursor|--gemini|--all]\n"
         "                                    Check or register CowGit MCP in AI agent configs\n"
         "  setup [targets...] [options]      Zero-friction onboarding alias (mcp status / mcp install)\n"

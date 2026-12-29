@@ -1827,7 +1827,11 @@ bool salvage_cow_changes(const fs::path &base_dir,
             }
             return false;
         }
+#ifdef _WIN32
         out->backend_kind = "ntfs";
+#else
+        out->backend_kind = "posix";
+#endif
         // For raw loose-dir salvage without base_dir, also capture whiteouts directly
         if (base_dir.empty()) {
             // Walk manually so whiteouts are recorded even without base_dir

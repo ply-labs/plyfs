@@ -32,6 +32,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 include(GNUInstallDirs)
+if(NOT APPLE)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/frontends/fuse3/readonly_lower.h")
     set(UNIONFS_ROOT "${CMAKE_CURRENT_LIST_DIR}")

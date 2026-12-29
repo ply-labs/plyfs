@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       formats:
-        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4)"
+        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,tar,tar-zst,btrfs,fat32,vhdx-ext4,qcow2-ext4)"
         required: false
-        default: "squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4"
+        default: "squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,tar,tar-zst,btrfs,fat32,vhdx-ext4,qcow2-ext4"
       mode:
         description: "Verification mode: all (inspect+ro+cow) | ro | inspect"
         required: false
@@ -24,11 +24,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full \
+            squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full zstd \
             btrfs-progs qemu-utils dosfstools mtools ntfs-3g
       - name: Pack deterministic multi-format fixture images
         env:
-          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4' }}
+          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,tar,tar-zst,btrfs,fat32,vhdx-ext4,qcow2-ext4' }}
         run: |
           python3 tools/verify_image_matrix.py \
             --pack-only \
@@ -80,17 +80,31 @@ jobs:
           cmake -S plyfs/cmake/plyfs-fuse-only -B bld-fuse -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/stg"
           cmake --build bld-fuse --parallel --target plyfs-fuse-overlay
-      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso, btrfs, vhdx-ext4, qcow2-ext4)
+      - name: Run Linux FUSE3 live image matrix (12 formats: squashfs-lz4, erofs, wim-lzx, ext4, iso, zip, tar, tar-zst, btrfs, fat32, vhdx-ext4, qcow2-ext4)
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
         run: |
           LD_LIBRARY_PATH="$PWD/stg/lib" python3 plyfs/tools/verify_image_matrix.py \
             --images-dir "$PWD/matrix-images" \
-            -t erofs,wim-lzx,ext4,iso,btrfs,vhdx-ext4,qcow2-ext4 \
+            -t squashfs-lz4,erofs,wim-lzx,ext4,iso,zip,tar,tar-zst,btrfs,fat32,vhdx-ext4,qcow2-ext4 \
             -f fuse3 \
             --fuse-overlay-exe "$PWD/bld-fuse/plyfs-fuse-overlay" \
             --mode "$MATRIX_MODE" \
             --strict
+      - name: Smoke test Linux FUSE3 in-place --rw on ZIP
+        run: |
+          TMPD=$(mktemp -d)
+          cp "$PWD/matrix-images/fixture_zip.zip" "$TMPD/rw.zip"
+          mkdir -p "$TMPD/mnt"
+          LD_LIBRARY_PATH="$PWD/stg/lib" "$PWD/bld-fuse/plyfs-fuse-overlay" \
+            --lower "$TMPD/rw.zip" --mount "$TMPD/mnt" --rw --ready-file "$TMPD/ready" &
+          PID=$!
+          for i in $(seq 1 100); do [ -f "$TMPD/ready" ] && break; sleep 0.05; done
+          echo "ci_rw_ok" > "$TMPD/mnt/ci_rw_probe.txt"
+          fusermount3 -u "$TMPD/mnt"
+          wait $PID || true
+          python3 -c "import zipfile; z=zipfile.ZipFile('$TMPD/rw.zip'); assert z.read('ci_rw_probe.txt').decode().strip()=='ci_rw_ok'; print('[PASS] Linux FUSE3 --rw ZIP CI smoke')"
+          rm -rf "$TMPD"
 
   verify-windows-winfsp:
     needs: pack-linux

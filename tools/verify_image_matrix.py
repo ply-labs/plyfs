@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tarfile
 import signal
 import subprocess
 import sys
@@ -645,6 +646,9 @@ POSIX_FORMAT_EXT: dict[str, str] = {
     "qcow2-ext4": ".qcow2",
     "7z": ".7z",
     "zip": ".zip",
+    "tar": ".tar",
+    "tar-gz": ".tar.gz",
+    "tar-zst": ".tar.zst",
 }
 
 
@@ -673,6 +677,42 @@ def pack_one_posix(fmt: str, src: Path, out: Path, src_bytes: int) -> dict[str, 
                 for fn in filenames:
                     fp = Path(dirpath) / fn
                     zf.write(fp, fp.relative_to(src).as_posix())
+    elif canon in ("tar", "tar-gz", "tar-zst"):
+        if canon == "tar":
+            with tarfile.open(out, "w") as tf:
+                for dirpath, dirnames, filenames in os.walk(src):
+                    rel_dir = Path(dirpath).relative_to(src)
+                    if str(rel_dir) not in ("", "."):
+                        tf.add(dirpath, arcname=rel_dir.as_posix(), recursive=False)
+                    for fn in filenames:
+                        fp = Path(dirpath) / fn
+                        tf.add(fp, arcname=fp.relative_to(src).as_posix(), recursive=False)
+        elif canon == "tar-gz":
+            with tarfile.open(out, "w:gz") as tf:
+                for dirpath, dirnames, filenames in os.walk(src):
+                    rel_dir = Path(dirpath).relative_to(src)
+                    if str(rel_dir) not in ("", "."):
+                        tf.add(dirpath, arcname=rel_dir.as_posix(), recursive=False)
+                    for fn in filenames:
+                        fp = Path(dirpath) / fn
+                        tf.add(fp, arcname=fp.relative_to(src).as_posix(), recursive=False)
+        else:
+            zstd_tool = shutil.which("zstd")
+            if not zstd_tool:
+                return None
+            raw_tar = out.with_suffix("")
+            with tarfile.open(raw_tar, "w") as tf:
+                for dirpath, dirnames, filenames in os.walk(src):
+                    rel_dir = Path(dirpath).relative_to(src)
+                    if str(rel_dir) not in ("", "."):
+                        tf.add(dirpath, arcname=rel_dir.as_posix(), recursive=False)
+                    for fn in filenames:
+                        fp = Path(dirpath) / fn
+                        tf.add(fp, arcname=fp.relative_to(src).as_posix(), recursive=False)
+            proc = run_capture([zstd_tool, "-q", "-f", "-3", str(raw_tar), "-o", str(out)], timeout=180.0)
+            raw_tar.unlink(missing_ok=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"zstd failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
     elif canon == "dwarfs":
         tool = shutil.which("mkdwarfs")
         if not tool:
@@ -875,13 +915,14 @@ def run_inspect_check(plyfs_exe: Path, img_path: Path, env: dict[str, str]) -> d
     root_fs = parsed.get("root_filesystem") if isinstance(parsed, dict) else {}
     if not isinstance(root_fs, dict):
         root_fs = {}
-    ok = proc.returncode == 0 and bool(parsed.get("ok")) and bool(root_fs.get("detected"))
+    detected_fs = str(parsed.get("detected_fs") or "") if isinstance(parsed, dict) else ""
+    ok = proc.returncode == 0 and bool(parsed.get("ok")) and (bool(root_fs.get("detected")) or bool(detected_fs))
     if not ok:
         err_detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
         raise RuntimeError(f"plyfs inspect failed for {img_path.name}: {err_detail}")
     return {
         "ok": True,
-        "backend": str(root_fs.get("backend") or ""),
+        "backend": str(root_fs.get("backend") or detected_fs),
         "plugin": str(root_fs.get("plugin") or ""),
     }
 
