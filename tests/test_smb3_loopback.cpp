@@ -338,6 +338,48 @@ public:
         return st;
     }
 
+    uint32_t query_info(uint64_t fid, uint8_t info_type, uint8_t info_class, std::vector<uint8_t> *out) {
+        auto req = make_req(0x0010, 40);
+        wr16(req, 64, 41);
+        req[66] = info_type;
+        req[67] = info_class;
+        wr32(req, 68, 65536u);
+        wr64(req, 88, fid);
+        wr64(req, 96, fid);
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        if (st == 0 && out && rep.size() >= 72) {
+            uint16_t off = rd16(rep.data() + 66);
+            uint32_t len = rd32(rep.data() + 68);
+            if (off + len <= rep.size()) out->assign(rep.begin() + off, rep.begin() + off + len);
+        }
+        return st;
+    }
+
+    uint32_t query_dir_ex(uint64_t fid, uint8_t info_class, uint8_t flags, const std::string &pat, std::vector<uint8_t> *out) {
+        auto p16 = to_utf16le(pat);
+        auto req = make_req(0x000E, 32 + p16.size());
+        wr16(req, 64, 33);
+        req[66] = info_class;
+        req[67] = flags;
+        wr64(req, 72, fid);
+        wr64(req, 80, fid);
+        wr16(req, 88, 96);
+        wr16(req, 90, static_cast<uint16_t>(p16.size()));
+        wr32(req, 92, 65536u);
+        if (!p16.empty()) std::memcpy(req.data() + 96, p16.data(), p16.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        if (st == 0 && out && rep.size() >= 72) {
+            uint16_t off = rd16(rep.data() + 66);
+            uint32_t len = rd32(rep.data() + 68);
+            if (off + len <= rep.size()) out->assign(rep.begin() + off, rep.begin() + off + len);
+        }
+        return st;
+    }
+
     uint32_t query_dir(uint64_t fid, std::vector<uint8_t> *out) {
         auto req = make_req(0x000E, 32);
         wr16(req, 64, 33);
@@ -865,6 +907,72 @@ int main() {
         }
 
         fs::remove_all(tmp, ec);
+    }
+
+    // 6. Windows mrxsmb20 compatibility: QUERY_INFO classes (4/5/6/7/9/18/22/34/35/48/55/59 + FS 1/3/4/5/7),
+    //    O(1) QUERY_DIRECTORY exact/wildcard/FileNamesInformation, case-insensitive TREE_CONNECT,
+    //    and direct process_wire_frame() dispatch.
+    {
+        Smb3ServerOptions wopts;
+        wopts.bind_address = "127.0.0.1";
+        wopts.port = 0;
+        wopts.share_name = "plyfs";
+        wopts.read_only = true;
+        Smb3LoopbackServer wsrv(src, wopts);
+        CHECK(wsrv.start());
+
+        MiniSmb2Client wcli;
+        CHECK(wcli.connect_to("127.0.0.1", wsrv.port()));
+        // Case-insensitive share name
+        CHECK(wcli.handshake("\\\\127.0.0.1\\PLYFS", nullptr));
+
+        uint64_t qfid = 0;
+        CHECK(wcli.create_file("readme.txt", 1, &qfid) == 0);
+
+        std::vector<uint8_t> qi;
+        CHECK(wcli.query_info(qfid, 1, 4, &qi) == 0 && qi.size() == 40u);   // FileBasicInformation
+        CHECK(wcli.query_info(qfid, 1, 5, &qi) == 0 && qi.size() == 24u && rd64(qi.data() + 8) == 16u); // FileStandardInformation
+        CHECK(wcli.query_info(qfid, 1, 6, &qi) == 0 && qi.size() == 8u && rd64(qi.data()) == qfid);     // FileInternalInformation
+        CHECK(wcli.query_info(qfid, 1, 7, &qi) == 0 && qi.size() == 4u);   // FileEaInformation
+        CHECK(wcli.query_info(qfid, 1, 9, &qi) == 0 && qi.size() == 4u + 22u && rd32(qi.data()) == 22u);  // FileNameInformation ("\readme.txt")
+        CHECK(wcli.query_info(qfid, 1, 18, &qi) == 0 && qi.size() == 100u + 22u && rd64(qi.data() + 48) == 16u); // FileAllInformation
+        CHECK(wcli.query_info(qfid, 1, 22, &qi) == 0xC00000BBu);           // FileStreamInformation -> STATUS_NOT_SUPPORTED
+        CHECK(wcli.query_info(qfid, 1, 34, &qi) == 0 && qi.size() == 56u && rd64(qi.data() + 40) == 16u); // FileNetworkOpenInformation
+        CHECK(wcli.query_info(qfid, 1, 35, &qi) == 0 && qi.size() == 8u);  // FileAttributeTagInformation
+        CHECK(wcli.query_info(qfid, 1, 48, &qi) == 0 && qi.size() == 4u + 22u && rd32(qi.data()) == 22u); // FileNormalizedNameInformation
+        CHECK(wcli.query_info(qfid, 1, 55, &qi) == 0 && qi.size() == 72u && rd64(qi.data() + 48) == 16u); // FileStatInformation
+        CHECK(wcli.query_info(qfid, 1, 59, &qi) == 0 && qi.size() == 24u && rd64(qi.data()) == 0x504C5931ULL && rd64(qi.data() + 8) == qfid); // FileIdInformation
+
+        // Filesystem QUERY_INFO classes (info_type == 2)
+        CHECK(wcli.query_info(qfid, 2, 1, &qi) == 0 && qi.size() >= 18u && rd32(qi.data() + 8) == 0x504C5931u); // FileFsVolumeInformation
+        CHECK(wcli.query_info(qfid, 2, 3, &qi) == 0 && qi.size() == 24u);  // FileFsSizeInformation
+        CHECK(wcli.query_info(qfid, 2, 4, &qi) == 0 && qi.size() == 8u && rd32(qi.data()) == 7u); // FileFsDeviceInformation
+        CHECK(wcli.query_info(qfid, 2, 5, &qi) == 0 && qi.size() >= 12u);  // FileFsAttributeInformation
+        CHECK(wcli.query_info(qfid, 2, 7, &qi) == 0 && qi.size() == 32u);  // FileFsFullSizeInformation
+        CHECK(wcli.close_file(qfid) == 0);
+
+        // QUERY_DIRECTORY exact-name O(1) fast path + FileNamesInformation (12) + wildcard
+        uint64_t dfid = 0;
+        CHECK(wcli.create_file("", 1, &dfid) == 0);
+        std::vector<uint8_t> dbuf;
+        CHECK(wcli.query_dir_ex(dfid, 12, 0x01, "readme.txt", &dbuf) == 0 && dbuf.size() == 12u + 20u && rd32(dbuf.data() + 8) == 20u);
+        CHECK(wcli.query_dir_ex(dfid, 12, 0x00, "readme.txt", &dbuf) == 0x80000006u);
+        CHECK(wcli.query_dir_ex(dfid, 37, 0x01, "shard_0.*", &dbuf) == 0 && !dbuf.empty());
+        CHECK(wcli.close_file(dfid) == 0);
+
+        // Direct process_wire_frame() dispatch (SMB2 ECHO)
+        std::vector<uint8_t> echo_req(64 + 4, 0);
+        echo_req[0] = 0xFE; echo_req[1] = 'S'; echo_req[2] = 'M'; echo_req[3] = 'B';
+        wr16(echo_req, 4, 64);
+        wr16(echo_req, 12, 0x000Du);
+        wr16(echo_req, 64, 4);
+        std::vector<uint8_t> echo_rep(4, 0);
+        uint64_t wf_sid = 0;
+        uint32_t wf_tid = 0;
+        CHECK(wsrv.process_wire_frame(echo_req.data(), echo_req.size(), &echo_rep, &wf_sid, &wf_tid));
+        CHECK(echo_rep.size() == 4u + 68u && rd32(echo_rep.data() + 4u + 8u) == 0u);
+
+        wsrv.stop();
     }
 
     std::cout << "test_smb3_loopback: ALL " << g_checks.load() << " CHECKS PASSED\n";

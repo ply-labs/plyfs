@@ -42,6 +42,375 @@ namespace fs = std::filesystem;
 
 // ---- MS-SMB2 Protocol Constants ----
 constexpr uint8_t kSmb2Magic[4] = {0xFE, 'S', 'M', 'B'};
+constexpr uint8_t kSmb1Magic[4] = {0xFF, 'S', 'M', 'B'};
+constexpr uint32_t kStatusMoreProcessingRequired = 0xC0000016u;
+
+static bool smb3_trace_enabled() {
+    static const int enabled = (std::getenv("PLYFS_SMB3_TRACE") != nullptr &&
+                                std::getenv("PLYFS_SMB3_TRACE")[0] == '1') ? 1 : 0;
+    return enabled != 0;
+}
+
+static const uint8_t kSpnegoNegTokenInitNtlm[] = {
+    0x60, 0x1c,
+      0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+      0xa0, 0x12,
+        0x30, 0x10,
+          0xa0, 0x0e,
+            0x30, 0x0c,
+              0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a
+};
+
+static const uint8_t kSpnegoAcceptCompleted[] = {
+    0xa1, 0x07, 0x30, 0x05, 0xa0, 0x03, 0x0a, 0x01, 0x00
+};
+
+static void der_push_len(std::vector<uint8_t> &out, size_t len) {
+    if (len < 128) {
+        out.push_back(static_cast<uint8_t>(len));
+    } else if (len < 256) {
+        out.push_back(0x81);
+        out.push_back(static_cast<uint8_t>(len));
+    } else {
+        out.push_back(0x82);
+        out.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(len & 0xFFu));
+    }
+}
+
+static std::vector<uint8_t> der_wrap(uint8_t tag, const std::vector<uint8_t> &inner) {
+    std::vector<uint8_t> out;
+    out.reserve(inner.size() + 4);
+    out.push_back(tag);
+    der_push_len(out, inner.size());
+    out.insert(out.end(), inner.begin(), inner.end());
+    return out;
+}
+
+static uint32_t find_ntlm_message_type(const uint8_t *buf, size_t len) {
+    if (!buf || len < 12) return 0;
+    for (size_t i = 0; i + 12 <= len; ++i) {
+        if (std::memcmp(buf + i, "NTLMSSP\0", 8) == 0) {
+            return static_cast<uint32_t>(buf[i + 8]) |
+                   (static_cast<uint32_t>(buf[i + 9]) << 8) |
+                   (static_cast<uint32_t>(buf[i + 10]) << 16) |
+                   (static_cast<uint32_t>(buf[i + 11]) << 24);
+        }
+    }
+    return 0;
+}
+
+static std::vector<uint8_t> build_spnego_ntlm_challenge() {
+    const char *target = "PLYFS";
+    std::vector<uint8_t> target_utf16;
+    for (const char *c = target; *c; ++c) {
+        target_utf16.push_back(static_cast<uint8_t>(*c));
+        target_utf16.push_back(0x00);
+    }
+
+    std::vector<uint8_t> target_info;
+    auto push_av = [&](uint16_t id, const std::vector<uint8_t> &val) {
+        target_info.push_back(static_cast<uint8_t>(id & 0xFFu));
+        target_info.push_back(static_cast<uint8_t>((id >> 8) & 0xFFu));
+        target_info.push_back(static_cast<uint8_t>(val.size() & 0xFFu));
+        target_info.push_back(static_cast<uint8_t>((val.size() >> 8) & 0xFFu));
+        target_info.insert(target_info.end(), val.begin(), val.end());
+    };
+    push_av(0x0002, target_utf16);
+    push_av(0x0001, target_utf16);
+    push_av(0x0000, {});
+
+    std::vector<uint8_t> ntlm(56, 0);
+    std::memcpy(ntlm.data(), "NTLMSSP\0", 8);
+    ntlm[8] = 0x02;
+    const uint16_t tn_len = static_cast<uint16_t>(target_utf16.size());
+    const uint32_t tn_off = 56;
+    ntlm[12] = static_cast<uint8_t>(tn_len & 0xFFu);
+    ntlm[13] = static_cast<uint8_t>((tn_len >> 8) & 0xFFu);
+    ntlm[14] = ntlm[12];
+    ntlm[15] = ntlm[13];
+    ntlm[16] = static_cast<uint8_t>(tn_off & 0xFFu);
+    const uint32_t flags = 0x028A8205u;
+    ntlm[20] = static_cast<uint8_t>(flags & 0xFFu);
+    ntlm[21] = static_cast<uint8_t>((flags >> 8) & 0xFFu);
+    ntlm[22] = static_cast<uint8_t>((flags >> 16) & 0xFFu);
+    ntlm[23] = static_cast<uint8_t>((flags >> 24) & 0xFFu);
+    const uint8_t chal[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    std::memcpy(ntlm.data() + 24, chal, 8);
+    const uint16_t ti_len = static_cast<uint16_t>(target_info.size());
+    const uint32_t ti_off = tn_off + tn_len;
+    ntlm[40] = static_cast<uint8_t>(ti_len & 0xFFu);
+    ntlm[41] = static_cast<uint8_t>((ti_len >> 8) & 0xFFu);
+    ntlm[42] = ntlm[40];
+    ntlm[43] = ntlm[41];
+    ntlm[44] = static_cast<uint8_t>(ti_off & 0xFFu);
+    ntlm[45] = static_cast<uint8_t>((ti_off >> 8) & 0xFFu);
+    ntlm[48] = 10; ntlm[49] = 0; ntlm[50] = 0x65; ntlm[51] = 0x4A; ntlm[55] = 15;
+
+    ntlm.insert(ntlm.end(), target_utf16.begin(), target_utf16.end());
+    ntlm.insert(ntlm.end(), target_info.begin(), target_info.end());
+
+    std::vector<uint8_t> seq;
+    const uint8_t state_inc[] = {0xa0, 0x03, 0x0a, 0x01, 0x01};
+    const uint8_t supp_mech[] = {0xa1, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a};
+    seq.insert(seq.end(), state_inc, state_inc + sizeof(state_inc));
+    seq.insert(seq.end(), supp_mech, supp_mech + sizeof(supp_mech));
+    auto oct = der_wrap(0x04, ntlm);
+    auto tok = der_wrap(0xa2, oct);
+    seq.insert(seq.end(), tok.begin(), tok.end());
+    auto wrapped_seq = der_wrap(0x30, seq);
+    return der_wrap(0xa1, wrapped_seq);
+}
+
+// --- Minimal RFC-compliant MD4, MD5, SHA-256, HMAC & NTLMv2 SessionBaseKey for SMB 2.1 Signing ---
+inline uint32_t rotl32(uint32_t x, uint32_t n) { return (x << n) | (x >> (32u - n)); }
+inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+void md4_hash(const uint8_t *data, size_t len, uint8_t out[16]) {
+    uint32_t a = 0x67452301u, b = 0xefcdab89u, c = 0x98badcfeu, d = 0x10325476u;
+    std::vector<uint8_t> msg(data, data + len);
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) msg.push_back(0);
+    uint64_t bit_len = static_cast<uint64_t>(len) * 8u;
+    for (int i = 0; i < 8; ++i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+    for (size_t off = 0; off < msg.size(); off += 64u) {
+        uint32_t X[16];
+        for (int i = 0; i < 16; ++i) {
+            size_t j = off + i * 4u;
+            X[i] = uint32_t(msg[j]) | (uint32_t(msg[j+1]) << 8) | (uint32_t(msg[j+2]) << 16) | (uint32_t(msg[j+3]) << 24);
+        }
+        uint32_t A = a, B = b, C = c, D = d;
+        auto F = [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (~x & z); };
+        auto G = [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (x & z) | (y & z); };
+        auto H = [](uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; };
+        const uint32_t s1[4] = {3, 7, 11, 19};
+        for (int i = 0; i < 16; i += 4) {
+            A = rotl32(A + F(B,C,D) + X[i+0], s1[0]);
+            D = rotl32(D + F(A,B,C) + X[i+1], s1[1]);
+            C = rotl32(C + F(D,A,B) + X[i+2], s1[2]);
+            B = rotl32(B + F(C,D,A) + X[i+3], s1[3]);
+        }
+        const uint32_t s2[4] = {3, 5, 9, 13};
+        for (int i = 0; i < 4; ++i) {
+            A = rotl32(A + G(B,C,D) + X[i+0]  + 0x5a827999u, s2[0]);
+            D = rotl32(D + G(A,B,C) + X[i+4]  + 0x5a827999u, s2[1]);
+            C = rotl32(C + G(D,A,B) + X[i+8]  + 0x5a827999u, s2[2]);
+            B = rotl32(B + G(C,D,A) + X[i+12] + 0x5a827999u, s2[3]);
+        }
+        const uint32_t s3[4] = {3, 9, 11, 15};
+        const int idx3[4] = {0, 2, 1, 3};
+        for (int k = 0; k < 4; ++k) {
+            int i = idx3[k];
+            A = rotl32(A + H(B,C,D) + X[i+0]  + 0x6ed9eba1u, s3[0]);
+            D = rotl32(D + H(A,B,C) + X[i+8]  + 0x6ed9eba1u, s3[1]);
+            C = rotl32(C + H(D,A,B) + X[i+4]  + 0x6ed9eba1u, s3[2]);
+            B = rotl32(B + H(C,D,A) + X[i+12] + 0x6ed9eba1u, s3[3]);
+        }
+        a += A; b += B; c += C; d += D;
+    }
+    uint32_t st[4] = {a, b, c, d};
+    for (int i = 0; i < 4; ++i) {
+        out[i*4+0] = uint8_t(st[i] & 0xFFu);
+        out[i*4+1] = uint8_t((st[i] >> 8) & 0xFFu);
+        out[i*4+2] = uint8_t((st[i] >> 16) & 0xFFu);
+        out[i*4+3] = uint8_t((st[i] >> 24) & 0xFFu);
+    }
+}
+
+void md5_hash(const uint8_t *data, size_t len, uint8_t out[16]) {
+    static const uint32_t K[64] = {
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u
+    };
+    static const uint32_t S[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+    uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu, d0 = 0x10325476u;
+    std::vector<uint8_t> msg(data, data + len);
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) msg.push_back(0);
+    uint64_t bit_len = static_cast<uint64_t>(len) * 8u;
+    for (int i = 0; i < 8; ++i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+    for (size_t off = 0; off < msg.size(); off += 64u) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; ++i) {
+            size_t j = off + i * 4u;
+            M[i] = uint32_t(msg[j]) | (uint32_t(msg[j+1]) << 8) | (uint32_t(msg[j+2]) << 16) | (uint32_t(msg[j+3]) << 24);
+        }
+        uint32_t A = a0, B = b0, C = c0, D = d0;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            uint32_t F, g;
+            if (i < 16u) { F = (B & C) | ((~B) & D); g = i; }
+            else if (i < 32u) { F = (D & B) | ((~D) & C); g = (5u * i + 1u) % 16u; }
+            else if (i < 48u) { F = B ^ C ^ D; g = (3u * i + 5u) % 16u; }
+            else { F = C ^ (B | (~D)); g = (7u * i) % 16u; }
+            F = F + A + K[i] + M[g];
+            A = D; D = C; C = B; B = B + rotl32(F, S[i]);
+        }
+        a0 += A; b0 += B; c0 += C; d0 += D;
+    }
+    uint32_t st[4] = {a0, b0, c0, d0};
+    for (int i = 0; i < 4; ++i) {
+        out[i*4+0] = uint8_t(st[i] & 0xFFu);
+        out[i*4+1] = uint8_t((st[i] >> 8) & 0xFFu);
+        out[i*4+2] = uint8_t((st[i] >> 16) & 0xFFu);
+        out[i*4+3] = uint8_t((st[i] >> 24) & 0xFFu);
+    }
+}
+
+void hmac_md5(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[16]) {
+    uint8_t k[64]; std::memset(k, 0, 64);
+    if (key_len > 64u) md5_hash(key, key_len, k);
+    else std::memcpy(k, key, key_len);
+    std::vector<uint8_t> inner(64u + data_len);
+    for (int i = 0; i < 64; ++i) inner[i] = k[i] ^ 0x36u;
+    if (data_len > 0) std::memcpy(inner.data() + 64u, data, data_len);
+    uint8_t ihash[16];
+    md5_hash(inner.data(), inner.size(), ihash);
+    uint8_t outer[64 + 16];
+    for (int i = 0; i < 64; ++i) outer[i] = k[i] ^ 0x5cu;
+    std::memcpy(outer + 64, ihash, 16);
+    md5_hash(outer, sizeof(outer), out);
+}
+
+void sha256_hash(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffa,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t H[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    std::vector<uint8_t> msg(data, data + len);
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) msg.push_back(0);
+    uint64_t bit_len = static_cast<uint64_t>(len) * 8u;
+    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+    for (size_t off = 0; off < msg.size(); off += 64u) {
+        uint32_t W[64];
+        for (int i = 0; i < 16; ++i) {
+            size_t j = off + i * 4u;
+            W[i] = (uint32_t(msg[j]) << 24) | (uint32_t(msg[j+1]) << 16) | (uint32_t(msg[j+2]) << 8) | uint32_t(msg[j+3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr32(W[i-15], 7) ^ rotr32(W[i-15], 18) ^ (W[i-15] >> 3);
+            uint32_t s1 = rotr32(W[i-2], 17) ^ rotr32(W[i-2], 19) ^ (W[i-2] >> 10);
+            W[i] = W[i-16] + s0 + W[i-7] + s1;
+        }
+        uint32_t a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + W[i];
+            uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
+    }
+    for (int i = 0; i < 8; ++i) {
+        out[i*4+0] = uint8_t((H[i] >> 24) & 0xFFu);
+        out[i*4+1] = uint8_t((H[i] >> 16) & 0xFFu);
+        out[i*4+2] = uint8_t((H[i] >> 8) & 0xFFu);
+        out[i*4+3] = uint8_t(H[i] & 0xFFu);
+    }
+}
+
+void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[32]) {
+    uint8_t k[64]; std::memset(k, 0, 64);
+    if (key_len > 64u) sha256_hash(key, key_len, k);
+    else std::memcpy(k, key, key_len);
+    std::vector<uint8_t> inner(64u + data_len);
+    for (int i = 0; i < 64; ++i) inner[i] = k[i] ^ 0x36u;
+    if (data_len > 0) std::memcpy(inner.data() + 64u, data, data_len);
+    uint8_t ihash[32];
+    sha256_hash(inner.data(), inner.size(), ihash);
+    uint8_t outer[64 + 32];
+    for (int i = 0; i < 64; ++i) outer[i] = k[i] ^ 0x5cu;
+    std::memcpy(outer + 64, ihash, 32);
+    sha256_hash(outer, sizeof(outer), out);
+}
+
+std::mutex g_smb2_sk_mu;
+std::unordered_map<uint64_t, std::array<uint8_t, 16>> g_smb2_session_keys;
+std::unordered_map<uint64_t, size_t> g_dir_enum_idx;
+std::unordered_map<uint64_t, std::vector<Smb3EntryMeta>> g_dir_enum_cache;
+
+bool derive_ntlmv2_session_key_from_secbuf(const uint8_t *sec, size_t sec_len,
+                                           const std::string &password,
+                                           std::array<uint8_t, 16> *key_out) {
+    // Locate "NTLMSSP\0" Type 3 message inside SPNEGO blob
+    const uint8_t *ntlm = nullptr;
+    size_t nlen = 0;
+    for (size_t i = 0; i + 64u <= sec_len; ++i) {
+        if (std::memcmp(sec + i, "NTLMSSP\0", 8) == 0 && sec[i + 8] == 0x03) {
+            ntlm = sec + i;
+            nlen = sec_len - i;
+            break;
+        }
+    }
+    if (!ntlm || nlen < 64u) return false;
+    auto u16 = [&](size_t o) -> uint16_t { return uint16_t(ntlm[o]) | (uint16_t(ntlm[o+1]) << 8); };
+    auto u32 = [&](size_t o) -> uint32_t {
+        return uint32_t(ntlm[o]) | (uint32_t(ntlm[o+1]) << 8) | (uint32_t(ntlm[o+2]) << 16) | (uint32_t(ntlm[o+3]) << 24);
+    };
+    uint16_t nt_resp_len = u16(20); uint32_t nt_resp_off = u32(24);
+    uint16_t dom_len     = u16(28); uint32_t dom_off     = u32(32);
+    uint16_t usr_len     = u16(36); uint32_t usr_off     = u32(40);
+    uint16_t enc_sk_len  = u16(52); uint32_t t3_flags    = u32(60);
+    if (smb3_trace_enabled()) {
+        std::string u_ascii, d_ascii;
+        for (size_t i = 0; i + 1u < usr_len && size_t(usr_off)+i+1u < nlen; i += 2u) u_ascii.push_back(char(ntlm[usr_off+i]));
+        for (size_t i = 0; i + 1u < dom_len && size_t(dom_off)+i+1u < nlen; i += 2u) d_ascii.push_back(char(ntlm[dom_off+i]));
+        std::fprintf(stderr, "[smb3] NTLM3 user='%s' dom='%s' nt_len=%u enc_sk=%u flags=0x%08x\n",
+                     u_ascii.c_str(), d_ascii.c_str(), nt_resp_len, enc_sk_len, t3_flags);
+        std::fflush(stderr);
+    }
+    if (nt_resp_len < 16u || size_t(nt_resp_off) + nt_resp_len > nlen) return false;
+    if (size_t(dom_off) + dom_len > nlen || size_t(usr_off) + usr_len > nlen) return false;
+
+    std::vector<uint8_t> pass16;
+    pass16.reserve(password.size() * 2u);
+    for (unsigned char ch : password) { pass16.push_back(ch); pass16.push_back(0); }
+    uint8_t nt_hash[16];
+    md4_hash(pass16.data(), pass16.size(), nt_hash);
+
+    std::vector<uint8_t> user_dom;
+    user_dom.reserve(usr_len + dom_len);
+    for (size_t i = 0; i + 1u < usr_len; i += 2u) {
+        uint8_t lo = ntlm[usr_off + i];
+        uint8_t hi = ntlm[usr_off + i + 1u];
+        if (hi == 0 && lo >= 'a' && lo <= 'z') lo = uint8_t(lo - 'a' + 'A');
+        user_dom.push_back(lo);
+        user_dom.push_back(hi);
+    }
+    if (dom_len > 0) {
+        user_dom.insert(user_dom.end(), ntlm + dom_off, ntlm + dom_off + dom_len);
+    }
+    uint8_t resp_key_nt[16];
+    hmac_md5(nt_hash, 16, user_dom.data(), user_dom.size(), resp_key_nt);
+
+    uint8_t session_base_key[16];
+    hmac_md5(resp_key_nt, 16, ntlm + nt_resp_off, 16, session_base_key);
+    std::memcpy(key_out->data(), session_base_key, 16);
+    return true;
+}
+
 constexpr size_t kSmb2HeaderSize = 64;
 
 constexpr uint16_t kCmdNegotiate = 0x0000;
@@ -1360,7 +1729,7 @@ void Smb3LoopbackServer::handle_client(int64_t client_sock) {
         uint32_t frame_len = (static_cast<uint32_t>(nb_hdr[1]) << 16) |
                              (static_cast<uint32_t>(nb_hdr[2]) << 8) |
                              static_cast<uint32_t>(nb_hdr[3]);
-        if (frame_len < kSmb2HeaderSize || frame_len > 16u * 1024u * 1024u) break;
+        if (frame_len < 32u || frame_len > 16u * 1024u * 1024u) break;
 
         req_buf.resize(frame_len);
         if (!recv_all(client_sock, req_buf.data(), frame_len)) break;
@@ -1660,13 +2029,55 @@ uint32_t Smb3LoopbackServer::cow_duplicate_extents(const std::string &src_path,
     return st;
 }
 
+bool Smb3LoopbackServer::process_wire_frame(const uint8_t *req_data,
+                                            size_t req_len,
+                                            std::vector<uint8_t> *reply,
+                                            uint64_t *conn_session_id,
+                                            uint32_t *conn_tree_id) {
+    return dispatch_smb2_frame(req_data, req_len, reply, conn_session_id, conn_tree_id, nullptr);
+}
+
 bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
                                              size_t req_len,
                                              std::vector<uint8_t> *reply,
                                              uint64_t *conn_session_id,
                                              uint32_t *conn_tree_id,
                                              ZeroCopyReadSpan *zc_out) {
-    if (!req_data || req_len < kSmb2HeaderSize || std::memcmp(req_data, kSmb2Magic, 4) != 0) {
+    if (!req_data) return false;
+    if (req_len >= 32u && std::memcmp(req_data, kSmb1Magic, 4) == 0 && req_data[4] == 0x72) {
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] SMB1 NEGOTIATE -> upgrading to SMB2 0x02FF\n");
+            std::fflush(stderr);
+        }
+        std::vector<uint8_t> sub_reply;
+        init_smb2_reply_header(sub_reply, kCmdNegotiate, kStatusSuccess, 0, 0, 0, 1, false);
+        wr16(sub_reply, 6, 0); // CreditCharge = 0 for SMB1->SMB2 wildcard upgrade
+        size_t base = sub_reply.size();
+        sub_reply.resize(base + 64, 0);
+        wr16(sub_reply, base + 0, 65);
+        wr16(sub_reply, base + 2, 0x0001);
+        wr16(sub_reply, base + 4, 0x02FF);
+        std::memcpy(sub_reply.data() + base + 8, server_guid_, 16);
+        wr32(sub_reply, base + 24, 0); // Capabilities = 0 for 0x02FF wildcard
+        wr32(sub_reply, base + 28, 65536u);
+        wr32(sub_reply, base + 32, 65536u);
+        wr32(sub_reply, base + 36, 65536u);
+        uint64_t now_ft = unix_to_filetime(static_cast<uint64_t>(std::time(nullptr)));
+        wr64(sub_reply, base + 40, now_ft);
+        wr64(sub_reply, base + 48, now_ft);
+        wr16(sub_reply, base + 56, static_cast<uint16_t>(kSmb2HeaderSize + 64));
+        wr16(sub_reply, base + 58, static_cast<uint16_t>(sizeof(kSpnegoNegTokenInitNtlm)));
+        sub_reply.insert(sub_reply.end(), kSpnegoNegTokenInitNtlm,
+                         kSpnegoNegTokenInitNtlm + sizeof(kSpnegoNegTokenInitNtlm));
+        reply->insert(reply->end(), sub_reply.begin(), sub_reply.end());
+        return true;
+    }
+    if (req_len < kSmb2HeaderSize || std::memcmp(req_data, kSmb2Magic, 4) != 0) {
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] non-SMB2 frame len=%zu magic=%02x %02x %02x %02x\n",
+                         req_len, req_data[0], req_data[1], req_data[2], req_data[3]);
+            std::fflush(stderr);
+        }
         return false;
     }
 
@@ -1702,6 +2113,45 @@ bool Smb3LoopbackServer::dispatch_smb2_frame(const uint8_t *req_data,
             if (pad > 0) reply->resize(reply->size() + pad, 0);
             uint32_t reply_next = static_cast<uint32_t>(reply->size() - sub_start);
             wr32(*reply, sub_start + 20, reply_next);
+        }
+
+        // SMB 2.1 HMAC-SHA256 signing when client signed the request
+        {
+            uint32_t req_flags = rd32(pdu + 16);
+            uint64_t rep_sid = rd64(reply->data() + sub_start + 40);
+            bool need_sign = ((req_flags & 0x00000008u) != 0);
+            if (need_sign && rep_sid != 0 && reply->size() - sub_start >= kSmb2HeaderSize) {
+                std::array<uint8_t, 16> sk{};
+                bool has_sk = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_smb2_sk_mu);
+                    auto sit = g_smb2_session_keys.find(rep_sid);
+                    if (sit != g_smb2_session_keys.end()) { sk = sit->second; has_sk = true; }
+                }
+                if (has_sk) {
+                    if (smb3_trace_enabled()) {
+                        std::vector<uint8_t> req_copy(pdu, pdu + pdu_len);
+                        std::memset(req_copy.data() + 48, 0, 16);
+                        uint8_t req_mac[32];
+                        hmac_sha256(sk.data(), 16, req_copy.data(), req_copy.size(), req_mac);
+                        bool match = (std::memcmp(req_mac, pdu + 48, 16) == 0);
+                        std::fprintf(stderr, "[smb3] SIGN_CHECK cmd=0x%04x req_flags=0x%x req_sig_match=%d calc=%02x%02x%02x%02x wire=%02x%02x%02x%02x\n",
+                                     rd16(pdu + 12), req_flags, match ? 1 : 0,
+                                     req_mac[0], req_mac[1], req_mac[2], req_mac[3],
+                                     pdu[48], pdu[49], pdu[50], pdu[51]);
+                        std::fflush(stderr);
+                    }
+                    uint32_t rflags = rd32(reply->data() + sub_start + 16) | 0x00000008u;
+                    wr32(*reply, sub_start + 16, rflags);
+                    std::memset(reply->data() + sub_start + 48, 0, 16);
+                    uint8_t mac[32];
+                    hmac_sha256(sk.data(), 16, reply->data() + sub_start, reply->size() - sub_start, mac);
+                    std::memcpy(reply->data() + sub_start + 48, mac, 16);
+                }
+            }
+        }
+
+        if (next_cmd != 0) {
             off += pdu_len;
             ++pdu_count;
         } else {
@@ -1760,6 +2210,11 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         return fail(cstate->last_status);
     }
 
+    if (smb3_trace_enabled() && cmd != kCmdNegotiate && cmd != kCmdSessionSetup) {
+        std::fprintf(stderr, "[smb3] CMD=0x%04x msg=%llu sid=0x%llx tid=0x%x\n",
+                     cmd, (unsigned long long)msg_id, (unsigned long long)req_session_id, req_tree_id);
+        std::fflush(stderr);
+    }
     switch (cmd) {
     case kCmdNegotiate: {
         uint16_t chosen = 0x0302;
@@ -1768,17 +2223,23 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             uint16_t best = 0;
             for (uint16_t i = 0; i < dcount && static_cast<size_t>(36) + static_cast<size_t>(i + 1) * 2u <= body_len; ++i) {
                 uint16_t d = rd16(body + 36 + i * 2);
-                if (d == 0x0311 || d == 0x0302 || d == 0x0300 || d == 0x0210 || d == 0x0202) {
+                if ((d == 0x0311 || d == 0x0302 || d == 0x0300 || d == 0x0210 || d == 0x0202) &&
+                    d <= opts_.max_dialect) {
                     if (d > best) best = d;
                 }
             }
             if (best != 0) chosen = best;
         }
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] NEGOTIATE -> chosen=0x%04x msg=%llu\n", chosen, (unsigned long long)msg_id);
+            std::fflush(stderr);
+        }
         uint32_t caps = kCapLargeMtu;
         if (opts_.enable_leases) {
-            caps |= kCapLeasing | kCapDirectoryLeasing;
+            caps |= kCapLeasing;
+            if (chosen >= 0x0300) caps |= kCapDirectoryLeasing;
         }
-        if (opts_.multichannel_count > 1) {
+        if (opts_.multichannel_count > 1 && chosen >= 0x0300) {
             caps |= kCapMultiChannel;
         }
         cstate->last_status = kStatusSuccess;
@@ -1793,10 +2254,13 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         wr32(*reply, base + 28, opts_.max_io_bytes);
         wr32(*reply, base + 32, opts_.max_io_bytes);
         wr32(*reply, base + 36, opts_.max_io_bytes);
-        wr64(*reply, base + 40, unix_to_filetime(0));
-        wr64(*reply, base + 48, unix_to_filetime(0));
+        uint64_t now_ft = unix_to_filetime(static_cast<uint64_t>(std::time(nullptr)));
+        wr64(*reply, base + 40, now_ft);
+        wr64(*reply, base + 48, now_ft);
         wr16(*reply, base + 56, static_cast<uint16_t>(kSmb2HeaderSize + 64));
-        wr16(*reply, base + 58, 0);
+        wr16(*reply, base + 58, static_cast<uint16_t>(sizeof(kSpnegoNegTokenInitNtlm)));
+        reply->insert(reply->end(), kSpnegoNegTokenInitNtlm,
+                      kSpnegoNegTokenInitNtlm + sizeof(kSpnegoNegTokenInitNtlm));
         return true;
     }
 
@@ -1808,12 +2272,65 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         }
         *conn_session_id = sid;
         cstate->session_id = sid;
+
+        uint32_t ntlm_type = 0;
+        if (body_len >= 16) {
+            uint16_t sec_off = rd16(body + 12);
+            uint16_t sec_len = rd16(body + 14);
+            if (sec_off >= kSmb2HeaderSize && static_cast<size_t>(sec_off) + sec_len <= pdu_len) {
+                ntlm_type = find_ntlm_message_type(pdu + sec_off, sec_len);
+            }
+        }
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] SESSION_SETUP sid=0x%llx ntlm_type=%u msg=%llu\n",
+                         (unsigned long long)sid, ntlm_type, (unsigned long long)msg_id);
+            std::fflush(stderr);
+        }
+
+        if (ntlm_type == 1) {
+            auto resp_blob = build_spnego_ntlm_challenge();
+            cstate->last_status = kStatusMoreProcessingRequired;
+            init_smb2_reply_header(*reply, cmd, kStatusMoreProcessingRequired, msg_id, 0, sid, credit_grant, is_related);
+            push16(*reply, 9);
+            push16(*reply, 0x0000);
+            push16(*reply, static_cast<uint16_t>(kSmb2HeaderSize + 8));
+            push16(*reply, static_cast<uint16_t>(resp_blob.size()));
+            reply->insert(reply->end(), resp_blob.begin(), resp_blob.end());
+            return true;
+        }
+
         cstate->last_status = kStatusSuccess;
         init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, 0, sid, credit_grant, is_related);
         push16(*reply, 9);
-        push16(*reply, 0x0001);
-        push16(*reply, static_cast<uint16_t>(kSmb2HeaderSize + 8));
-        push16(*reply, 0);
+        if (ntlm_type == 3) {
+            if (body_len >= 16) {
+                uint16_t sec_off = rd16(body + 12);
+                uint16_t sec_len = rd16(body + 14);
+                if (sec_off >= kSmb2HeaderSize && static_cast<size_t>(sec_off) + sec_len <= pdu_len) {
+                    const char *pw_env = std::getenv("PLYFS_SMB3_PASSWORD");
+                    std::string pw = (pw_env && *pw_env) ? std::string(pw_env) : std::string("plyfs");
+                    std::array<uint8_t, 16> sk{};
+                    if (derive_ntlmv2_session_key_from_secbuf(pdu + sec_off, sec_len, pw, &sk)) {
+                        std::lock_guard<std::mutex> lk(g_smb2_sk_mu);
+                        g_smb2_session_keys[sid] = sk;
+                        if (smb3_trace_enabled()) {
+                            std::fprintf(stderr, "[smb3] NTLMv2 SessionBaseKey derived for sid=0x%llx (%02x%02x%02x%02x...)\n",
+                                         (unsigned long long)sid, sk[0], sk[1], sk[2], sk[3]);
+                            std::fflush(stderr);
+                        }
+                    }
+                }
+            }
+            push16(*reply, 0x0000);
+            push16(*reply, static_cast<uint16_t>(kSmb2HeaderSize + 8));
+            push16(*reply, static_cast<uint16_t>(sizeof(kSpnegoAcceptCompleted)));
+            reply->insert(reply->end(), kSpnegoAcceptCompleted,
+                          kSpnegoAcceptCompleted + sizeof(kSpnegoAcceptCompleted));
+        } else {
+            push16(*reply, 0x0001);
+            push16(*reply, static_cast<uint16_t>(kSmb2HeaderSize + 8));
+            push16(*reply, 0);
+        }
         return true;
     }
 
@@ -1836,7 +2353,19 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         std::string unc = utf16le_to_utf8(pdu + path_off, path_len);
         size_t last_sep = unc.find_last_of("\\/");
         std::string share = (last_sep == std::string::npos) ? unc : unc.substr(last_sep + 1);
-        if (share != opts_.share_name && share != "IPC$") {
+        auto eq_icase = [](const std::string &a, const std::string &b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) return false;
+            }
+            return true;
+        };
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] TREE_CONNECT unc='%s' share='%s'\n", unc.c_str(), share.c_str());
+            std::fflush(stderr);
+        }
+        if (!eq_icase(share, opts_.share_name) && !eq_icase(share, "IPC$")) {
             return fail(kStatusBadNetworkName);
         }
         uint32_t tid = 0;
@@ -1977,6 +2506,8 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (it == handles_.end()) return fail(kStatusFileClosed);
             if (it->second.delete_on_close) del_path = it->second.rel_path;
             handles_.erase(it);
+            g_dir_enum_idx.erase(fid);
+            g_dir_enum_cache.erase(fid);
         }
         if (!del_path.empty()) {
             cow_delete_entry(del_path);
@@ -2114,6 +2645,37 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
     case kCmdIoctl: {
         if (body_len < 56) return fail(kStatusInvalidParameter);
         uint32_t ctl_code = rd32(body + 4);
+        if (smb3_trace_enabled()) {
+            std::fprintf(stderr, "[smb3] IOCTL ctl=0x%08x\n", ctl_code);
+            std::fflush(stderr);
+        }
+        if (ctl_code == 0x00060194u) { // FSCTL_DFS_GET_REFERRALS
+            return fail(0xC000019Cu); // STATUS_FS_DRIVER_REQUIRED
+        }
+        if (ctl_code == 0x00140204u) { // FSCTL_VALIDATE_NEGOTIATE_INFO
+            uint32_t caps = kCapLargeMtu;
+            if (opts_.enable_leases) caps |= kCapLeasing;
+            std::vector<uint8_t> vni(24, 0);
+            wr32(vni, 0, caps);
+            std::memcpy(vni.data() + 4, server_guid_, 16);
+            wr16(vni, 20, 0x0001); // SecurityMode matching NEGOTIATE
+            wr16(vni, 22, 0x0210); // Dialect matching NEGOTIATE
+            cstate->last_status = kStatusSuccess;
+            init_smb2_reply_header(*reply, cmd, kStatusSuccess, msg_id, req_tree_id, req_session_id,
+                                   credit_grant, is_related);
+            size_t base = reply->size();
+            reply->resize(base + 48u + vni.size(), 0);
+            wr16(*reply, base + 0, 49);
+            wr32(*reply, base + 4, ctl_code);
+            wr64(*reply, base + 8, rd64(body + 8));
+            wr64(*reply, base + 16, rd64(body + 16));
+            wr32(*reply, base + 24, 0);
+            wr32(*reply, base + 28, 0);
+            wr32(*reply, base + 32, static_cast<uint32_t>(kSmb2HeaderSize + 48u));
+            wr32(*reply, base + 36, static_cast<uint32_t>(vni.size()));
+            std::memcpy(reply->data() + base + 48u, vni.data(), vni.size());
+            return true;
+        }
         uint64_t fid = resolve_fid(rd64(body + 8));
         uint32_t in_off = rd32(body + 24);
         uint32_t in_len = rd32(body + 28);
@@ -2249,47 +2811,158 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
 
     case kCmdQueryDirectory: {
         if (body_len < 32) return fail(kStatusInvalidParameter);
+        uint8_t qd_class = body[2];
         uint8_t flags = body[3];
         uint64_t fid = resolve_fid(rd64(body + 8));
+        uint16_t pat_off = rd16(body + 24);
+        uint16_t pat_len = rd16(body + 26);
+        uint32_t max_out = rd32(body + 28);
+        if (max_out == 0) max_out = 65536u;
+        std::string pattern = "*";
+        if (pat_len > 0 && pat_off >= kSmb2HeaderSize && static_cast<size_t>(pat_off) + pat_len <= pdu_len) {
+            pattern = utf16le_to_utf8(pdu + pat_off, pat_len);
+        }
         std::string rel;
-        bool done = false;
+        size_t start_idx = 0;
+        bool need_build_cache = false;
+        std::vector<Smb3EntryMeta> entries;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
             if (it == handles_.end()) return fail(kStatusFileClosed);
-            if ((flags & 0x01u) != 0) it->second.enum_done = false;
-            done = it->second.enum_done;
+            if ((flags & 0x01u) != 0 || (flags & 0x10u) != 0) {
+                it->second.enum_done = false;
+                g_dir_enum_idx[fid] = 0;
+                g_dir_enum_cache.erase(fid);
+            }
+            if (it->second.enum_done) return fail(kStatusNoMoreFiles);
             rel = it->second.rel_path;
-            it->second.enum_done = true;
+            start_idx = g_dir_enum_idx[fid];
+            auto cit = g_dir_enum_cache.find(fid);
+            if (cit != g_dir_enum_cache.end()) {
+                entries = cit->second;
+            } else {
+                need_build_cache = true;
+            }
         }
-        if (done) return fail(kStatusNoMoreFiles);
 
-        std::vector<Smb3EntryMeta> entries;
-        merged_list_dir(rel, &entries);
-        if (entries.empty()) return fail(kStatusNoMoreFiles);
+        if (need_build_cache) {
+            bool has_wildcard = (pattern.empty() ||
+                                 pattern.find('*') != std::string::npos ||
+                                 pattern.find('?') != std::string::npos);
+            if (!has_wildcard) {
+                // O(1) exact-name stat fast path (avoids scanning entire directory on every file open!)
+                std::string child = rel.empty() ? pattern : (rel + "/" + pattern);
+                Smb3EntryMeta m{};
+                if (merged_stat(child, &m)) {
+                    if (m.name.empty()) m.name = pattern;
+                    entries.push_back(std::move(m));
+                }
+            } else {
+                std::vector<Smb3EntryMeta> all_entries;
+                merged_list_dir(rel, &all_entries);
+                auto wildcard_match = [](const std::string &pat, const std::string &str) -> bool {
+                    if (pat.empty() || pat == "*" || pat == "*.*") return true;
+                    size_t pi = 0, si = 0, star = std::string::npos, match_si = 0;
+                    while (si < str.size()) {
+                        if (pi < pat.size() && (pat[pi] == '?' ||
+                            std::tolower(static_cast<unsigned char>(pat[pi])) == std::tolower(static_cast<unsigned char>(str[si])))) {
+                            ++pi; ++si;
+                        } else if (pi < pat.size() && pat[pi] == '*') {
+                            star = pi++; match_si = si;
+                        } else if (star != std::string::npos) {
+                            pi = star + 1; si = ++match_si;
+                        } else {
+                            return false;
+                        }
+                    }
+                    while (pi < pat.size() && pat[pi] == '*') ++pi;
+                    return pi == pat.size();
+                };
+                for (const auto &e : all_entries) {
+                    if (wildcard_match(pattern, e.name)) {
+                        entries.push_back(e);
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(state_mu_);
+            if (handles_.find(fid) != handles_.end()) {
+                g_dir_enum_cache[fid] = entries;
+            }
+        }
+        if (start_idx >= entries.size()) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            auto it = handles_.find(fid);
+            if (it != handles_.end()) it->second.enum_done = true;
+            return fail(kStatusNoMoreFiles);
+        }
+
+        size_t name_off_in_rec = 104u;
+        if (qd_class == 1) name_off_in_rec = 64u;       // FileDirectoryInformation
+        else if (qd_class == 2) name_off_in_rec = 68u;  // FileFullDirectoryInformation
+        else if (qd_class == 3) name_off_in_rec = 94u;  // FileBothDirectoryInformation
+        else if (qd_class == 12) name_off_in_rec = 12u; // FileNamesInformation
+        else if (qd_class == 38) name_off_in_rec = 80u; // FileIdFullDirectoryInformation
+        else name_off_in_rec = 104u;                    // FileIdBothDirectoryInformation (37)
 
         std::vector<uint8_t> dir_buf;
-        for (size_t i = 0; i < entries.size(); ++i) {
+        size_t next_idx = start_idx;
+        size_t prev_rec_start = 0;
+        size_t prev_raw_end = 0;
+        bool has_prev = false;
+        const bool single_entry = ((flags & 0x02u) != 0);
+
+        for (size_t i = start_idx; i < entries.size(); ++i) {
             const auto &e = entries[i];
             std::vector<uint8_t> name16 = utf8_to_utf16le(e.name);
-            size_t rec_start = dir_buf.size();
-            size_t raw_size = 104 + name16.size();
+            size_t raw_size = name_off_in_rec + name16.size();
             size_t aligned_size = (raw_size + 7u) & ~size_t(7u);
-            bool is_last = (i + 1 == entries.size());
-            dir_buf.resize(rec_start + (is_last ? raw_size : aligned_size), 0);
 
-            wr32(dir_buf, rec_start + 0, is_last ? 0u : static_cast<uint32_t>(aligned_size));
-            uint64_t ft = unix_to_filetime(e.mtime_unix_sec);
-            wr64(dir_buf, rec_start + 8, ft);
-            wr64(dir_buf, rec_start + 16, ft);
-            wr64(dir_buf, rec_start + 24, ft);
-            wr64(dir_buf, rec_start + 32, ft);
-            wr64(dir_buf, rec_start + 40, e.size);
-            wr64(dir_buf, rec_start + 48, (e.size + 4095ULL) & ~4095ULL);
-            wr32(dir_buf, rec_start + 56, e.is_dir ? kAttrDirectory : kAttrNormal);
-            wr32(dir_buf, rec_start + 60, static_cast<uint32_t>(name16.size()));
+            size_t rec_start = dir_buf.size();
+            if (rec_start + raw_size > max_out) {
+                if (!has_prev) {
+                    return fail(0x80000005u); // STATUS_BUFFER_OVERFLOW
+                }
+                break;
+            }
+            if (has_prev) {
+                // Link previous entry to this one
+                wr32(dir_buf, prev_rec_start + 0, static_cast<uint32_t>(rec_start - prev_rec_start));
+            }
+            dir_buf.resize(rec_start + aligned_size, 0);
+            wr32(dir_buf, rec_start + 0, 0u);
+            if (qd_class == 12) {
+                wr32(dir_buf, rec_start + 8, static_cast<uint32_t>(name16.size()));
+            } else {
+                uint64_t ft = unix_to_filetime(e.mtime_unix_sec);
+                wr64(dir_buf, rec_start + 8, ft);
+                wr64(dir_buf, rec_start + 16, ft);
+                wr64(dir_buf, rec_start + 24, ft);
+                wr64(dir_buf, rec_start + 32, ft);
+                wr64(dir_buf, rec_start + 40, e.size);
+                wr64(dir_buf, rec_start + 48, (e.size + 4095ULL) & ~4095ULL);
+                wr32(dir_buf, rec_start + 56, e.is_dir ? kAttrDirectory : kAttrNormal);
+                wr32(dir_buf, rec_start + 60, static_cast<uint32_t>(name16.size()));
+            }
             if (!name16.empty()) {
-                std::memcpy(dir_buf.data() + rec_start + 104, name16.data(), name16.size());
+                std::memcpy(dir_buf.data() + rec_start + name_off_in_rec, name16.data(), name16.size());
+            }
+            prev_rec_start = rec_start;
+            prev_raw_end = rec_start + raw_size;
+            has_prev = true;
+            next_idx = i + 1;
+            if (single_entry) break;
+        }
+        if (has_prev) {
+            dir_buf.resize(prev_raw_end);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            g_dir_enum_idx[fid] = next_idx;
+            if (next_idx >= entries.size()) {
+                auto it = handles_.find(fid);
+                if (it != handles_.end()) it->second.enum_done = true;
             }
         }
 
@@ -2323,16 +2996,71 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (!merged_stat(rel, &meta)) return fail(kStatusObjectNameNotFound);
             uint64_t ft = unix_to_filetime(meta.mtime_unix_sec);
             uint32_t attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
-            if (info_class == 4) {
+            uint64_t alloc_sz = (meta.size + 4095ULL) & ~4095ULL;
+            if (info_class == 4) { // FileBasicInformation
                 out_buf.assign(40, 0);
-                wr64(out_buf, 0, ft);
-                wr64(out_buf, 8, ft);
-                wr64(out_buf, 16, ft);
-                wr64(out_buf, 24, ft);
+                wr64(out_buf, 0, ft); wr64(out_buf, 8, ft); wr64(out_buf, 16, ft); wr64(out_buf, 24, ft);
                 wr32(out_buf, 32, attrs);
-            } else {
+            } else if (info_class == 6) { // FileInternalInformation
+                out_buf.assign(8, 0);
+                wr64(out_buf, 0, fid);
+            } else if (info_class == 7) { // FileEaInformation
+                out_buf.assign(4, 0);
+            } else if (info_class == 18) { // FileAllInformation
+                std::string win_rel = "\\" + rel;
+                for (char &ch : win_rel) if (ch == '/') ch = '\\';
+                std::vector<uint8_t> n16 = utf8_to_utf16le(win_rel);
+                out_buf.assign(100u + n16.size(), 0);
+                wr64(out_buf, 0, ft); wr64(out_buf, 8, ft); wr64(out_buf, 16, ft); wr64(out_buf, 24, ft);
+                wr32(out_buf, 32, attrs);
+                wr64(out_buf, 40, alloc_sz);
+                wr64(out_buf, 48, meta.size);
+                wr32(out_buf, 56, 1);
+                out_buf[61] = meta.is_dir ? 1 : 0;
+                wr64(out_buf, 64, fid); // Internal
+                wr32(out_buf, 76, 0x001F01FFu); // Access
+                wr32(out_buf, 96, static_cast<uint32_t>(n16.size()));
+                if (!n16.empty()) std::memcpy(out_buf.data() + 100u, n16.data(), n16.size());
+            } else if (info_class == 34) { // FileNetworkOpenInformation
+                out_buf.assign(56, 0);
+                wr64(out_buf, 0, ft); wr64(out_buf, 8, ft); wr64(out_buf, 16, ft); wr64(out_buf, 24, ft);
+                wr64(out_buf, 32, alloc_sz);
+                wr64(out_buf, 40, meta.size);
+                wr32(out_buf, 48, attrs);
+            } else if (info_class == 35) { // FileAttributeTagInformation
+                out_buf.assign(8, 0);
+                wr32(out_buf, 0, attrs);
+            } else if (info_class == 9 || info_class == 48) {
+                // FileNameInformation (9) / FileNormalizedNameInformation (48)
+                std::string win_rel = "\\" + rel;
+                for (char &ch : win_rel) if (ch == '/') ch = '\\';
+                std::vector<uint8_t> n16 = utf8_to_utf16le(win_rel);
+                out_buf.assign(4u + n16.size(), 0);
+                wr32(out_buf, 0, static_cast<uint32_t>(n16.size()));
+                if (!n16.empty()) std::memcpy(out_buf.data() + 4u, n16.data(), n16.size());
+            } else if (info_class == 55) { // FileStatInformation (72 bytes)
+                out_buf.assign(72, 0);
+                wr64(out_buf, 0, fid);        // FileId
+                wr64(out_buf, 8, ft);         // CreationTime
+                wr64(out_buf, 16, ft);        // LastAccessTime
+                wr64(out_buf, 24, ft);        // LastWriteTime
+                wr64(out_buf, 32, ft);        // ChangeTime
+                wr64(out_buf, 40, alloc_sz);  // AllocationSize
+                wr64(out_buf, 48, meta.size); // EndOfFile
+                wr32(out_buf, 56, attrs);     // FileAttributes
+                wr32(out_buf, 60, 0u);        // ReparseTag
+                wr32(out_buf, 64, 1u);        // NumberOfLinks
+                wr32(out_buf, 68, 0x001F01FFu); // EffectiveAccess
+            } else if (info_class == 59) { // FileIdInformation (24 bytes)
                 out_buf.assign(24, 0);
-                wr64(out_buf, 0, (meta.size + 4095ULL) & ~4095ULL);
+                wr64(out_buf, 0, 0x504C5931ULL); // VolumeSerialNumber
+                wr64(out_buf, 8, fid);           // 128-bit FileId (low 64)
+                wr64(out_buf, 16, 0ULL);         // 128-bit FileId (high 64)
+            } else if (info_class == 22) { // FileStreamInformation
+                return fail(kStatusNotSupported);
+            } else { // FileStandardInformation (5)
+                out_buf.assign(24, 0);
+                wr64(out_buf, 0, alloc_sz);
                 wr64(out_buf, 8, meta.size);
                 wr32(out_buf, 16, 1);
                 out_buf[21] = meta.is_dir ? 1 : 0;
@@ -2340,11 +3068,45 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         } else if (info_type == 2) {
             uint64_t vbytes = source_ ? source_->total_virtual_bytes() : 0;
             uint64_t total_units = std::max<uint64_t>((vbytes + 4095ULL) / 4096ULL, 2621440ULL);
-            out_buf.assign(24, 0);
-            wr64(out_buf, 0, total_units);
-            wr64(out_buf, 8, opts_.read_only ? 0ULL : (opts_.cow_budget_bytes / 4096ULL));
-            wr32(out_buf, 16, 8);
-            wr32(out_buf, 20, 512);
+            uint64_t avail_units = opts_.read_only ? 0ULL : std::max<uint64_t>(opts_.cow_budget_bytes / 4096ULL, 262144ULL);
+            if (info_class == 1) {
+                // FileFsVolumeInformation
+                std::vector<uint8_t> lbl = utf8_to_utf16le("PlyFS");
+                out_buf.assign(18 + lbl.size(), 0);
+                wr64(out_buf, 0, unix_to_filetime(static_cast<uint64_t>(std::time(nullptr))));
+                wr32(out_buf, 8, 0x504C5931u); // VolumeSerialNumber
+                wr32(out_buf, 12, static_cast<uint32_t>(lbl.size()));
+                out_buf[16] = 0; // SupportsObjects
+                std::memcpy(out_buf.data() + 18, lbl.data(), lbl.size());
+            } else if (info_class == 4) {
+                // FileFsDeviceInformation
+                out_buf.assign(8, 0);
+                wr32(out_buf, 0, 0x00000007u); // FILE_DEVICE_DISK
+                wr32(out_buf, 4, 0x00000010u); // FILE_REMOTE_DEVICE
+            } else if (info_class == 5) {
+                // FileFsAttributeInformation
+                std::vector<uint8_t> fsn = utf8_to_utf16le("NTFS");
+                out_buf.assign(12 + fsn.size(), 0);
+                wr32(out_buf, 0, 0x00000003u); // CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES
+                wr32(out_buf, 4, 255u);        // MaxComponentNameLength
+                wr32(out_buf, 8, static_cast<uint32_t>(fsn.size()));
+                std::memcpy(out_buf.data() + 12, fsn.data(), fsn.size());
+            } else if (info_class == 7) {
+                // FileFsFullSizeInformation
+                out_buf.assign(32, 0);
+                wr64(out_buf, 0, total_units);
+                wr64(out_buf, 8, avail_units);
+                wr64(out_buf, 16, avail_units);
+                wr32(out_buf, 24, 8);
+                wr32(out_buf, 28, 512);
+            } else {
+                // FileFsSizeInformation (class 3) default
+                out_buf.assign(24, 0);
+                wr64(out_buf, 0, total_units);
+                wr64(out_buf, 8, avail_units);
+                wr32(out_buf, 16, 8);
+                wr32(out_buf, 20, 512);
+            }
         } else {
             return fail(kStatusNotImplemented);
         }
