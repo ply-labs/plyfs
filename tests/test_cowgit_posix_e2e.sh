@@ -280,6 +280,7 @@ expected = {
     "worktree_add", "worktree_list", "worktree_remove", "worktree_mount", "recover", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
     "env_status_du", "env_park", "env_wake", "env_npm_ci", "env_dedup",
     "plaza_status", "plaza_post", "plaza_claim", "plaza_release",
+    "workspace_init", "env_inspect", "env_resolve", "env_capture", "salvage", "restore",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 
