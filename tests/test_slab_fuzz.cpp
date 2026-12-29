@@ -741,6 +741,9 @@ void run_part3_corruption_and_self_heal_fuzz(const fs::path &tmp) {
     }
 
     // 3D. Live LZ4 read() self-healing WITHOUT calling scrub first!
+    // (Only applies when compiled with PLYFS_HAVE_LZ4; without LZ4, extents are stored raw and
+    //  page-level P+Q ECC self-healing is verified via scrub_and_repair in Part 3C above.)
+#ifdef PLYFS_HAVE_LZ4
     {
         const fs::path d = tmp / "part3d_lz4_live";
         fs::create_directories(d, ec);
@@ -753,6 +756,7 @@ void run_part3_corruption_and_self_heal_fuzz(const fs::path &tmp) {
         std::string got;
         FUZZ_CHECK(read_all_slab(b.get(), L"src\\file_0.bin", &got) && got == expected["src/file_0.bin"]);
     }
+#endif
 
     // 3E. Beyond-ECC Smash -> SLB2 Magic Resync isolates damage and saves later files!
     {

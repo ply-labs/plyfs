@@ -76,7 +76,7 @@ target_compile_definitions(plyfs_slab_backend PUBLIC
 target_compile_options(plyfs_slab_backend PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(plyfs_slab_backend PUBLIC Threads::Threads)
 if(LZ4_FOUND AND NOT PLYFS_FUSE_STATIC)
-    target_compile_definitions(plyfs_slab_backend PRIVATE PLYFS_HAVE_LZ4=1)
+    target_compile_definitions(plyfs_slab_backend PUBLIC PLYFS_HAVE_LZ4=1)
     target_link_libraries(plyfs_slab_backend PRIVATE PkgConfig::LZ4)
 endif()
 add_library(plyfs_fuse3_dep INTERFACE)
@@ -221,6 +221,7 @@ set(PLYFS_FUSE_OVERLAY_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyidx02_index.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ops.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ll.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse3/shm_accel_server.cpp"
 )
 if(TARGET arcfmt::arcfmt)
     list(APPEND PLYFS_FUSE_OVERLAY_SOURCES
@@ -260,6 +261,18 @@ if(TARGET plyfs_backends::plyfs_backends)
     target_compile_definitions(plyfs_fuse_overlay_core PUBLIC PLYFS_FUSE_HAS_FA14_BACKENDS=1)
     target_link_libraries(plyfs_fuse_overlay_core PUBLIC plyfs_backends::plyfs_backends)
 endif()
+
+
+# Tier 3 SHM-L1/L2 LD_PRELOAD acceleration client library
+add_library(plyfs_shm_preload SHARED
+    "${UNIONFS_ROOT}/src/frontends/fuse3/plyfs_shm_preload.c"
+)
+set_target_properties(plyfs_shm_preload PROPERTIES C_STANDARD 11 LINKER_LANGUAGE C)
+target_include_directories(plyfs_shm_preload PRIVATE
+    "${UNIONFS_ROOT}/src/frontends/fuse3"
+)
+target_compile_options(plyfs_shm_preload PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(plyfs_shm_preload PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(plyfs-fuse-overlay
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyfs_fuse_overlay_main.cpp"
@@ -329,6 +342,13 @@ if(PLYFS_FUSE_BUILD_TESTS)
     target_compile_options(test_plyfs_fuse_overlay PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(test_plyfs_fuse_overlay PRIVATE plyfs_fuse_overlay_core)
     add_test(NAME test_plyfs_fuse_overlay COMMAND test_plyfs_fuse_overlay)
+
+    add_test(NAME test_plyfs_shm_accel
+        COMMAND bash "${UNIONFS_ROOT}/tests/test_plyfs_shm_accel.sh"
+            $<TARGET_FILE:plyfs-fuse-overlay>
+            $<TARGET_FILE:plyfs_shm_preload>
+            "${UNIONFS_ROOT}/tools/posix/plyfs"
+    )
 
     add_executable(test_plyidx02_index
         "${UNIONFS_ROOT}/tests/test_plyidx02_index.cpp"
@@ -404,6 +424,9 @@ endforeach()
 if(PLYFS_FUSE_INSTALL)
     install(TARGETS ${PLYFS_FUSE_INSTALL_BINS}
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(TARGETS plyfs_shm_preload
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     )
     install(CODE "
         file(CREATE_LINK cowgit \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/git-cow\" SYMBOLIC)
