@@ -504,7 +504,7 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
 }
 
 void OverlayStore::close() noexcept {
-    std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> drained;
+    decltype(open_handles_) drained;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
         drained.swap(open_handles_);
@@ -962,69 +962,52 @@ int OverlayStore::slab_copy_up_locked(const std::vector<std::string> &segs) {
 #endif
 
 int OverlayStore::lookup_locked(const std::vector<std::string> &segs,
-                                LookupResult *out) const {
+                                LookupResult *out,
+                                bool need_lower_info) const {
     if (!out || upper_fd_ < 0 || !lower_) return -EBADF;
     *out = LookupResult{};
 
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (use_slab_) {
         if (!slab_) return -EBADF;
+        plyfs::SlabOverlayLookupResult sres{};
+        if (plyfs::slab_backend_overlay_lookup(slab_.get(), segs, &sres) != 0) {
+            return -EIO;
+        }
+        if (sres.whited_out) {
+            out->whited_out = true;
+            out->lower_blocked = true;
+            return -ENOENT;
+        }
+        if (sres.not_dir) {
+            return -ENOTDIR;
+        }
         if (segs.empty()) {
-            ::FileStat fst{};
-            if (slab_->stat(L"", &fst) != 0) return -EIO;
-            slab_stat_to_posix_locked(fst, &out->st);
+            if (!sres.exists) return -EIO;
+            slab_stat_to_posix_locked(sres.stat, &out->st);
             out->exists = true;
             out->in_upper = true;
-            out->lower_blocked = slab_->path_exists(utf8_to_wide_ovl(kOpaqueMarker));
-            out->in_lower = !out->lower_blocked;
+            out->lower_blocked = sres.lower_blocked;
+            out->in_lower = !sres.lower_blocked;
             return 0;
         }
-
-        bool lower_blocked = slab_->path_exists(utf8_to_wide_ovl(kOpaqueMarker));
-        bool in_upper = false;
-        struct stat ust{};
-        std::wstring cur_w;
-
-        for (std::size_t i = 0; i < segs.size(); ++i) {
-            const std::string &seg = segs[i];
-            const std::wstring wh_w = join_slab_child(cur_w, seg + kWhiteoutSuffix);
-            if (slab_->path_exists(wh_w)) {
-                out->whited_out = true;
-                out->lower_blocked = true;
-                return -ENOENT;
-            }
-            const std::wstring next_w = join_slab_child(cur_w, seg);
-            ::FileStat fst{};
-            const int src = slab_->stat(next_w, &fst);
-            if (src == 0) {
-                slab_stat_to_posix_locked(fst, &ust);
-                if (i + 1 == segs.size()) {
-                    in_upper = true;
-                    break;
-                }
-                if (!fst.is_directory) return -ENOTDIR;
-                cur_w = next_w;
-                if (slab_->path_exists(join_slab_child(cur_w, kOpaqueMarker))) {
-                    lower_blocked = true;
-                }
-            } else if (src == ENOENT) {
-                break;
-            } else {
-                return -src;
-            }
+        out->lower_blocked = sres.lower_blocked;
+        if (sres.exists && !need_lower_info) {
+            out->exists = true;
+            out->in_upper = true;
+            slab_stat_to_posix_locked(sres.stat, &out->st);
+            return 0;
         }
-
         const std::string fuse_path = join_fuse_path(segs);
         struct stat lst{};
         const bool has_lower =
-            (!lower_blocked && lower_->stat_path(fuse_path.c_str(), &lst) == 0);
-        out->lower_blocked = lower_blocked;
+            (!sres.lower_blocked && lower_->stat_path(fuse_path.c_str(), &lst) == 0);
         out->in_lower = has_lower;
 
-        if (in_upper) {
+        if (sres.exists) {
             out->exists = true;
             out->in_upper = true;
-            out->st = ust;
+            slab_stat_to_posix_locked(sres.stat, &out->st);
             return 0;
         }
         if (has_lower) {
@@ -1091,12 +1074,19 @@ int OverlayStore::lookup_locked(const std::vector<std::string> &segs,
         }
     }
 
+    out->lower_blocked = lower_blocked;
+    if (in_upper && !need_lower_info) {
+        out->exists = true;
+        out->in_upper = true;
+        out->st = ust;
+        return 0;
+    }
+
     const std::string fuse_path = join_fuse_path(segs);
     struct stat lst{};
     const bool has_lower =
         (!lower_blocked && lower_->stat_path(fuse_path.c_str(), &lst) == 0);
 
-    out->lower_blocked = lower_blocked;
     out->in_lower = has_lower;
 
     if (in_upper) {
@@ -1143,7 +1133,7 @@ int OverlayStore::stat_path(const char *fuse_path, struct stat *st_out) const {
     }
 
     LookupResult res;
-    const int lr = lookup_locked(segs, &res);
+    const int lr = lookup_locked(segs, &res, false);
     if (lr != 0) {
         if (lr == -ENOENT && is_scratch_ancestor_locked(segs)) {
             *st_out = upper_root_st_;
@@ -1719,12 +1709,13 @@ int OverlayStore::open_file(const char *fuse_path,
             auto oh = std::make_shared<OpenHandle>();
             oh->is_upper = true;
             oh->is_slab = false;
+            oh->is_writeable = wants_write;
             oh->upper_fd = fd;
             oh->fuse_path = join_fuse_path(segs);
             const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> hlk(handles_mu_);
-                open_handles_.emplace_back(hid, std::move(oh));
+                open_handles_.emplace(hid, std::move(oh));
             }
             *handle_out = hid;
             if (is_upper_out) *is_upper_out = true;
@@ -1735,7 +1726,7 @@ int OverlayStore::open_file(const char *fuse_path,
     if (!wants_write) {
         std::shared_lock<std::shared_mutex> lk(mu_);
         LookupResult res;
-        const int lr = lookup_locked(segs, &res);
+        const int lr = lookup_locked(segs, &res, false);
         if (lr != 0) return lr;
         if (S_ISDIR(res.st.st_mode)) return -EISDIR;
         if (S_ISLNK(res.st.st_mode)) return -ELOOP;
@@ -1782,7 +1773,7 @@ int OverlayStore::open_file(const char *fuse_path,
         const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
-            open_handles_.emplace_back(hid, std::move(oh));
+            open_handles_.emplace(hid, std::move(oh));
         }
         *handle_out = hid;
         if (is_upper_out) *is_upper_out = is_up;
@@ -1795,7 +1786,7 @@ int OverlayStore::open_file(const char *fuse_path,
     // 写打开：必须独占锁触发 copy-up
     std::unique_lock<std::shared_mutex> lk(mu_);
     LookupResult res;
-    const int lr = lookup_locked(segs, &res);
+    const int lr = lookup_locked(segs, &res, false);
     if (lr != 0) return lr;
     if (S_ISDIR(res.st.st_mode)) return -EISDIR;
     if (S_ISLNK(res.st.st_mode)) return -ELOOP;
@@ -1817,6 +1808,7 @@ int OverlayStore::open_file(const char *fuse_path,
         auto oh = std::make_shared<OpenHandle>();
         oh->is_upper = true;
         oh->is_slab = true;
+        oh->is_writeable = true;
         oh->slab_backend = slab_.get();
         oh->slab_handle = sfh;
         oh->fuse_path = join_fuse_path(segs);
@@ -1824,7 +1816,7 @@ int OverlayStore::open_file(const char *fuse_path,
         const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
-            open_handles_.emplace_back(hid, std::move(oh));
+            open_handles_.emplace(hid, std::move(oh));
         }
         *handle_out = hid;
         if (is_upper_out) *is_upper_out = true;
@@ -1848,13 +1840,14 @@ int OverlayStore::open_file(const char *fuse_path,
 
     auto oh = std::make_shared<OpenHandle>();
     oh->is_upper = true;
+    oh->is_writeable = true;
     oh->upper_fd = ufd;
     oh->fuse_path = join_fuse_path(segs);
 
     const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        open_handles_.emplace_back(hid, std::move(oh));
+        open_handles_.emplace(hid, std::move(oh));
     }
     *handle_out = hid;
     if (is_upper_out) *is_upper_out = true;
@@ -1890,12 +1883,13 @@ int OverlayStore::create_file(const char *fuse_path,
         auto oh = std::make_shared<OpenHandle>();
         oh->is_upper = true;
         oh->is_slab = false;
+        oh->is_writeable = true;
         oh->upper_fd = fd;
         oh->fuse_path = join_fuse_path(segs);
         const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
-            open_handles_.emplace_back(hid, std::move(oh));
+            open_handles_.emplace(hid, std::move(oh));
         }
         *handle_out = hid;
         return 0;
@@ -1956,6 +1950,7 @@ int OverlayStore::create_file(const char *fuse_path,
         auto oh = std::make_shared<OpenHandle>();
         oh->is_upper = true;
         oh->is_slab = true;
+        oh->is_writeable = true;
         oh->slab_backend = slab_.get();
         oh->slab_handle = sfh;
         oh->fuse_path = join_fuse_path(segs);
@@ -1963,7 +1958,7 @@ int OverlayStore::create_file(const char *fuse_path,
         const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
-            open_handles_.emplace_back(hid, std::move(oh));
+            open_handles_.emplace(hid, std::move(oh));
         }
         *handle_out = hid;
         return 0;
@@ -1990,13 +1985,14 @@ int OverlayStore::create_file(const char *fuse_path,
 
     auto oh = std::make_shared<OpenHandle>();
     oh->is_upper = true;
+    oh->is_writeable = true;
     oh->upper_fd = ufd;
     oh->fuse_path = join_fuse_path(segs);
 
     const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        open_handles_.emplace_back(hid, std::move(oh));
+        open_handles_.emplace(hid, std::move(oh));
     }
     *handle_out = hid;
     return 0;
@@ -2009,12 +2005,8 @@ ssize_t OverlayStore::pread_handle(uint64_t handle,
     std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        for (const auto &kv : open_handles_) {
-            if (kv.first == handle) {
-                oh = kv.second;
-                break;
-            }
-        }
+        auto it = open_handles_.find(handle);
+        if (it != open_handles_.end()) oh = it->second;
     }
     if (!oh) return -EBADF;
     if (!oh->is_upper) {
@@ -2053,12 +2045,8 @@ ssize_t OverlayStore::pwrite_handle(uint64_t handle,
     std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        for (const auto &kv : open_handles_) {
-            if (kv.first == handle) {
-                oh = kv.second;
-                break;
-            }
-        }
+        auto it = open_handles_.find(handle);
+        if (it != open_handles_.end()) oh = it->second;
     }
     if (!oh || !oh->is_upper) return -EROFS;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
@@ -2093,14 +2081,11 @@ int OverlayStore::flush_handle(uint64_t handle) {
     std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        for (const auto &kv : open_handles_) {
-            if (kv.first == handle) {
-                oh = kv.second;
-                break;
-            }
-        }
+        auto it = open_handles_.find(handle);
+        if (it != open_handles_.end()) oh = it->second;
     }
     if (!oh) return -EBADF;
+    if (!oh->is_writeable) return 0;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (oh->is_upper && oh->is_slab) {
         if (!oh->slab_backend || !oh->slab_handle) return -EBADF;
@@ -2118,13 +2103,10 @@ int OverlayStore::release_handle(uint64_t handle) {
     std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        for (std::size_t i = 0; i < open_handles_.size(); ++i) {
-            if (open_handles_[i].first == handle) {
-                oh = std::move(open_handles_[i].second);
-                open_handles_.erase(
-                    open_handles_.begin() + static_cast<std::ptrdiff_t>(i));
-                break;
-            }
+        auto it = open_handles_.find(handle);
+        if (it != open_handles_.end()) {
+            oh = std::move(it->second);
+            open_handles_.erase(it);
         }
     }
     if (!oh) return -EBADF;
@@ -3100,7 +3082,7 @@ int OverlayStore::rollback_snapshot(const std::string &snapshots_dir,
 
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (use_slab_) {
-        std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> drained;
+        decltype(open_handles_) drained;
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
             drained.swap(open_handles_);

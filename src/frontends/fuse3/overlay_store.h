@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <unordered_map>
 #include <vector>
 
 namespace plyfs_fuse {
@@ -140,6 +141,7 @@ private:
     struct OpenHandle {
         bool is_upper = false;
         bool is_slab = false;
+        bool is_writeable = false;
         int upper_fd = -1;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
         ::Backend *slab_backend = nullptr;
@@ -174,7 +176,8 @@ private:
     std::string join_fuse_path(const std::vector<std::string> &segs) const;
 
     int lookup_locked(const std::vector<std::string> &segs,
-                      LookupResult *out) const;
+                      LookupResult *out,
+                      bool need_lower_info = true) const;
     int list_dir_locked(const std::vector<std::string> &segs,
                         std::vector<plyfs::ViewEntry> *entries_out) const;
     int read_symlink_locked(const std::vector<std::string> &segs,
@@ -228,7 +231,7 @@ private:
     std::atomic<uint64_t> tmp_seq_{1};
 
     mutable std::mutex handles_mu_;
-    std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> open_handles_;
+    std::unordered_map<uint64_t, std::shared_ptr<OpenHandle>> open_handles_;
     std::atomic<uint64_t> next_handle_{1};
 };
 

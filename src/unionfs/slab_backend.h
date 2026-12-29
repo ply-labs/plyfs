@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace plyfs {
 
@@ -39,6 +40,23 @@ bool slab_backend_exact_path(Backend *backend,
                              const std::wstring &rel,
                              std::wstring *out_exact_path,
                              std::wstring *out_exact_basename = nullptr);
+
+/// Result of single-lock overlay path resolution in SlabBackend.
+struct SlabOverlayLookupResult {
+    bool exists = false;
+    bool whited_out = false;
+    bool lower_blocked = false;
+    bool not_dir = false;
+    FileStat stat{};
+};
+
+/// Single-lock, single-walk overlay lookup for UTF-8 path segments.
+/// Checks root `.wh..opq`, then each segment's `<seg>.wh`, `<seg>`, and `<seg>/.wh..opq`.
+/// Returns 0 on completion (inspect `out->exists`/`out->whited_out`/`out->not_dir`),
+/// or POSIX errno (EINVAL if not a SlabBackend).
+int slab_backend_overlay_lookup(Backend *backend,
+                                const std::vector<std::string> &segs,
+                                SlabOverlayLookupResult *out);
 
 /// O(1) whole-upper checkpoint (records current slab log offset).
 bool slab_backend_checkpoint(Backend *backend,
