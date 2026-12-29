@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <list>
 #include <memory>
@@ -266,6 +267,11 @@ struct Smb3ServerOptions {
     uint64_t shm_ring_arena_bytes = 4ULL * 1024ULL * 1024ULL;  ///< 4 MiB staging arena per ring
     bool enable_auto_prefetch = true;   ///< Trigger advise_read() on sequential read streaks
     uint16_t max_dialect = 0x0311u;     ///< Maximum SMB2/3 dialect to negotiate (0x0202..0x0311)
+    bool enable_metadata_cache = true;  ///< Cache read-only lower-layer stat & directory listings
+    uint32_t metadata_cache_ttl_ms = 5000u;     ///< TTL in ms for lower-layer metadata cache (0 = no expiry)
+    size_t metadata_cache_max_entries = 16384u; ///< Max cached stat entries (FIFO-bounded)
+    size_t dir_cache_max_entries = 1024u;       ///< Max cached directory listings (FIFO-bounded)
+    bool enable_dir_prefetch = true;    ///< Batch-populate child stat cache on QUERY_DIRECTORY
 };
 
 struct Smb3ServerStats {
@@ -283,6 +289,11 @@ struct Smb3ServerStats {
     uint64_t cow_bytes_used = 0;
     uint64_t cow_files_modified = 0;
     uint64_t cow_whiteouts = 0;
+    uint64_t meta_cache_hits = 0;
+    uint64_t meta_cache_misses = 0;
+    uint64_t dir_cache_hits = 0;
+    uint64_t dir_cache_misses = 0;
+    uint64_t dir_prefetch_entries = 0;
 };
 
 class Smb3LoopbackServer {
@@ -309,6 +320,9 @@ public:
     /// Atomically discard all CoW modifications, whiteouts, and published SHM portals.
     void rollback_cow();
 
+    /// Clear cached lower-layer metadata and directory listings.
+    void invalidate_metadata_cache();
+
     /// Snapshot current telemetry and CoW footprint.
     Smb3ServerStats stats() const;
 
@@ -334,6 +348,20 @@ private:
         uint64_t seq_expected_off = 0;
         uint32_t seq_streak = 0;
         uint64_t seq_prefetched_end = 0;
+        size_t dir_enum_idx = 0;
+        std::shared_ptr<const std::vector<Smb3EntryMeta>> dir_enum_cache;
+    };
+
+    struct CachedStatEntry {
+        bool exists = false;
+        Smb3EntryMeta meta;
+        uint64_t expires_ms = 0;
+    };
+
+    struct CachedDirEntry {
+        bool exists = false;
+        std::shared_ptr<const std::vector<Smb3EntryMeta>> entries;
+        uint64_t expires_ms = 0;
     };
 
     struct CompoundState {
@@ -396,6 +424,9 @@ private:
                              ZeroCopyReadSpan *zc_out);
 
     // Merged read-only + CoW overlay helpers
+    bool lookup_lower_stat(const std::string &rel_path, Smb3EntryMeta *out) const;
+    bool lookup_lower_list_dir(const std::string &rel_path,
+                               std::shared_ptr<const std::vector<Smb3EntryMeta>> *out) const;
     bool merged_stat(const std::string &rel_path, Smb3EntryMeta *out) const;
     bool merged_list_dir(const std::string &rel_path, std::vector<Smb3EntryMeta> *out) const;
     int64_t merged_read_at(const std::string &rel_path, uint64_t offset, uint8_t *buf, size_t len) const;
@@ -447,6 +478,14 @@ private:
     std::set<std::string> cow_whiteouts_;
     std::unordered_map<std::string, uint64_t> cow_mtimes_;
     uint64_t cow_bytes_used_ = 0;
+    std::atomic<bool> has_cow_state_{false};
+
+    // Bounded lower-layer metadata & directory listing cache (never caches CoW overlay)
+    mutable std::mutex meta_cache_mu_;
+    mutable std::unordered_map<std::string, CachedStatEntry> stat_cache_;
+    mutable std::deque<std::string> stat_cache_fifo_;
+    mutable std::unordered_map<std::string, CachedDirEntry> dir_cache_;
+    mutable std::deque<std::string> dir_cache_fifo_;
 
     // Hybrid SHM fast-path portal & lock-free ring registry
     mutable std::mutex portal_mu_;
@@ -466,6 +505,11 @@ private:
     std::atomic<uint64_t> prefetch_hints_accepted_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<uint64_t> bytes_written_{0};
+    mutable std::atomic<uint64_t> meta_cache_hits_{0};
+    mutable std::atomic<uint64_t> meta_cache_misses_{0};
+    mutable std::atomic<uint64_t> dir_cache_hits_{0};
+    mutable std::atomic<uint64_t> dir_cache_misses_{0};
+    mutable std::atomic<uint64_t> dir_prefetch_entries_{0};
 
     mutable std::mutex err_mu_;
     std::string last_error_;
