@@ -397,7 +397,9 @@ private:
     uint32_t cow_write_at(const std::string &rel_path, uint64_t offset, const uint8_t *data, size_t len);
     uint32_t cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate);
     uint32_t cow_delete_entry(const std::string &rel_path);
+    std::string resolve_cow_key_locked(const std::string &rel_path) const;
     uint32_t cow_rename_entry(const std::string &src_rel, const std::string &dst_rel, bool replace_if_exists);
+    uint32_t cow_link_entry(const std::string &src_rel, const std::string &dst_rel, bool replace_if_exists);
     uint32_t cow_set_eof(const std::string &rel_path, uint64_t new_size);
     uint32_t cow_duplicate_extents(const std::string &src_path,
                                    uint64_t src_off,
@@ -437,6 +439,7 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> cow_files_;
     std::set<std::string> cow_dirs_;
     std::set<std::string> cow_whiteouts_;
+    std::unordered_map<std::string, uint64_t> cow_mtimes_;
     uint64_t cow_bytes_used_ = 0;
 
     // Hybrid SHM fast-path portal & lock-free ring registry

@@ -234,6 +234,7 @@ public:
         auto req = make_req(0x0005, 56 + p16.size());
         wr16(req, 64, 57);
         wr32(req, 100, disposition);
+        wr32(req, 104, create_opts);
         wr16(req, 108, 120);
         wr16(req, 110, static_cast<uint16_t>(p16.size()));
         if (!p16.empty()) std::memcpy(req.data() + 120, p16.data(), p16.size());
@@ -372,6 +373,22 @@ public:
         wr64(req, 80, fid);
         wr64(req, 88, fid);
         std::memcpy(req.data() + 96, payload.data(), payload.size());
+        std::vector<uint8_t> rep;
+        uint32_t st = 1;
+        if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
+        return st;
+    }
+
+    uint32_t set_info(uint64_t fid, uint8_t info_type, uint8_t info_class, const std::vector<uint8_t> &buf) {
+        auto req = make_req(0x0011, 32 + buf.size());
+        wr16(req, 64, 33);
+        req[66] = info_type;
+        req[67] = info_class;
+        wr32(req, 68, static_cast<uint32_t>(buf.size()));
+        wr16(req, 72, 96);
+        wr64(req, 80, fid);
+        wr64(req, 88, fid);
+        if (!buf.empty()) std::memcpy(req.data() + 96, buf.data(), buf.size());
         std::vector<uint8_t> rep;
         uint32_t st = 1;
         if (!roundtrip(req, &rep, &st)) return 0xFFFFFFFFu;
@@ -988,6 +1005,47 @@ int main() {
         CHECK(wcli.query_dir_ex(edfid, 37, 0x01, "*", &dbuf) == 0 && !dbuf.empty());
         CHECK(wcli.query_dir_ex(edfid, 37, 0x00, "*", &dbuf) == 0x80000006u);
         CHECK(wcli.close_file(edfid) == 0);
+
+        // QUERY_INFO info_type=3 (Security Descriptor 72B + STATUS_BUFFER_TOO_SMALL probe)
+        uint64_t sfid = 0;
+        CHECK(wcli.create_file("readme.txt", 1, &sfid) == 0);
+        std::vector<uint8_t> sd_buf;
+        CHECK(wcli.query_info(sfid, 3, 0, &sd_buf) == 0 && sd_buf.size() == 72u && sd_buf[0] == 1u);
+        CHECK(wcli.close_file(sfid) == 0);
+
+        // CoW case-insensitive lookup + FileLinkInformation (class 11) + FileBasicInformation mtime (class 4)
+        uint64_t cfid = 0;
+        CHECK(wcli.create_file("MixedCaseGap.txt", 5, &cfid) == 0);
+        CHECK(wcli.write_file(cfid, 0, "GAP_PAYLOAD") == 0);
+        // Set mtime = 1700000000 via FileBasicInformation (class 4)
+        std::vector<uint8_t> bi(40, 0);
+        uint64_t ft_1700 = (1700000000ULL + 11644473600ULL) * 10000000ULL;
+        wr64(bi, 16, ft_1700);
+        CHECK(wcli.set_info(cfid, 1, 4, bi) == 0);
+        // Create hardlink via FileLinkInformation (class 11)
+        std::vector<uint8_t> lnk16 = to_utf16le("linked_gap.txt");
+        std::vector<uint8_t> lnk_buf(20 + lnk16.size(), 0);
+        lnk_buf[0] = 0; // ReplaceIfExists = false
+        wr32(lnk_buf, 16, static_cast<uint32_t>(lnk16.size()));
+        std::memcpy(lnk_buf.data() + 20, lnk16.data(), lnk16.size());
+        CHECK(wcli.set_info(cfid, 1, 11, lnk_buf) == 0);
+        CHECK(wcli.close_file(cfid) == 0);
+
+        // Read CoW file via lowercase path & verify mtime persisted
+        uint64_t lcfid = 0;
+        CHECK(wcli.create_file("mixedcasegap.txt", 1, &lcfid) == 0);
+        std::vector<uint8_t> lc_got;
+        CHECK(wcli.read_file(lcfid, 0, 64, &lc_got) == 0 && std::string(lc_got.begin(), lc_got.end()) == "GAP_PAYLOAD");
+        std::vector<uint8_t> bi_out;
+        CHECK(wcli.query_info(lcfid, 1, 4, &bi_out) == 0 && bi_out.size() == 40u && rd64(bi_out.data() + 16) == ft_1700);
+        CHECK(wcli.close_file(lcfid) == 0);
+
+        // Verify linked_gap.txt content
+        uint64_t hlfid = 0;
+        CHECK(wcli.create_file("linked_gap.txt", 1, &hlfid) == 0);
+        std::vector<uint8_t> hl_got;
+        CHECK(wcli.read_file(hlfid, 0, 64, &hl_got) == 0 && std::string(hl_got.begin(), hl_got.end()) == "GAP_PAYLOAD");
+        CHECK(wcli.close_file(hlfid) == 0);
 
         // Direct process_wire_frame() dispatch (SMB2 ECHO)
         std::vector<uint8_t> echo_req(64 + 4, 0);
