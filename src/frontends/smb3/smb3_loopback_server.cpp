@@ -2485,7 +2485,8 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             caps |= kCapLeasing;
             if (chosen >= 0x0300) caps |= kCapDirectoryLeasing;
         }
-        if (opts_.multichannel_count > 1 && chosen >= 0x0300) {
+        if ((opts_.multichannel_count > 1 || opts_.multichannel_ipv4_addrs.size() > 1) &&
+            chosen >= 0x0300) {
             caps |= kCapMultiChannel;
         }
         cstate->last_status = kStatusSuccess;
@@ -2949,21 +2950,34 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             uint32_t st = cow_duplicate_extents(src_rel, src_off, dst_rel, dst_off, byte_cnt);
             if (st != kStatusSuccess) return fail(st);
         } else if (ctl_code == kFsctlQueryNetworkInterfaceInfo) {
-            uint32_t n_if = std::max<uint32_t>(1u, std::min<uint32_t>(opts_.multichannel_count, 8u));
-            struct in_addr ipv4{};
-            ::inet_pton(AF_INET, opts_.bind_address.c_str(), &ipv4);
+            const bool use_explicit_addrs = !opts_.multichannel_ipv4_addrs.empty();
+            const uint32_t raw_count = use_explicit_addrs
+                                           ? static_cast<uint32_t>(opts_.multichannel_ipv4_addrs.size())
+                                           : opts_.multichannel_count;
+            const uint32_t n_if = std::max<uint32_t>(1u, std::min<uint32_t>(raw_count, 8u));
+            const uint16_t adv_port =
+                (bound_port_ != 0) ? bound_port_ : ((opts_.port != 0) ? opts_.port : 445u);
+            struct in_addr default_ipv4{};
+            ::inet_pton(AF_INET, opts_.bind_address.c_str(), &default_ipv4);
             constexpr size_t kEntrySz = 152u;
             out_payload.assign(n_if * kEntrySz, 0);
             for (uint32_t i = 0; i < n_if; ++i) {
+                struct in_addr entry_ipv4 = default_ipv4;
+                if (use_explicit_addrs && i < opts_.multichannel_ipv4_addrs.size()) {
+                    struct in_addr parsed{};
+                    if (::inet_pton(AF_INET, opts_.multichannel_ipv4_addrs[i].c_str(), &parsed) == 1) {
+                        entry_ipv4 = parsed;
+                    }
+                }
                 size_t e = static_cast<size_t>(i) * kEntrySz;
                 wr32(out_payload, e + 0, (i + 1u < n_if) ? static_cast<uint32_t>(kEntrySz) : 0u);
                 wr32(out_payload, e + 4, i + 1u);
                 wr32(out_payload, e + 8, 0x00000001u);
                 wr64(out_payload, e + 16, 10000000000ULL);
                 wr16(out_payload, e + 24, 2u);
-                out_payload[e + 26] = static_cast<uint8_t>((bound_port_ >> 8) & 0xFFu);
-                out_payload[e + 27] = static_cast<uint8_t>(bound_port_ & 0xFFu);
-                std::memcpy(out_payload.data() + e + 28, &ipv4, 4);
+                out_payload[e + 26] = static_cast<uint8_t>((adv_port >> 8) & 0xFFu);
+                out_payload[e + 27] = static_cast<uint8_t>(adv_port & 0xFFu);
+                std::memcpy(out_payload.data() + e + 28, &entry_ipv4, 4);
             }
         } else if (ctl_code == kFsctlPlyfsCowRollback) {
             Smb3ServerStats prev = stats();

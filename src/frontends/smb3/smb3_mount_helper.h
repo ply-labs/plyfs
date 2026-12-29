@@ -40,6 +40,13 @@ enum class MountStrategy : uint8_t {
     kUnsupported = 4,
 };
 
+enum class MountTransportTier : uint8_t {
+    kWin11TcpPort = 0,             ///< Tier 1: Win11 24H2+ native /TCPPORT: over 127.0.0.1
+    kWin10WintunMultichannel = 1,  ///< Tier 2: Win10 2-NIC Wintun FastLocalTcp (zero port-445 conflict)
+    kWin10PortProxyFallback = 2,   ///< Tier 3: Win10 legacy portproxy / direct 445 fallback
+    kPosixNative = 3,              ///< macOS mount_smbfs or Linux cifs.ko
+};
+
 struct MountHostEnv {
     plyfs_frontend::HostOs os = plyfs_frontend::HostOs::kUnknown;
     uint32_t win_build = 0;
@@ -49,6 +56,7 @@ struct MountHostEnv {
     bool delegation_service_available = false;
     bool broker_service_available = false;
     bool port_445_busy = false;
+    bool wintun_available = false;
 };
 
 struct MountRequest {
@@ -58,6 +66,8 @@ struct MountRequest {
     std::string mount_target;          // e.g. "Z:", "C:\\work\\plyfs", "/mnt/plyfs"
     std::string delegation_endpoint;   // e.g. "\\\\.\\pipe\\plyfs-mount-svc" or "/tmp/plyfs-mount.sock"
     std::string proxy_bind_address = "127.0.0.2";  // Win10 portproxy loopback IP for port 445
+    uint32_t wintun_nic_count = 2;                 // Win10 Wintun Multichannel NIC count (1..4)
+    std::string wintun_primary_ip = "10.255.250.2";
     bool dry_run = false;
 };
 
@@ -70,9 +80,12 @@ struct MountPlan {
     bool ok = false;
     MountTargetKind target_kind = MountTargetKind::kInvalid;
     MountStrategy strategy = MountStrategy::kUnsupported;
+    MountTransportTier transport_tier = MountTransportTier::kWin10PortProxyFallback;
     bool uses_tcpport = false;
     bool uses_portproxy = false;
+    bool uses_wintun = false;
     bool uses_delegation = false;
+    uint32_t multichannel_nics = 1;
     std::string unc_path;
     std::vector<std::string> mount_commands;
     std::vector<std::string> unmount_commands;
@@ -89,6 +102,7 @@ struct MountExecutionResult {
 
 const char *mount_target_kind_name(MountTargetKind kind) noexcept;
 const char *mount_strategy_name(MountStrategy strategy) noexcept;
+const char *mount_transport_tier_name(MountTransportTier tier) noexcept;
 std::string default_delegation_endpoint(plyfs_frontend::HostOs os);
 
 MountTargetKind classify_mount_target(const std::string &target,
