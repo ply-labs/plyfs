@@ -2960,7 +2960,21 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 }
             } else {
                 std::vector<Smb3EntryMeta> all_entries;
-                merged_list_dir(rel, &all_entries);
+                if (!rel.empty()) {
+                    Smb3EntryMeta dot{};
+                    dot.name = ".";
+                    dot.is_dir = true;
+                    dot.mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+                    Smb3EntryMeta dotdot = dot;
+                    dotdot.name = "..";
+                    all_entries.push_back(std::move(dot));
+                    all_entries.push_back(std::move(dotdot));
+                }
+                std::vector<Smb3EntryMeta> real_entries;
+                merged_list_dir(rel, &real_entries);
+                all_entries.insert(all_entries.end(),
+                                   std::make_move_iterator(real_entries.begin()),
+                                   std::make_move_iterator(real_entries.end()));
                 auto wildcard_match = [](const std::string &pat, const std::string &str) -> bool {
                     if (pat.empty() || pat == "*" || pat == "*.*") return true;
                     size_t pi = 0, si = 0, star = std::string::npos, match_si = 0;
@@ -2994,7 +3008,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
             if (it != handles_.end()) it->second.enum_done = true;
-            return fail(kStatusNoMoreFiles);
+            return fail(entries.empty() ? 0xC000000Fu : kStatusNoMoreFiles);
         }
 
         size_t name_off_in_rec = 104u;

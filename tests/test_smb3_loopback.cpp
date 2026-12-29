@@ -229,7 +229,7 @@ public:
         return tree_id_ != 0 && session_id_ != 0;
     }
 
-    uint32_t create_file(const std::string &path, uint32_t disposition, uint64_t *fid_out, uint64_t *eof_out = nullptr) {
+    uint32_t create_file(const std::string &path, uint32_t disposition, uint64_t *fid_out, uint64_t *eof_out = nullptr, uint32_t create_opts = 0) {
         auto p16 = to_utf16le(path);
         auto req = make_req(0x0005, 56 + p16.size());
         wr16(req, 64, 57);
@@ -979,7 +979,15 @@ int main() {
         CHECK(wcli.query_dir_ex(dfid, 12, 0x01, "readme.txt", &dbuf) == 0 && dbuf.size() == 12u + 20u && rd32(dbuf.data() + 8) == 20u);
         CHECK(wcli.query_dir_ex(dfid, 12, 0x00, "readme.txt", &dbuf) == 0x80000006u);
         CHECK(wcli.query_dir_ex(dfid, 37, 0x01, "shard_0.*", &dbuf) == 0 && !dbuf.empty());
+        CHECK(wcli.query_dir_ex(dfid, 37, 0x01, "no_such_pattern_*", &dbuf) == 0xC000000Fu);
         CHECK(wcli.close_file(dfid) == 0);
+
+        // Empty CoW subdirectory wildcard listing must return "." and ".." (Windows FindFirstFileW/Git opendir)
+        uint64_t edfid = 0;
+        CHECK(wcli.create_file("empty_sub", 2, &edfid, nullptr, 0x00000001u) == 0);
+        CHECK(wcli.query_dir_ex(edfid, 37, 0x01, "*", &dbuf) == 0 && !dbuf.empty());
+        CHECK(wcli.query_dir_ex(edfid, 37, 0x00, "*", &dbuf) == 0x80000006u);
+        CHECK(wcli.close_file(edfid) == 0);
 
         // Direct process_wire_frame() dispatch (SMB2 ECHO)
         std::vector<uint8_t> echo_req(64 + 4, 0);
