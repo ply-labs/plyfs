@@ -508,12 +508,18 @@ bool read_text_file(const fs::path &path, std::string *out) {
     if (!out) return false;
 #ifdef _WIN32
     for (int attempt = 0; attempt < 10; ++attempt) {
-        std::ifstream ifs(path, std::ios::binary);
-        if (ifs) {
-            std::ostringstream ss;
-            ss << ifs.rdbuf();
-            *out = ss.str();
-            return true;
+        try {
+            std::ifstream ifs(path, std::ios::binary);
+            if (ifs) {
+                std::ostringstream ss;
+                ss << ifs.rdbuf();
+                if (!ifs.bad()) {
+                    *out = ss.str();
+                    return true;
+                }
+            }
+        } catch (...) {
+            // Fall through to retry/return false on transient file disappearance.
         }
         std::error_code ec;
         if (!fs::exists(path, ec)) return false;
@@ -521,12 +527,17 @@ bool read_text_file(const fs::path &path, std::string *out) {
     }
     return false;
 #else
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    *out = ss.str();
-    return true;
+    try {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return false;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        if (ifs.bad()) return false;
+        *out = ss.str();
+        return true;
+    } catch (...) {
+        return false;
+    }
 #endif
 }
 
