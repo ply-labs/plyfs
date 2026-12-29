@@ -17,6 +17,15 @@
 #include "cowgit_profiles.h"
 #include "cowgit_store.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <functional>
 #include <cctype>
@@ -1578,6 +1587,65 @@ std::string handle_tool_call(const std::string &tool_name,
 #endif
         }
 
+        struct ScopedWsEnv {
+            struct Saved { std::string k; bool had; std::string v; };
+            std::vector<Saved> saved;
+            bool injected = false;
+            explicit ScopedWsEnv(const fs::path &root) {
+                WorkspaceConfig wc;
+                if (!load_workspace_config(root, &wc) || !wc.is_workspace) return;
+                const auto pairs = build_workspace_cache_env(root, true);
+                for (const auto &kv : pairs) {
+#ifdef _WIN32
+                    int kn = MultiByteToWideChar(CP_UTF8, 0, kv.first.data(), static_cast<int>(kv.first.size()), nullptr, 0);
+                    std::wstring wk(static_cast<std::size_t>(kn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, kv.first.data(), static_cast<int>(kv.first.size()), wk.data(), kn);
+                    DWORD cur_len = GetEnvironmentVariableW(wk.c_str(), nullptr, 0);
+                    bool had = (cur_len > 0);
+                    std::string old_u8;
+                    if (had) {
+                        std::wstring wold(cur_len, L'\0');
+                        DWORD got = GetEnvironmentVariableW(wk.c_str(), wold.data(), cur_len);
+                        if (got > 0) {
+                            int un = WideCharToMultiByte(CP_UTF8, 0, wold.data(), static_cast<int>(got), nullptr, 0, nullptr, nullptr);
+                            old_u8.resize(static_cast<std::size_t>(un));
+                            WideCharToMultiByte(CP_UTF8, 0, wold.data(), static_cast<int>(got), old_u8.data(), un, nullptr, nullptr);
+                        }
+                    }
+                    saved.push_back(Saved{kv.first, had, old_u8});
+                    int vn = MultiByteToWideChar(CP_UTF8, 0, kv.second.data(), static_cast<int>(kv.second.size()), nullptr, 0);
+                    std::wstring wv(static_cast<std::size_t>(vn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, kv.second.data(), static_cast<int>(kv.second.size()), wv.data(), vn);
+                    SetEnvironmentVariableW(wk.c_str(), wv.c_str());
+#else
+                    const char *cur = std::getenv(kv.first.c_str());
+                    saved.push_back(Saved{kv.first, cur != nullptr, cur ? std::string(cur) : std::string()});
+                    ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+#endif
+                }
+                injected = !pairs.empty();
+            }
+            ~ScopedWsEnv() {
+                for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+#ifdef _WIN32
+                    int kn = MultiByteToWideChar(CP_UTF8, 0, it->k.data(), static_cast<int>(it->k.size()), nullptr, 0);
+                    std::wstring wk(static_cast<std::size_t>(kn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, it->k.data(), static_cast<int>(it->k.size()), wk.data(), kn);
+                    if (it->had) {
+                        int vn = MultiByteToWideChar(CP_UTF8, 0, it->v.data(), static_cast<int>(it->v.size()), nullptr, 0);
+                        std::wstring wv(static_cast<std::size_t>(vn), L'\0');
+                        MultiByteToWideChar(CP_UTF8, 0, it->v.data(), static_cast<int>(it->v.size()), wv.data(), vn);
+                        SetEnvironmentVariableW(wk.c_str(), wv.c_str());
+                    } else {
+                        SetEnvironmentVariableW(wk.c_str(), nullptr);
+                    }
+#else
+                    if (it->had) ::setenv(it->k.c_str(), it->v.c_str(), 1);
+                    else ::unsetenv(it->k.c_str());
+#endif
+                }
+            }
+        } ws_env_guard(cg_root);
         const ProcessResult proc = run_process(exec_argv, fs::path(entry.mount_point_abs), static_cast<int>(timeout_ms_i));
         bool out_trunc = false, err_trunc = false;
         const std::string out_s = truncate_output_bounded(proc.stdout_str, max_out, &out_trunc);
@@ -1616,7 +1684,8 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"stdout\":" << json::quote(out_s)
                << ",\"stderr\":" << json::quote(err_s)
                << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
-               << ",\"destroyed\":" << (destroyed ? "true" : "false");
+               << ",\"destroyed\":" << (destroyed ? "true" : "false")
+           << ",\"workspace_env_injected\":" << (ws_env_guard.injected ? "true" : "false");
             if (!destroyed) {
                 os << ",\"sandbox_id\":" << json::quote(entry.id)
                    << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
@@ -1635,7 +1704,8 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"stderr\":" << json::quote(err_s)
            << ",\"truncated\":" << ((out_trunc || err_trunc) ? "true" : "false")
            << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
-           << ",\"destroyed\":" << (destroyed ? "true" : "false");
+           << ",\"destroyed\":" << (destroyed ? "true" : "false")
+           << ",\"workspace_env_injected\":" << (ws_env_guard.injected ? "true" : "false");
         if (!destroyed) {
             os << ",\"sandbox_id\":" << json::quote(entry.id)
                << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);

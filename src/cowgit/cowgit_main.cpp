@@ -1516,7 +1516,8 @@ int cmd_workspace(const std::vector<std::string> &args,
             std::printf("Usage:\n"
                         "  cowgit workspace init [dir] [--force] [--no-auto-env] [--upper slab|local] [--llm-audit on|off]\n"
                         "  cowgit workspace env [dir] [--shell sh|powershell|json]\n"
-                        "  cowgit workspace audit [dir] [--enable | --disable | --status]\n");
+                        "  cowgit workspace audit [dir] [--enable | --disable | --status]\n"
+                        "  cowgit workspace hook <sh|zsh|powershell|install|uninstall> [dir] [--user-env]\n");
         }
         return args.empty() ? 2 : 0;
     }
@@ -1613,8 +1614,255 @@ int cmd_workspace(const std::vector<std::string> &args,
         }
         return 0;
     }
+    if (args[0] == "hook") {
+        const std::string sub = (args.size() >= 2) ? args[1] : "sh";
+        if (sub == "-h" || sub == "--help") {
+            std::printf(
+                "Usage:\n"
+                "  cowgit workspace hook sh|zsh|powershell          Print directory-aware shell hook\n"
+                "  cowgit workspace hook install [dir] [--user-env] Install shell hook (or Windows HKCU user env)\n"
+                "  cowgit workspace hook uninstall [--user-env]     Remove shell hook (or Windows HKCU user env)\n");
+            return 0;
+        }
+        static const char *kHookVars[] = {
+            "XDG_CACHE_HOME", "GRADLE_USER_HOME", "NPM_CONFIG_CACHE", "PNPM_STORE_DIR",
+            "PIP_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE", "GOCACHE",
+            "SCCACHE_DIR", "CCACHE_DIR", "MAVEN_ARGS"
+        };
+        (void)kHookVars;
+        if (sub == "sh" || sub == "bash" || sub == "zsh") {
+            std::ostringstream hs;
+            hs << "_cowgit_ws_hook() {\n"
+               << "  local _d=\"$PWD\" _ws=\"\"\n"
+               << "  while [ -n \"$_d\" ]; do\n"
+               << "    if [ -f \"$_d/.cowgit/config.json\" ]; then _ws=\"$_d\"; break; fi\n"
+               << "    [ \"$_d\" = \"/\" ] && break\n"
+               << "    _d=\"${_d%/*}\"; [ -z \"$_d\" ] && _d=\"/\"\n"
+               << "  done\n"
+               << "  if [ \"$_ws\" = \"${_COWGIT_WS_ACTIVE:-}\" ]; then return 0; fi\n"
+               << "  if [ -n \"${_COWGIT_WS_ACTIVE:-}\" ]; then\n"
+               << "    local _k _had _orig\n"
+               << "    for _k in XDG_CACHE_HOME GRADLE_USER_HOME NPM_CONFIG_CACHE PNPM_STORE_DIR PIP_CACHE_DIR UV_CACHE_DIR GOMODCACHE GOCACHE SCCACHE_DIR CCACHE_DIR MAVEN_ARGS; do\n"
+               << "      eval \"_had=\\${_COWGIT_WS_HAD_${_k}:-0}; _orig=\\${_COWGIT_WS_ORIG_${_k}:-}\"\n"
+               << "      if [ \"$_had\" = \"1\" ]; then export \"${_k}=${_orig}\"; else unset \"$_k\"; fi\n"
+               << "      unset \"_COWGIT_WS_HAD_${_k}\" \"_COWGIT_WS_ORIG_${_k}\"\n"
+               << "    done\n"
+               << "    unset _COWGIT_WS_ACTIVE\n"
+               << "  fi\n"
+               << "  if [ -n \"$_ws\" ]; then\n"
+               << "    local _k _out\n"
+               << "    _out=\"$(cowgit workspace env \"$_ws\" --shell sh 2>/dev/null)\" || return 0\n"
+               << "    for _k in XDG_CACHE_HOME GRADLE_USER_HOME NPM_CONFIG_CACHE PNPM_STORE_DIR PIP_CACHE_DIR UV_CACHE_DIR GOMODCACHE GOCACHE SCCACHE_DIR CCACHE_DIR MAVEN_ARGS; do\n"
+               << "      if eval \"[ -n \\\"\\${${_k}+x}\\\" ]\"; then\n"
+               << "        eval \"_COWGIT_WS_HAD_${_k}=1; _COWGIT_WS_ORIG_${_k}=\\\"\\$${_k}\\\"\"\n"
+               << "      else\n"
+               << "        eval \"_COWGIT_WS_HAD_${_k}=0\"\n"
+               << "      fi\n"
+               << "    done\n"
+               << "    eval \"$_out\"\n"
+               << "    _COWGIT_WS_ACTIVE=\"$_ws\"\n"
+               << "  fi\n"
+               << "}\n";
+            if (sub == "zsh") {
+                hs << "autoload -Uz add-zsh-hook && add-zsh-hook chpwd _cowgit_ws_hook\n"
+                   << "_cowgit_ws_hook\n";
+            } else {
+                hs << "case \";${PROMPT_COMMAND:-};\" in *\";_cowgit_ws_hook;\"*) ;; *) PROMPT_COMMAND=\"_cowgit_ws_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac\n"
+                   << "_cowgit_ws_hook\n";
+            }
+            std::printf("%s", hs.str().c_str());
+            return 0;
+        }
+        if (sub == "powershell" || sub == "pwsh") {
+            std::printf("%s",
+                "function global:Invoke-CowgitWorkspaceHook {\n"
+                "  $keys = @('XDG_CACHE_HOME','GRADLE_USER_HOME','NPM_CONFIG_CACHE','PNPM_STORE_DIR','PIP_CACHE_DIR','UV_CACHE_DIR','GOMODCACHE','GOCACHE','SCCACHE_DIR','CCACHE_DIR','MAVEN_ARGS')\n"
+                "  $d = (Get-Location).Path\n"
+                "  $ws = ''\n"
+                "  while ($d) {\n"
+                "    if (Test-Path (Join-Path $d '.cowgit\\config.json')) { $ws = $d; break }\n"
+                "    $p = Split-Path -Parent $d\n"
+                "    if (-not $p -or $p -eq $d) { break }\n"
+                "    $d = $p\n"
+                "  }\n"
+                "  if ($ws -eq $global:__CowgitWsActive) { return }\n"
+                "  if ($global:__CowgitWsActive) {\n"
+                "    foreach ($k in $keys) {\n"
+                "      if ($global:__CowgitWsOrig -and $global:__CowgitWsOrig.ContainsKey($k)) {\n"
+                "        $v = $global:__CowgitWsOrig[$k]\n"
+                "        [Environment]::SetEnvironmentVariable($k, $v, 'Process')\n"
+                "      }\n"
+                "    }\n"
+                "    $global:__CowgitWsOrig = $null\n"
+                "    $global:__CowgitWsActive = ''\n"
+                "  }\n"
+                "  if ($ws) {\n"
+                "    $out = (& cowgit workspace env $ws --shell powershell 2>$null | Out-String)\n"
+                "    if ($LASTEXITCODE -ne 0 -or -not $out) { return }\n"
+                "    $global:__CowgitWsOrig = @{}\n"
+                "    foreach ($k in $keys) { $global:__CowgitWsOrig[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }\n"
+                "    Invoke-Expression $out\n"
+                "    $global:__CowgitWsActive = $ws\n"
+                "  }\n"
+                "}\n"
+                "if (-not $global:__CowgitPromptWrapped) {\n"
+                "  $global:__CowgitPromptWrapped = $true\n"
+                "  $global:__CowgitOrigPrompt = $function:prompt\n"
+                "  function global:prompt {\n"
+                "    Invoke-CowgitWorkspaceHook\n"
+                "    if ($global:__CowgitOrigPrompt) { & $global:__CowgitOrigPrompt } else { \"PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) \" }\n"
+                "  }\n"
+                "}\n"
+                "Invoke-CowgitWorkspaceHook\n");
+            return 0;
+        }
+        if (sub == "install" || sub == "uninstall") {
+            const bool is_install = (sub == "install");
+            bool user_env = false;
+            std::string dir_arg;
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                if (args[i] == "--user-env") user_env = true;
+                else if (!args[i].empty() && args[i][0] != '-') dir_arg = args[i];
+                else {
+                    print_error(as_json, "unknown option for workspace hook " + sub + ": " + args[i]);
+                    return 2;
+                }
+            }
+            if (user_env) {
+#ifdef _WIN32
+                HKEY hkey = nullptr;
+                const LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_SET_VALUE, &hkey);
+                if (rc != ERROR_SUCCESS) {
+                    print_error(as_json, "failed opening HKCU\\Environment (error " + std::to_string(rc) + ")");
+                    return 1;
+                }
+                auto utf8_to_wide = [](const std::string &u8) -> std::wstring {
+                    if (u8.empty()) return {};
+                    int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
+                    std::wstring w(static_cast<std::size_t>(n), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), w.data(), n);
+                    return w;
+                };
+                std::size_t updated = 0;
+                if (is_install) {
+                    const fs::path probe = !dir_arg.empty() ? normalize_abs_path(dir_arg) : normalize_abs_path(fs::current_path());
+                    bool found_ws = false;
+                    const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, &found_ws, true);
+                    WorkspaceConfig wcfg;
+                    if (!found_ws || !load_workspace_config(cg_root, &wcfg)) {
+                        RegCloseKey(hkey);
+                        print_error(as_json, "no CowGit workspace found at or above " + to_generic_string(probe));
+                        return 1;
+                    }
+                    const auto env_pairs = build_workspace_cache_env(cg_root, true);
+                    for (const auto &kv : env_pairs) {
+                        const std::wstring wk = utf8_to_wide(kv.first);
+                        const std::wstring wv = utf8_to_wide(kv.second);
+                        const DWORD bytes = static_cast<DWORD>((wv.size() + 1) * sizeof(wchar_t));
+                        if (RegSetValueExW(hkey, wk.c_str(), 0, REG_SZ,
+                                           reinterpret_cast<const BYTE *>(wv.c_str()), bytes) == ERROR_SUCCESS) {
+                            ++updated;
+                        }
+                    }
+                } else {
+                    for (const char *k : kHookVars) {
+                        const std::wstring wk = utf8_to_wide(k);
+                        if (RegDeleteValueW(hkey, wk.c_str()) == ERROR_SUCCESS) {
+                            ++updated;
+                        }
+                    }
+                }
+                RegCloseKey(hkey);
+                DWORD_PTR res_ptr = 0;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                                    reinterpret_cast<LPARAM>(L"Environment"),
+                                    SMTO_ABORTIFHUNG, 3000, &res_ptr);
+                if (as_json) {
+                    std::printf("{\"ok\":true,\"action\":%s,\"mode\":\"windows_user_env\",\"count\":%zu}\n",
+                                json::quote(sub).c_str(), updated);
+                } else {
+                    std::printf("%s %zu Windows HKCU\\Environment cache variable(s) (broadcasted WM_SETTINGCHANGE).\n",
+                                is_install ? "Installed" : "Removed", updated);
+                }
+                return 0;
+#else
+                print_error(as_json, "--user-env is for Windows HKCU\\Environment; on POSIX use `cowgit workspace hook install`");
+                return 1;
+#endif
+            }
+
+            const fs::path home = get_user_home_dir();
+            if (home.empty()) {
+                print_error(as_json, "cannot determine user home directory");
+                return 1;
+            }
+            const std::string begin_mark = "# >>> cowgit workspace hook >>>";
+            const std::string end_mark = "# <<< cowgit workspace hook <<<";
+            auto patch_profile = [&](const fs::path &prof, const std::string &snippet) -> bool {
+                std::string cur;
+                read_text_file(prof, &cur);
+                std::size_t bpos = cur.find(begin_mark);
+                if (bpos != std::string::npos) {
+                    std::size_t epos = cur.find(end_mark, bpos);
+                    if (epos != std::string::npos) {
+                        epos += end_mark.size();
+                        if (epos < cur.size() && cur[epos] == '\r') ++epos;
+                        if (epos < cur.size() && cur[epos] == '\n') ++epos;
+                        cur.erase(bpos, epos - bpos);
+                    }
+                }
+                if (is_install) {
+                    if (!cur.empty() && cur.back() != '\n') cur.push_back('\n');
+                    cur += begin_mark + "\n" + snippet + "\n" + end_mark + "\n";
+                }
+                std::error_code ec;
+                fs::create_directories(prof.parent_path(), ec);
+                std::string werr;
+                return write_text_file_atomic(prof, cur, &werr);
+            };
+
+            std::vector<std::string> touched;
+            std::error_code ec;
+            const fs::path bashrc = home / ".bashrc";
+            const fs::path zshrc = home / ".zshrc";
+#ifndef _WIN32
+            if (patch_profile(bashrc, "eval \"$(cowgit workspace hook sh)\"")) {
+                touched.push_back(to_generic_string(bashrc));
+            }
+            if (fs::exists(zshrc, ec)) {
+                if (patch_profile(zshrc, "eval \"$(cowgit workspace hook zsh)\"")) {
+                    touched.push_back(to_generic_string(zshrc));
+                }
+            }
+#else
+            const fs::path ps7 = home / "Documents" / "PowerShell" / "Microsoft.PowerShell_profile.ps1";
+            const fs::path ps5 = home / "Documents" / "WindowsPowerShell" / "Microsoft.PowerShell_profile.ps1";
+            const std::string ps_line = "Invoke-Expression (& cowgit workspace hook powershell | Out-String)";
+            if (patch_profile(ps7, ps_line)) touched.push_back(to_generic_string(ps7));
+            if (patch_profile(ps5, ps_line)) touched.push_back(to_generic_string(ps5));
+            if (fs::exists(bashrc, ec)) {
+                if (patch_profile(bashrc, "eval \"$(cowgit workspace hook sh)\"")) {
+                    touched.push_back(to_generic_string(bashrc));
+                }
+            }
+#endif
+            if (as_json) {
+                std::printf("{\"ok\":true,\"action\":%s,\"mode\":\"shell_hook\",\"profiles\":%s}\n",
+                            json::quote(sub).c_str(), json::string_array(touched).c_str());
+            } else {
+                std::printf("%s CowGit workspace hook in %zu profile(s):\n",
+                            is_install ? "Installed" : "Removed", touched.size());
+                for (const auto &t : touched) {
+                    std::printf("  - %s\n", t.c_str());
+                }
+            }
+            return 0;
+        }
+        print_error(as_json, "unknown workspace hook subcommand: " + sub);
+        return 2;
+    }
     if (args[0] != "init") {
-        print_error(as_json, "usage: cowgit workspace <init|env|audit> [dir] [options]");
+        print_error(as_json, "usage: cowgit workspace <init|env|audit|hook> [dir] [options]");
         return 2;
     }
     std::string dir_arg;
