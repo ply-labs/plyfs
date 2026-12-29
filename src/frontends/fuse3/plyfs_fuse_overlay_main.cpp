@@ -19,6 +19,7 @@
 #include "control/uds_auth.h"
 #include "fuse3_overlay_ops.h"
 #include "fuse3_overlay_ll.h"
+#include "shm_accel_server.h"
 #include "fuse3_posix_bridge.h"
 #include "git_lower.h"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
@@ -612,6 +613,7 @@ struct OverlayMountArgs {
     bool writeback_cache = true;
     bool writeback_cache_explicit = false;
     bool no_open_support = true;
+    std::string shm_accel_path;
     std::string daemon_sock;
     bool exit_when_empty = false;
     bool debug = false;
@@ -733,6 +735,8 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.no_open_support = false;
         } else if (arg == "--no-open") {
             cfg.no_open_support = true;
+        } else if (arg == "--shm-accel" && need_val()) {
+            cfg.shm_accel_path = args[++i];
         } else if (arg == "--debug") {
             cfg.debug = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -764,6 +768,7 @@ struct MountedOverlayInstance {
     plyfs_fuse::FuseOverlayContext ctx{};
     struct fuse *fuse = nullptr;
     std::unique_ptr<plyfs_fuse::FuseOverlayLowLevel> ll_fuse;
+    std::unique_ptr<plyfs_fuse::ShmAccelServer> shm_server;
     std::thread loop_thread;
     std::atomic<bool> exited{false};
     int loop_rc = 0;
@@ -1103,6 +1108,27 @@ struct MountedOverlayInstance {
             if (ctl) {
                 ctl->set_lowlevel(ll_fuse.get());
             }
+
+        if (!cfg.shm_accel_path.empty()) {
+            std::string sp = (cfg.shm_accel_path == "auto")
+                ? (cfg.upper_dir + "/plyfs.shm")
+                : cfg.shm_accel_path;
+            plyfs_fuse::ShmAccelServer::InvalidateFn inv_fn;
+            if (ll_fuse) {
+                auto *ll_ptr = ll_fuse.get();
+                inv_fn = [ll_ptr](const std::vector<std::string> &paths) {
+                    ll_ptr->invalidate_paths(paths);
+                };
+            }
+            shm_server = std::make_unique<plyfs_fuse::ShmAccelServer>(store.get(), sp, std::move(inv_fn));
+            std::string shm_err;
+            if (!shm_server->start(&shm_err)) {
+                if (err_out) *err_out = "shm_accel start failed: " + shm_err;
+                shm_server.reset();
+                stop_and_close();
+                return false;
+            }
+        }
             return true;
         }
 
@@ -1138,6 +1164,27 @@ struct MountedOverlayInstance {
         if (ctl) {
             ctl->set_fuse(fuse);
         }
+
+        if (!cfg.shm_accel_path.empty()) {
+            std::string sp = (cfg.shm_accel_path == "auto")
+                ? (cfg.upper_dir + "/plyfs.shm")
+                : cfg.shm_accel_path;
+            plyfs_fuse::ShmAccelServer::InvalidateFn inv_fn;
+            if (ll_fuse) {
+                auto *ll_ptr = ll_fuse.get();
+                inv_fn = [ll_ptr](const std::vector<std::string> &paths) {
+                    ll_ptr->invalidate_paths(paths);
+                };
+            }
+            shm_server = std::make_unique<plyfs_fuse::ShmAccelServer>(store.get(), sp, std::move(inv_fn));
+            std::string shm_err;
+            if (!shm_server->start(&shm_err)) {
+                if (err_out) *err_out = "shm_accel start failed: " + shm_err;
+                shm_server.reset();
+                stop_and_close();
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1153,6 +1200,10 @@ struct MountedOverlayInstance {
     }
 
     void stop_and_close() {
+        if (shm_server) {
+            shm_server->stop();
+            shm_server.reset();
+        }
         if (ctl) {
             ctl->set_fuse(nullptr);
             ctl->set_lowlevel(nullptr);

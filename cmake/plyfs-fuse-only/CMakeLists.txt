@@ -221,6 +221,7 @@ set(PLYFS_FUSE_OVERLAY_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyidx02_index.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ops.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ll.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse3/shm_accel_server.cpp"
 )
 if(TARGET arcfmt::arcfmt)
     list(APPEND PLYFS_FUSE_OVERLAY_SOURCES
@@ -260,6 +261,17 @@ if(TARGET plyfs_backends::plyfs_backends)
     target_compile_definitions(plyfs_fuse_overlay_core PUBLIC PLYFS_FUSE_HAS_FA14_BACKENDS=1)
     target_link_libraries(plyfs_fuse_overlay_core PUBLIC plyfs_backends::plyfs_backends)
 endif()
+
+
+# Tier 3 SHM-L1/L2 LD_PRELOAD acceleration client library
+add_library(plyfs_shm_preload SHARED
+    "${UNIONFS_ROOT}/src/frontends/fuse3/plyfs_shm_preload.cpp"
+)
+target_include_directories(plyfs_shm_preload PRIVATE
+    "${UNIONFS_ROOT}/src/frontends/fuse3"
+)
+target_compile_options(plyfs_shm_preload PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(plyfs_shm_preload PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(plyfs-fuse-overlay
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyfs_fuse_overlay_main.cpp"
