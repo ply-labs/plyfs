@@ -41,7 +41,7 @@ namespace plyfs_smb3 {
 
 namespace {
 
-constexpr uint32_t kWin11_24H2_Build = 26100;
+[[maybe_unused]] constexpr uint32_t kWin11_24H2_Build = 26100;
 constexpr const char *kWireMagic = "PLYMNT01";
 
 bool is_safe_share_name(const std::string &s) {
