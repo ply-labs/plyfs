@@ -19,6 +19,7 @@
 #include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -348,8 +349,7 @@ void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t
 
 std::mutex g_smb2_sk_mu;
 std::unordered_map<uint64_t, std::array<uint8_t, 16>> g_smb2_session_keys;
-std::unordered_map<uint64_t, size_t> g_dir_enum_idx;
-std::unordered_map<uint64_t, std::vector<Smb3EntryMeta>> g_dir_enum_cache;
+// Per-handle directory enumeration state now lives on OpenHandle.
 
 bool derive_ntlmv2_session_key_from_secbuf(const uint8_t *sec, size_t sec_len,
                                            const std::string &password,
@@ -885,56 +885,132 @@ HostDirReadonlySource::acquire_handle(const std::string &rel_path) const {
 }
 
 namespace {
-uint64_t host_path_mtime_unix_sec(const fs::path &p) {
 #ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (::GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
-        uint64_t ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                      static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
-        if (ft >= 116444736000000000ULL) {
-            return (ft - 116444736000000000ULL) / 10000000ULL;
-        }
+inline uint64_t win_filetime_to_unix_sec(const FILETIME &ft_in) {
+    uint64_t ft = (static_cast<uint64_t>(ft_in.dwHighDateTime) << 32) |
+                  static_cast<uint64_t>(ft_in.dwLowDateTime);
+    if (ft >= 116444736000000000ULL) {
+        return (ft - 116444736000000000ULL) / 10000000ULL;
     }
-#else
-    struct stat st{};
-    if (::stat(p.c_str(), &st) == 0 && st.st_mtime > 0) {
-        return static_cast<uint64_t>(st.st_mtime);
-    }
-#endif
     return 1700000000ULL;
+}
+
+inline std::string wide_to_utf8_fast(const wchar_t *wstr) {
+    if (!wstr || !wstr[0]) return {};
+    int needed = ::WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], needed, nullptr, nullptr);
+    return out;
+}
+#endif
+
+inline uint64_t steady_now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 } // namespace
 
 bool HostDirReadonlySource::stat_entry(const std::string &rel_path, Smb3EntryMeta *out) const {
     if (!out) return false;
-    std::error_code ec;
     fs::path p = rel_path.empty() ? fs::path(root_dir_) : (fs::path(root_dir_) / rel_path);
-    auto st = fs::status(p, ec);
-    if (ec || !fs::exists(st)) return false;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!::GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
     out->name = base_rel(rel_path);
-    out->is_dir = fs::is_directory(st);
-    out->size = out->is_dir ? 0 : fs::file_size(p, ec);
-    out->mtime_unix_sec = host_path_mtime_unix_sec(p);
+    out->is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->size = out->is_dir
+        ? 0ULL
+        : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+           static_cast<uint64_t>(fad.nFileSizeLow));
+    out->mtime_unix_sec = win_filetime_to_unix_sec(fad.ftLastWriteTime);
     return true;
+#else
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) {
+        return false;
+    }
+    out->name = base_rel(rel_path);
+    out->is_dir = S_ISDIR(st.st_mode);
+    out->size = out->is_dir ? 0ULL : static_cast<uint64_t>(st.st_size);
+    out->mtime_unix_sec = (st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 1700000000ULL;
+    return true;
+#endif
 }
 
 bool HostDirReadonlySource::list_dir(const std::string &rel_path, std::vector<Smb3EntryMeta> *out) const {
     if (!out) return false;
     out->clear();
-    std::error_code ec;
     fs::path p = rel_path.empty() ? fs::path(root_dir_) : (fs::path(root_dir_) / rel_path);
-    if (!fs::is_directory(p, ec)) return false;
-    for (const auto &ent : fs::directory_iterator(p, ec)) {
-        if (ec) break;
+#ifdef _WIN32
+    std::wstring pattern = p.wstring();
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+        pattern.push_back(L'\\');
+    }
+    pattern.push_back(L'*');
+    WIN32_FIND_DATAW ffd{};
+    HANDLE h = ::FindFirstFileExW(pattern.c_str(),
+                                  FindExInfoBasic,
+                                  &ffd,
+                                  FindExSearchNameMatch,
+                                  nullptr,
+                                  FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            DWORD attrs = ::GetFileAttributesW(p.c_str());
+            return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        }
+        return false;
+    }
+    do {
+        const wchar_t *fn = ffd.cFileName;
+        if (fn[0] == L'.' && (fn[1] == L'\0' || (fn[1] == L'.' && fn[2] == L'\0'))) {
+            continue;
+        }
         Smb3EntryMeta m;
-        m.name = ent.path().filename().string();
-        std::error_code sec;
-        m.is_dir = ent.is_directory(sec);
-        m.size = m.is_dir ? 0 : ent.file_size(sec);
-        m.mtime_unix_sec = host_path_mtime_unix_sec(ent.path());
+        m.name = wide_to_utf8_fast(fn);
+        m.is_dir = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        m.size = m.is_dir
+            ? 0ULL
+            : ((static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) |
+               static_cast<uint64_t>(ffd.nFileSizeLow));
+        m.mtime_unix_sec = win_filetime_to_unix_sec(ffd.ftLastWriteTime);
+        out->push_back(std::move(m));
+    } while (::FindNextFileW(h, &ffd));
+    ::FindClose(h);
+    return true;
+#else
+    DIR *dir = ::opendir(p.c_str());
+    if (!dir) return false;
+    int dfd = ::dirfd(dir);
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(dir)) != nullptr) {
+        const char *fn = ent->d_name;
+        if (fn[0] == '.' && (fn[1] == '\0' || (fn[1] == '.' && fn[2] == '\0'))) {
+            continue;
+        }
+        struct stat st{};
+        if (dfd >= 0) {
+            if (::fstatat(dfd, fn, &st, 0) != 0) continue;
+        } else {
+            fs::path child = p / fn;
+            if (::stat(child.c_str(), &st) != 0) continue;
+        }
+        Smb3EntryMeta m;
+        m.name = fn;
+        m.is_dir = S_ISDIR(st.st_mode);
+        m.size = m.is_dir ? 0ULL : static_cast<uint64_t>(st.st_size);
+        m.mtime_unix_sec = (st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 1700000000ULL;
         out->push_back(std::move(m));
     }
+    ::closedir(dir);
     return true;
+#endif
 }
 
 int64_t HostDirReadonlySource::read_at(const std::string &rel_path,
@@ -1338,10 +1414,20 @@ void Smb3LoopbackServer::rollback_cow() {
         cow_files_.clear();
         cow_dirs_.clear();
         cow_whiteouts_.clear();
-    cow_mtimes_.clear();
+        cow_mtimes_.clear();
         cow_bytes_used_ = 0;
+        has_cow_state_.store(false, std::memory_order_release);
     }
+    invalidate_metadata_cache();
     clear_shm_portals();
+}
+
+void Smb3LoopbackServer::invalidate_metadata_cache() {
+    std::lock_guard<std::mutex> lk(meta_cache_mu_);
+    stat_cache_.clear();
+    stat_cache_fifo_.clear();
+    dir_cache_.clear();
+    dir_cache_fifo_.clear();
 }
 
 Smb3ServerStats Smb3LoopbackServer::stats() const {
@@ -1357,6 +1443,11 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
     s.prefetch_hints_accepted = prefetch_hints_accepted_.load(std::memory_order_relaxed);
     s.bytes_read = bytes_read_.load(std::memory_order_relaxed);
     s.bytes_written = bytes_written_.load(std::memory_order_relaxed);
+    s.meta_cache_hits = meta_cache_hits_.load(std::memory_order_relaxed);
+    s.meta_cache_misses = meta_cache_misses_.load(std::memory_order_relaxed);
+    s.dir_cache_hits = dir_cache_hits_.load(std::memory_order_relaxed);
+    s.dir_cache_misses = dir_cache_misses_.load(std::memory_order_relaxed);
+    s.dir_prefetch_entries = dir_prefetch_entries_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(state_mu_);
     s.cow_bytes_used = cow_bytes_used_;
     s.cow_files_modified = cow_files_.size();
@@ -1821,6 +1912,136 @@ std::string Smb3LoopbackServer::resolve_cow_key_locked(const std::string &rel_pa
     return rel_path;
 }
 
+bool Smb3LoopbackServer::lookup_lower_stat(const std::string &rel_path, Smb3EntryMeta *out) const {
+    if (!source_ || !out) return false;
+    const bool use_cache = (opts_.enable_metadata_cache && opts_.metadata_cache_max_entries > 0);
+    if (use_cache) {
+        const uint64_t now = steady_now_ms();
+        std::lock_guard<std::mutex> lk(meta_cache_mu_);
+        auto it = stat_cache_.find(rel_path);
+        if (it != stat_cache_.end()) {
+            if (it->second.expires_ms == 0 || now < it->second.expires_ms) {
+                meta_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                if (it->second.exists) {
+                    *out = it->second.meta;
+                    return true;
+                }
+                return false;
+            }
+            stat_cache_.erase(it);
+        }
+    }
+
+    meta_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    Smb3EntryMeta fetched{};
+    const bool ok = source_->stat_entry(rel_path, &fetched);
+
+    if (use_cache) {
+        const uint64_t exp = (opts_.metadata_cache_ttl_ms == 0)
+            ? 0ULL
+            : (steady_now_ms() + opts_.metadata_cache_ttl_ms);
+        std::lock_guard<std::mutex> lk(meta_cache_mu_);
+        if (stat_cache_.find(rel_path) == stat_cache_.end()) {
+            while (stat_cache_.size() >= opts_.metadata_cache_max_entries && !stat_cache_fifo_.empty()) {
+                stat_cache_.erase(stat_cache_fifo_.front());
+                stat_cache_fifo_.pop_front();
+            }
+            stat_cache_fifo_.push_back(rel_path);
+        }
+        CachedStatEntry entry{};
+        entry.exists = ok;
+        if (ok) entry.meta = fetched;
+        entry.expires_ms = exp;
+        stat_cache_[rel_path] = std::move(entry);
+    }
+
+    if (ok) *out = std::move(fetched);
+    return ok;
+}
+
+bool Smb3LoopbackServer::lookup_lower_list_dir(
+    const std::string &rel_path,
+    std::shared_ptr<const std::vector<Smb3EntryMeta>> *out) const {
+    if (!source_ || !out) return false;
+    const bool use_cache = (opts_.enable_metadata_cache && opts_.dir_cache_max_entries > 0);
+    if (use_cache) {
+        const uint64_t now = steady_now_ms();
+        std::lock_guard<std::mutex> lk(meta_cache_mu_);
+        auto it = dir_cache_.find(rel_path);
+        if (it != dir_cache_.end()) {
+            if (it->second.expires_ms == 0 || now < it->second.expires_ms) {
+                dir_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                if (it->second.exists && it->second.entries) {
+                    *out = it->second.entries;
+                    return true;
+                }
+                return false;
+            }
+            dir_cache_.erase(it);
+        }
+    }
+
+    dir_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    auto vec = std::make_shared<std::vector<Smb3EntryMeta>>();
+    const bool ok = source_->list_dir(rel_path, vec.get());
+    if (ok && vec->size() > 1) {
+        std::sort(vec->begin(), vec->end(), [](const Smb3EntryMeta &a, const Smb3EntryMeta &b) {
+            return a.name < b.name;
+        });
+    }
+
+    if (opts_.enable_metadata_cache) {
+        const uint64_t exp = (opts_.metadata_cache_ttl_ms == 0)
+            ? 0ULL
+            : (steady_now_ms() + opts_.metadata_cache_ttl_ms);
+        std::lock_guard<std::mutex> lk(meta_cache_mu_);
+        if (opts_.dir_cache_max_entries > 0) {
+            if (dir_cache_.find(rel_path) == dir_cache_.end()) {
+                while (dir_cache_.size() >= opts_.dir_cache_max_entries && !dir_cache_fifo_.empty()) {
+                    dir_cache_.erase(dir_cache_fifo_.front());
+                    dir_cache_fifo_.pop_front();
+                }
+                dir_cache_fifo_.push_back(rel_path);
+            }
+            CachedDirEntry dentry{};
+            dentry.exists = ok;
+            dentry.entries = ok ? vec : nullptr;
+            dentry.expires_ms = exp;
+            dir_cache_[rel_path] = std::move(dentry);
+        }
+        // Batch-prefetch child stat entries so follow-up CREATE / QUERY_DIRECTORY / QUERY_INFO hit RAM!
+        if (ok && opts_.enable_dir_prefetch && opts_.metadata_cache_max_entries > 0 && !vec->empty()) {
+            uint64_t prefetched = 0;
+            for (const auto &e : *vec) {
+                if (e.name.empty() || e.name == "." || e.name == "..") continue;
+                std::string child = rel_path.empty() ? e.name : (rel_path + "/" + e.name);
+                if (stat_cache_.find(child) == stat_cache_.end()) {
+                    while (stat_cache_.size() >= opts_.metadata_cache_max_entries && !stat_cache_fifo_.empty()) {
+                        stat_cache_.erase(stat_cache_fifo_.front());
+                        stat_cache_fifo_.pop_front();
+                    }
+                    stat_cache_fifo_.push_back(child);
+                }
+                CachedStatEntry sentry{};
+                sentry.exists = true;
+                sentry.meta = e;
+                sentry.expires_ms = exp;
+                stat_cache_[std::move(child)] = std::move(sentry);
+                ++prefetched;
+            }
+            if (prefetched > 0) {
+                dir_prefetch_entries_.fetch_add(prefetched, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    if (ok) {
+        *out = std::move(vec);
+        return true;
+    }
+    return false;
+}
+
 bool Smb3LoopbackServer::merged_stat(const std::string &rel_path, Smb3EntryMeta *out) const {
     if (!out) return false;
     if (opts_.enable_shm_portal) {
@@ -1839,15 +2060,16 @@ bool Smb3LoopbackServer::merged_stat(const std::string &rel_path, Smb3EntryMeta 
             return true;
         }
     }
-    {
+    if (rel_path.empty()) {
+        out->name = "";
+        out->is_dir = true;
+        out->size = 0;
+        out->mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
+        return true;
+    }
+    const bool cow_active = has_cow_state_.load(std::memory_order_acquire);
+    if (cow_active) {
         std::lock_guard<std::mutex> lk(state_mu_);
-        if (rel_path.empty()) {
-            out->name = "";
-            out->is_dir = true;
-            out->size = 0;
-            out->mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
-            return true;
-        }
         std::string key = resolve_cow_key_locked(rel_path);
         if (cow_whiteouts_.count(key) > 0) return false;
         auto mit = cow_mtimes_.find(key);
@@ -1867,11 +2089,13 @@ bool Smb3LoopbackServer::merged_stat(const std::string &rel_path, Smb3EntryMeta 
             return true;
         }
     }
-    if (source_ && source_->stat_entry(rel_path, out)) {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        std::string key = resolve_cow_key_locked(rel_path);
-        auto mit = cow_mtimes_.find(key);
-        if (mit != cow_mtimes_.end()) out->mtime_unix_sec = mit->second;
+    if (lookup_lower_stat(rel_path, out)) {
+        if (cow_active) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            std::string key = resolve_cow_key_locked(rel_path);
+            auto mit = cow_mtimes_.find(key);
+            if (mit != cow_mtimes_.end()) out->mtime_unix_sec = mit->second;
+        }
         return true;
     }
     return false;
@@ -1890,17 +2114,29 @@ bool Smb3LoopbackServer::merged_list_dir(const std::string &rel_path,
         out->push_back(std::move(m));
         return true;
     }
+
+    // Fetch lower-layer directory outside state_mu_ so Multichannel threads run concurrently.
+    std::shared_ptr<const std::vector<Smb3EntryMeta>> base_entries;
+    if (source_) {
+        lookup_lower_list_dir(rel_path, &base_entries);
+    }
+
+    if (!has_cow_state_.load(std::memory_order_acquire)) {
+        if (base_entries) {
+            *out = *base_entries;
+        }
+        return true;
+    }
+
     std::lock_guard<std::mutex> lk(state_mu_);
     std::unordered_map<std::string, Smb3EntryMeta> merged;
 
-    if (source_) {
-        std::vector<Smb3EntryMeta> base_entries;
-        if (source_->list_dir(rel_path, &base_entries)) {
-            for (auto &e : base_entries) {
-                std::string child = rel_path.empty() ? e.name : (rel_path + "/" + e.name);
-                if (cow_whiteouts_.count(child) == 0) {
-                    merged[e.name] = std::move(e);
-                }
+    if (base_entries) {
+        merged.reserve(base_entries->size());
+        for (const auto &e : *base_entries) {
+            std::string child = rel_path.empty() ? e.name : (rel_path + "/" + e.name);
+            if (cow_whiteouts_.count(child) == 0) {
+                merged[e.name] = e;
             }
         }
     }
@@ -1962,6 +2198,7 @@ int64_t Smb3LoopbackServer::merged_read_at(const std::string &rel_path,
 
 uint32_t Smb3LoopbackServer::cow_create_entry(const std::string &rel_path, bool is_dir, bool truncate) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         std::string key = resolve_cow_key_locked(rel_path);
@@ -2012,6 +2249,7 @@ uint32_t Smb3LoopbackServer::cow_write_at(const std::string &rel_path,
                                           const uint8_t *data,
                                           size_t len) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         std::string key = resolve_cow_key_locked(rel_path);
@@ -2055,6 +2293,7 @@ uint32_t Smb3LoopbackServer::cow_write_at(const std::string &rel_path,
 
 uint32_t Smb3LoopbackServer::cow_delete_entry(const std::string &rel_path) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         std::string key = resolve_cow_key_locked(rel_path);
@@ -2078,6 +2317,7 @@ uint32_t Smb3LoopbackServer::cow_rename_entry(const std::string &src_rel,
                                               const std::string &dst_rel,
                                               bool replace_if_exists) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     if (src_rel.empty() || dst_rel.empty()) return kStatusInvalidParameter;
     if (src_rel == dst_rel) return kStatusSuccess;
 
@@ -2202,6 +2442,7 @@ uint32_t Smb3LoopbackServer::cow_link_entry(const std::string &src_rel,
                                             const std::string &dst_rel,
                                             bool replace_if_exists) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     if (src_rel.empty() || dst_rel.empty()) return kStatusInvalidParameter;
     if (ascii_iequals(src_rel, dst_rel)) return kStatusSuccess;
 
@@ -2237,6 +2478,7 @@ uint32_t Smb3LoopbackServer::cow_link_entry(const std::string &src_rel,
 
 uint32_t Smb3LoopbackServer::cow_set_eof(const std::string &rel_path, uint64_t new_size) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     uint32_t st = cow_write_at(rel_path, 0, nullptr, 0);
     if (st != kStatusSuccess) return st;
     std::lock_guard<std::mutex> lk(state_mu_);
@@ -2262,6 +2504,7 @@ uint32_t Smb3LoopbackServer::cow_duplicate_extents(const std::string &src_path,
                                                    uint64_t dst_off,
                                                    uint64_t byte_count) {
     if (opts_.read_only) return kStatusMediaWriteProtected;
+    has_cow_state_.store(true, std::memory_order_release);
     if (byte_count == 0) return kStatusSuccess;
     if (byte_count > opts_.cow_budget_bytes) return kStatusDiskFull;
     std::vector<uint8_t> tmp(static_cast<size_t>(byte_count));
@@ -2768,8 +3011,6 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             if (it == handles_.end()) return fail(kStatusFileClosed);
             if (it->second.delete_on_close) del_path = it->second.rel_path;
             handles_.erase(it);
-            g_dir_enum_idx.erase(fid);
-            g_dir_enum_cache.erase(fid);
         }
         if (!del_path.empty()) {
             cow_delete_entry(del_path);
@@ -3100,41 +3341,44 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         std::string rel;
         size_t start_idx = 0;
         bool need_build_cache = false;
-        std::vector<Smb3EntryMeta> entries;
+        std::shared_ptr<const std::vector<Smb3EntryMeta>> entries_ptr;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
             if (it == handles_.end()) return fail(kStatusFileClosed);
             if ((flags & 0x01u) != 0 || (flags & 0x10u) != 0) {
                 it->second.enum_done = false;
-                g_dir_enum_idx[fid] = 0;
-                g_dir_enum_cache.erase(fid);
+                it->second.dir_enum_idx = 0;
+                it->second.dir_enum_cache.reset();
             }
             if (it->second.enum_done) return fail(kStatusNoMoreFiles);
             rel = it->second.rel_path;
-            start_idx = g_dir_enum_idx[fid];
-            auto cit = g_dir_enum_cache.find(fid);
-            if (cit != g_dir_enum_cache.end()) {
-                entries = cit->second;
+            start_idx = it->second.dir_enum_idx;
+            if (it->second.dir_enum_cache) {
+                entries_ptr = it->second.dir_enum_cache;
             } else {
                 need_build_cache = true;
             }
         }
 
         if (need_build_cache) {
+            auto built = std::make_shared<std::vector<Smb3EntryMeta>>();
             bool has_wildcard = (pattern.empty() ||
                                  pattern.find('*') != std::string::npos ||
                                  pattern.find('?') != std::string::npos);
             if (!has_wildcard) {
-                // O(1) exact-name stat fast path (avoids scanning entire directory on every file open!)
+                // O(1) exact-name stat fast path (hits prefetched stat_cache_ when parent was enumerated!)
                 std::string child = rel.empty() ? pattern : (rel + "/" + pattern);
                 Smb3EntryMeta m{};
                 if (merged_stat(child, &m)) {
                     if (m.name.empty()) m.name = pattern;
-                    entries.push_back(std::move(m));
+                    built->push_back(std::move(m));
                 }
             } else {
-                std::vector<Smb3EntryMeta> all_entries;
+                const bool match_all = (pattern.empty() || pattern == "*" || pattern == "*.*");
+                std::vector<Smb3EntryMeta> real_entries;
+                merged_list_dir(rel, &real_entries);
+                built->reserve(real_entries.size() + (rel.empty() ? 0u : 2u));
                 if (!rel.empty()) {
                     Smb3EntryMeta dot{};
                     dot.name = ".";
@@ -3142,43 +3386,51 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                     dot.mtime_unix_sec = static_cast<uint64_t>(std::time(nullptr));
                     Smb3EntryMeta dotdot = dot;
                     dotdot.name = "..";
-                    all_entries.push_back(std::move(dot));
-                    all_entries.push_back(std::move(dotdot));
+                    if (match_all) {
+                        built->push_back(std::move(dot));
+                        built->push_back(std::move(dotdot));
+                    } else {
+                        real_entries.insert(real_entries.begin(), std::move(dotdot));
+                        real_entries.insert(real_entries.begin(), std::move(dot));
+                    }
                 }
-                std::vector<Smb3EntryMeta> real_entries;
-                merged_list_dir(rel, &real_entries);
-                all_entries.insert(all_entries.end(),
-                                   std::make_move_iterator(real_entries.begin()),
-                                   std::make_move_iterator(real_entries.end()));
-                auto wildcard_match = [](const std::string &pat, const std::string &str) -> bool {
-                    if (pat.empty() || pat == "*" || pat == "*.*") return true;
-                    size_t pi = 0, si = 0, star = std::string::npos, match_si = 0;
-                    while (si < str.size()) {
-                        if (pi < pat.size() && (pat[pi] == '?' ||
-                            std::tolower(static_cast<unsigned char>(pat[pi])) == std::tolower(static_cast<unsigned char>(str[si])))) {
-                            ++pi; ++si;
-                        } else if (pi < pat.size() && pat[pi] == '*') {
-                            star = pi++; match_si = si;
-                        } else if (star != std::string::npos) {
-                            pi = star + 1; si = ++match_si;
-                        } else {
-                            return false;
+                if (match_all) {
+                    built->insert(built->end(),
+                                  std::make_move_iterator(real_entries.begin()),
+                                  std::make_move_iterator(real_entries.end()));
+                } else {
+                    auto wildcard_match = [](const std::string &pat, const std::string &str) -> bool {
+                        size_t pi = 0, si = 0, star = std::string::npos, match_si = 0;
+                        while (si < str.size()) {
+                            if (pi < pat.size() && (pat[pi] == '?' ||
+                                std::tolower(static_cast<unsigned char>(pat[pi])) == std::tolower(static_cast<unsigned char>(str[si])))) {
+                                ++pi; ++si;
+                            } else if (pi < pat.size() && pat[pi] == '*') {
+                                star = pi++; match_si = si;
+                            } else if (star != std::string::npos) {
+                                pi = star + 1; si = ++match_si;
+                            } else {
+                                return false;
+                            }
+                        }
+                        while (pi < pat.size() && pat[pi] == '*') ++pi;
+                        return pi == pat.size();
+                    };
+                    for (auto &e : real_entries) {
+                        if (wildcard_match(pattern, e.name)) {
+                            built->push_back(std::move(e));
                         }
                     }
-                    while (pi < pat.size() && pat[pi] == '*') ++pi;
-                    return pi == pat.size();
-                };
-                for (const auto &e : all_entries) {
-                    if (wildcard_match(pattern, e.name)) {
-                        entries.push_back(e);
-                    }
                 }
             }
+            entries_ptr = built;
             std::lock_guard<std::mutex> lk(state_mu_);
-            if (handles_.find(fid) != handles_.end()) {
-                g_dir_enum_cache[fid] = entries;
+            auto it = handles_.find(fid);
+            if (it != handles_.end()) {
+                it->second.dir_enum_cache = entries_ptr;
             }
         }
+        const auto &entries = *entries_ptr;
         if (start_idx >= entries.size()) {
             std::lock_guard<std::mutex> lk(state_mu_);
             auto it = handles_.find(fid);
@@ -3250,10 +3502,12 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
 
         {
             std::lock_guard<std::mutex> lk(state_mu_);
-            g_dir_enum_idx[fid] = next_idx;
-            if (next_idx >= entries.size()) {
-                auto it = handles_.find(fid);
-                if (it != handles_.end()) it->second.enum_done = true;
+            auto it = handles_.find(fid);
+            if (it != handles_.end()) {
+                it->second.dir_enum_idx = next_idx;
+                if (next_idx >= entries.size()) {
+                    it->second.enum_done = true;
+                }
             }
         }
 
@@ -3487,6 +3741,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 std::lock_guard<std::mutex> lk(state_mu_);
                 std::string key = resolve_cow_key_locked(rel);
                 cow_mtimes_[key] = unix_sec;
+                        has_cow_state_.store(true, std::memory_order_release);
             }
         } else if (info_type == 1 && (info_class == 10 || info_class == 65) && buf_len >= 20) {
             // FileRenameInformation (10) / FileRenameInformationEx (65)

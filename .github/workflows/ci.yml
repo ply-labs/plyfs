@@ -145,6 +145,12 @@ jobs:
             -o /tmp/test_smb3_mount_helper
           /tmp/test_smb3_mount_helper
 
+          c++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/frontends/smb3 \
+            tests/test_smb3_meta_cache.cpp \
+            src/frontends/smb3/smb3_loopback_server.cpp \
+            -o /tmp/test_smb3_meta_cache
+          /tmp/test_smb3_meta_cache
+
           # 4c. Standalone portable MIT plyfs-rescue CLI + smoke tests
           cmake -G "$GEN" -S cmake/plyfs-rescue-only -B build-rescue -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$STG"
