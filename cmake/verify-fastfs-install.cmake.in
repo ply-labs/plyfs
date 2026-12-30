@@ -170,24 +170,16 @@ if(_own_len GREATER 0)
     endforeach()
 endif()
 
-set(_fastfs_enable_arcfmt "@UNIONFS_ENABLE_ARCFMT@")
 set(_fastfs_build_sftp "@UNIONFS_BUILD_SFTP@")
-set(_fastfs_arcfmt_only_runtime_dlls
-    "libarchive-13.dll" "libb2-1.dll" "libexpat-1.dll"
-    "libiconv-2.dll" "libbrotlidec.dll" "libbrotlicommon.dll")
 set(_fastfs_sftp_only_runtime_dlls
     "libssh2-1.dll" "libcrypto-3-x64.dll" "libcrypto-4-x64.dll")
-set(_fastfs_arcfmt_only_embedded_ids
-    "rar5" "blake2" "ppmd7" "zstd_decompress" "bcj_filters" "lizard")
 
-if(NOT _fastfs_enable_arcfmt)
-    foreach(_forbidden_dll IN ITEMS "libarchive-13.dll" "libiconv-2.dll")
-        if(EXISTS "${_fastfs_install_bindir}/${_forbidden_dll}")
-            message(FATAL_ERROR
-                "REL-4 纯 MIT 门禁失败：UNIONFS_ENABLE_ARCFMT=OFF 时禁止存在 ${_forbidden_dll}")
-        endif()
-    endforeach()
-endif()
+foreach(_forbidden_dll IN ITEMS "libarchive-13.dll" "libiconv-2.dll" "wintun.dll")
+    if(EXISTS "${_fastfs_install_bindir}/${_forbidden_dll}")
+        message(FATAL_ERROR
+            "REL-4 纯 MIT 门禁失败：核心安装目录禁止存在 ${_forbidden_dll}")
+    endif()
+endforeach()
 
 string(JSON _rt_len ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "runtime_dlls")
 if(_lic_json_err OR NOT _rt_len GREATER 0)
@@ -198,10 +190,6 @@ foreach(_i RANGE 0 ${_rt_last})
     string(JSON _dll_name ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "runtime_dlls" ${_i} "dll")
     if(_lic_json_err)
         message(FATAL_ERROR "REL-4 许可门禁失败：读取 runtime_dlls[${_i}].dll 失败：${_lic_json_err}")
-    endif()
-    list(FIND _fastfs_arcfmt_only_runtime_dlls "${_dll_name}" _arcfmt_rt_idx)
-    if(NOT _fastfs_enable_arcfmt AND NOT _arcfmt_rt_idx EQUAL -1)
-        continue()
     endif()
     list(FIND _fastfs_sftp_only_runtime_dlls "${_dll_name}" _sftp_rt_idx)
     if(NOT _fastfs_build_sftp AND NOT _sftp_rt_idx EQUAL -1)
@@ -229,10 +217,6 @@ endif()
 math(EXPR _emb_last "${_emb_len} - 1")
 foreach(_i RANGE 0 ${_emb_last})
     string(JSON _emb_id ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "static_embedded" ${_i} "id")
-    list(FIND _fastfs_arcfmt_only_embedded_ids "${_emb_id}" _arcfmt_emb_idx)
-    if(NOT _fastfs_enable_arcfmt AND NOT _arcfmt_emb_idx EQUAL -1)
-        continue()
-    endif()
     string(JSON _emb_lic_cnt ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "static_embedded" ${_i} "installed_licenses")
     if(_lic_json_err OR NOT _emb_lic_cnt GREATER 0)
         message(FATAL_ERROR "REL-4 许可门禁失败：${_emb_id} 缺少 installed_licenses：${_lic_json_err}")
@@ -274,23 +258,13 @@ foreach(_bin_dll_path IN LISTS _fastfs_installed_bin_dlls)
 endforeach()
 
 file(READ "${_fastfs_notices_file}" _notices_text)
-if(_fastfs_enable_arcfmt)
-    set(_fastfs_expected_anchors
-        "Package Mode : @UNIONFS_PACKAGE_MODE@"
-        "GCC-exception-3.1"
-        "libiconv-2.dll"
-        "LGPL-2.1"
-        "does NOT constitute legal advice"
-    )
-else()
-    set(_fastfs_expected_anchors
-        "Package Mode : @UNIONFS_PACKAGE_MODE@"
-        "GCC-exception-3.1"
-        "archive-basic"
-        "libiconv-2.dll is NOT bundled"
-        "does NOT constitute legal advice"
-    )
-endif()
+set(_fastfs_expected_anchors
+    "Package Mode : @UNIONFS_PACKAGE_MODE@"
+    "GCC-exception-3.1"
+    "archive-basic"
+    "libiconv-2.dll is NOT bundled"
+    "does NOT constitute legal advice"
+)
 foreach(_anchor IN LISTS _fastfs_expected_anchors)
     string(FIND "${_notices_text}" "${_anchor}" _anchor_pos)
     if(_anchor_pos EQUAL -1)
@@ -349,6 +323,13 @@ else()
        EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/dwarfs-GPL-3.0.txt")
         message(FATAL_ERROR "REL-4 许可门禁失败：未启用 Dwarfs 时禁止残留 Dwarfs 许可文件")
     endif()
+endif()
+
+if(EXISTS "${_fastfs_install_bindir}/plugins/ntfs-backend.dll")
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/ntfs3g-GPL-2.0.txt" "ntfs-3g GPL-2.0 原文")
+endif()
+if(EXISTS "${_fastfs_install_bindir}/plugins/ext4-backend.dll")
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/e2fsprogs-NOTICE.txt" "e2fsprogs notice")
 endif()
 
 message(STATUS

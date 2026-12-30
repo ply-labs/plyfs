@@ -200,24 +200,15 @@ bool is_winfsp_runtime_available() {
     if (!entry || !fastfs::manifest::is_license_allowed_for_package(entry->license)) {
         return false;
     }
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+    return false;
+#else
     HMODULE h = LoadLibraryW(L"winfsp-x64.dll");
     if (h) {
         FreeLibrary(h);
         return true;
     }
-    // WinFsp is typically installed under Program Files (x86)\WinFsp\bin
-    wchar_t pf86[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86, MAX_PATH) > 0) {
-        if (file_exists_w(std::wstring(pf86) + L"\\WinFsp\\bin\\winfsp-x64.dll")) {
-            return true;
-        }
-    }
-    wchar_t pf[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH) > 0) {
-        if (file_exists_w(std::wstring(pf) + L"\\WinFsp\\bin\\winfsp-x64.dll")) {
-            return true;
-        }
-    }
+#endif
     return false;
 }
 
@@ -422,25 +413,10 @@ bool load_worker_plugins(const std::string &frontend,
     const std::string fe_lower = to_lower_ascii_str(frontend);
     if (fe_lower == "dokan") {
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"dokany-frontend.dll");
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
     } else if (fe_lower == "winfsp") {
-        // Pre-load winfsp-x64.dll from WinFsp install dir so winfsp-frontend.dll resolves
-        // its import even when `C:\Program Files (x86)\WinFsp\bin` is not on PATH.
-        if (!GetModuleHandleW(L"winfsp-x64.dll")) {
-            HMODULE hm = LoadLibraryW(L"winfsp-x64.dll");
-            if (!hm) {
-                wchar_t pf86[MAX_PATH]{};
-                if (GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86, MAX_PATH) > 0) {
-                    hm = LoadLibraryW((std::wstring(pf86) + L"\\WinFsp\\bin\\winfsp-x64.dll").c_str());
-                }
-            }
-            if (!hm) {
-                wchar_t pf[MAX_PATH]{};
-                if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH) > 0) {
-                    LoadLibraryW((std::wstring(pf) + L"\\WinFsp\\bin\\winfsp-x64.dll").c_str());
-                }
-            }
-        }
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"winfsp-frontend.dll");
+#endif
     } else {
         fastfs::manifest::ManifestPluginEntry ext_entry;
         std::string merr;

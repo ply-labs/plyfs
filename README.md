@@ -6,13 +6,13 @@
 
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
-> **Install in 10 seconds** (or download MIT / Full-GPLv3 builds from [**Releases**](https://github.com/plyfs/plyfs/releases)):
+> **Install in 10 seconds** (download pure-MIT builds from [**Releases**](https://github.com/ply-labs/plyfs/releases), or optional Full-GPLv3 builds from [**plyfs-plugins-gpl Releases**](https://github.com/ply-labs/plyfs-plugins-gpl/releases)):
 > - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, WinFsp 2.2 primary engine + optional Dokany 2 & DwarFS/NTFS/Ext4 GPL plugins + Explorer menu & Native Settings UI): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (Pure-MIT user-space CLI, no UAC): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (`glibc >= 2.28` / distro-agnostic `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (or `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (Installer): download `plyfs-setup-0.7.0-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
+> - Windows (Installer): download `plyfs-setup-0.7.0-x64.exe` from [**Releases**](https://github.com/ply-labs/plyfs/releases)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.7.0_amd64.deb` / `sudo dnf install ./plyfs-0.7.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.7.0-x86_64.apk`
 
 ![plyfs Live Demo (Animated WebP)](assets/demo-wave1.webp)
@@ -64,12 +64,12 @@ flowchart LR
 | Edition | License | Distribution Channel | Highlights |
 |---|---|---|---|
 | **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.7.0`), Scoop, `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz` | Pure-MIT SDK + CLI (`plyfs` / `plyfs-inspect` / `plyfs-sshfs` / `cowgit` / `git-cow`) + `FuseOpsAdapter` + Windows ProjFS (auto-drive `X:`) / Linux FUSE3 + 26+ MIT engines (`plyfs-backends`) |
-| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.7.0` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, static MSVC `dwarfs.dll`, `ntfs-3g`, `fuse2fs` |
+| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | [`ply-labs/plyfs-plugins-gpl` Releases](https://github.com/ply-labs/plyfs-plugins-gpl/releases) (`-full-gpl` & plugin pack) | Optional Copyleft plugins & Full-GPL bundle hosted separately (zero GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, static MSVC `dwarfs.dll`, `ntfs-3g`, `fuse2fs` |
 | **Desktop GUI & Solid-Archive Engine** *(In Development)* | Roadmap | Website / Releases *(upcoming)* | Visual mount manager and fast random-read engine for large solid archives (7z / RAR5 / Zstd seekable) |
 
 ## 28+ Format & Plugin Ecosystem Overview
 
-`plyfs` stays 100% pure MIT with zero GPL git submodules. Engine repositories: [`plyfs-backends`](https://github.com/plyfs/plyfs-backends) (MIT) and [`plyfs-plugins-gpl`](https://github.com/plyfs/plyfs-plugins-gpl) (copyleft):
+`plyfs` stays 100% pure MIT with zero GPL git submodules. Engine repositories: [`plyfs-backends`](https://github.com/ply-labs/plyfs-backends) (MIT) and [`plyfs-plugins-gpl`](https://github.com/ply-labs/plyfs-plugins-gpl) (copyleft):
 
 | Format / Protocol | Package / Engine | License | Platforms | Maturity |
 |---|---|---|---|---|
@@ -130,12 +130,12 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /usr/local
 ```
 
-Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://github.com/plyfs/plyfs/releases)):
+Runtime packages (pure-MIT in [**Releases**](https://github.com/ply-labs/plyfs/releases); optional Full-GPLv3 in [**plyfs-plugins-gpl Releases**](https://github.com/ply-labs/plyfs-plugins-gpl/releases)):
 
 > **Which Windows edition should I pick?** Choose **MIT** for zero-driver `inspect`/`ls`/`cat` and built-in Windows ProjFS read-only directory mounts (SquashFS, EROFS, ISO, WIM, Ext2/3/4 RO, ZIP, VHDX, etc.). Choose **Full Desktop (GPLv3)** if you need `--cow` / `--rw` mounts, WinFsp / Dokany 2 drive-letter frontends, or `.dwarfs`, `ntfs-3g`, and writable `ext4` (`fuse2fs`) plugins.
 
 - **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.7.0-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.7.0.zip`
-- **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.7.0-x64.exe` with WinFsp 2.2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.7.0.zip` (with static MSVC `dwarfs.dll`)
+- **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.7.0-x64.exe` with WinFsp 2.2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.7.0.zip` from [**plyfs-plugins-gpl Releases**](https://github.com/ply-labs/plyfs-plugins-gpl/releases) (with static MSVC `dwarfs.dll`)
 - **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.7.0-{x86_64,aarch64}-{glibc,static}.tar.gz`
 - **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `brew install plyfs/tap/plyfs` (or `plyfs/tap/cowgit`), `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.7.0-universal.tar.gz`
 

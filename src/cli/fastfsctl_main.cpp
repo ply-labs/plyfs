@@ -573,11 +573,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
         else if (cfg_fe == FASTFS_FRONTEND_SMB) requested_type = FrontendType::Smb;
     }
 
-    if ((!readonly_mode || has_cow) && requested_type == FrontendType::ProjFs) {
+    if ((!readonly_mode || has_cow) && requested_type != FrontendType::Auto &&
+        (vfsbridge_frontend_capabilities(requested_type) & FRONTEND_CAP_WRITABLE_OVERLAY) == 0) {
         std::fprintf(stderr,
                      plyfs_cli::is_zh()
-                         ? "%s: %s 不支持 ProjFS 前端，请使用 --frontend winfsp 或 --frontend dokan\n"
-                         : "%s: %s does not support ProjFS frontend; use --frontend winfsp or --frontend dokan\n",
+                         ? "%s: 所选前端不支持 %s 可写叠加层能力，请切换到支持可写叠加层的前端插件\n"
+                         : "%s: selected frontend does not advertise writable overlay capability for %s; choose a writable-capable frontend plugin\n",
                      kCliName,
                      plyfs_cli::is_zh()
                          ? (has_cow ? "--cow 写时复制叠层" : "--rw 可写挂载")

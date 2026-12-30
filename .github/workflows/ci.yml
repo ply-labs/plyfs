@@ -255,7 +255,7 @@ jobs:
           cmake --build build-ex --parallel
           PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure
 
-          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs plyfs-rescue plyfs-svc smb-frontend \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \

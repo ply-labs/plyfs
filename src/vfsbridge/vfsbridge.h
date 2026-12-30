@@ -49,12 +49,31 @@
 // Frontend 类型
 // ------------------------------------------------------------------
 enum class FrontendType {
-    Auto,        // 运行时检测：Dokan（零盘写入优先）> ProjFS（免驱动兜底）> WinFsp
+    Auto,        // 按已注册前端的能力契约与优先级被动选择
     WinFsp,
     ProjFs,
     Dokan,
     Smb,
     // 未来: WebDav, ...
+};
+
+// ------------------------------------------------------------------
+// Frontend 能力契约位（插件被动声明自身能力，宿主按能力筛选而非硬编码驱动名）
+// ------------------------------------------------------------------
+enum FrontendCapability : uint32_t {
+    FRONTEND_CAP_NONE                     = 0,
+    FRONTEND_CAP_WRITABLE_OVERLAY         = 1u << 0, // 支持 --rw / --cow 可写叠加层
+    FRONTEND_CAP_SINGLE_LAYER_WRITABLE    = 1u << 1, // 支持单层可写直通模式
+    FRONTEND_CAP_PREOPENED_READONLY_LOWER = 1u << 2, // 支持预打开只读 lower
+    FRONTEND_CAP_REQUIRES_EXISTING_DIR    = 1u << 3, // 挂载目录必须预先存在
+    FRONTEND_CAP_REQUIRES_MISSING_DIR     = 1u << 4, // 挂载目录必须不存在（由前端创建）
+    FRONTEND_CAP_DRIVE_LETTER             = 1u << 5, // 支持盘符挂载（如 X:）
+    FRONTEND_CAP_ZERO_DISK_WRITE          = 1u << 6, // 零盘写入（不向宿主物理目录写占位符）
+};
+
+struct FrontendDescriptor {
+    uint32_t capabilities = FRONTEND_CAP_NONE;
+    int32_t  priority     = 0; // Auto 选择时的相对优先级（数值越大越优先）
 };
 
 // ------------------------------------------------------------------
@@ -228,6 +247,27 @@ VFSBRIDGE_API std::unique_ptr<VfsFrontend> create_vfsbridge_by_name(
 
 /// 列出所有已注册的外部命名 Frontend 名称。
 VFSBRIDGE_API std::vector<std::string> vfsbridge_registered_frontend_names();
+
+/// 为已注册前端声明能力契约与优先级（供插件在 vfsbridge_plugin_init 中调用）。
+VFSBRIDGE_API void vfsbridge_register_frontend_descriptor(
+    FrontendType type,
+    const FrontendDescriptor &desc);
+
+/// 为外部命名前端声明能力契约与优先级。
+VFSBRIDGE_API void vfsbridge_register_named_frontend_descriptor(
+    const char *name,
+    const FrontendDescriptor &desc);
+
+/// 查询指定前端的能力契约位（未显式声明时回退默认能力）。
+VFSBRIDGE_API uint32_t vfsbridge_frontend_capabilities(FrontendType type);
+
+/// 按名称查询前端的能力契约位。
+VFSBRIDGE_API uint32_t vfsbridge_frontend_capabilities_by_name(const char *name);
+
+/// 按能力契约被动选择优先级最高的可用前端；无匹配返回 FrontendType::Auto。
+VFSBRIDGE_API FrontendType vfsbridge_select_frontend(
+    uint32_t required_caps,
+    uint32_t forbidden_caps = FRONTEND_CAP_NONE);
 
 // ------------------------------------------------------------------
 // Backend 注册表（供后端插件注册自己的工厂，许可证隔离）

@@ -1829,4 +1829,7 @@ static bool projfs_available() {
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     vfsbridge_register(FrontendType::ProjFs, create_projfs_frontend,
                        projfs_available);
+    vfsbridge_register_frontend_descriptor(
+        FrontendType::ProjFs,
+        {FRONTEND_CAP_PREOPENED_READONLY_LOWER | FRONTEND_CAP_REQUIRES_EXISTING_DIR, 40});
 }

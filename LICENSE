@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 dwarfs-union contributors
+Copyright (c) 2026 plyfs contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22,24 +22,16 @@ SOFTWARE.
 
 ---
 
-## 模块许可证说明
+## Repository License Boundary
 
-本项目由多个模块组成，许可证按模块隔离：
+All source code in this repository (`ply-labs/plyfs`) is licensed under the MIT
+License above, with zero GPL git submodules.
 
-| 模块 | 许可证 | 文件 |
-|------|--------|------|
-| vfsbridge（抽象层） | MIT（本文件） | `src/vfsbridge/` |
-| unionfs-win（Overlay 核心） | MIT（本文件） | `src/unionfs/` `src/backends/ntfs*` `src/api/` |
-| projfs-frontend | Windows 系统组件 API（无第三方 GPL） | `src/frontends/projfs/` |
-| winfsp-frontend | **GPLv3 + FLOSS 例外**（见 WinFsp 项目） | `src/frontends/winfsp/` |
-| dwarfs-backend | **GPLv3**（libdwarfs） | `src/backends/dwarfs*` |
-| dwarfs-union（产物） | 组合（核心 MIT + 插件各自许可证） | `src/cli/` |
-
-**关键说明**：
-- MIT 模块（vfsbridge/unionfs-win/projfs-frontend）可被任意闭源商业软件
-  动态或静态链接，无 GPL 传染。
-- winfsp-frontend / dwarfs-backend 是独立插件 DLL，仅在显式加载时生效；
-  闭源商用需遵循 WinFsp 商业授权或 libdwarfs GPL 条款。
-- 消费挂载文件（访问挂载点）不构成链接，永远不受 GPL 约束。
-
-详见 `docs/licensing.md`。
+- **Pure-MIT Core & Backends**: `ply-labs/plyfs` and `ply-labs/plyfs-backends`
+  are MIT-licensed and may be used in open-source or commercial projects under
+  MIT terms (see `THIRD_PARTY_NOTICES.txt` in binary distributions for runtime
+  library notices such as MinGW GCC Runtime Exception 3.1 or Linux `libfuse3`).
+- **Optional Copyleft Plugins**: GPL/LGPL plugins (`winfsp-frontend`,
+  `dokany-frontend`, `dwarfs-backend`, `ntfs-backend`, `fuse2fs-backend`) are
+  maintained and distributed separately in `https://github.com/ply-labs/plyfs-plugins-gpl`
+  under their respective licenses.

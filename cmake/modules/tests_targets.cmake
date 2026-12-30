@@ -2,72 +2,11 @@
 # 测试
 # ================================================================
 
-if(UNIONFS_ENABLE_ARCFMT)
-# 单元测试：Overlay 核心（静态链接，不依赖 WinFsp/ProjFS/dwarfs）
-add_executable(test_overlay
-    tests/test_overlay.cpp
-    src/unionfs/overlayfs.cpp
-    "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
-    src/backends/archive_backend.cpp
-    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs_backend.cpp"
-    "${PLYFS_BACKENDS_DIR}/src/backends/git_object_store.cpp"
-    "${PLYFS_BACKENDS_DIR}/src/backends/git_pack.cpp"
-    "${PLYFS_BACKENDS_DIR}/src/backends/git_backend.cpp"
-    src/gitfs/git_cli.cpp
-    src/gitfs/git_process.cpp
-    src/gitfs/skip_worktree.cpp
-    src/gitfs/lifecycle.cpp
-    src/gitfs/cow_apply.cpp
-    src/gitfs/host_exit.cpp
-    src/gitfs/mount_cleanup.cpp
-    src/gitfs/client_job_registry.cpp
-    src/gitfs/view_mutation_plan.cpp
-    src/gitfs/view_mutation_git.cpp
-    src/gitfs/view_mutation_coordination.cpp
-    src/gitfs/view_mutation_consumer.cpp
-    src/gitfs/view_mutation_barrier.cpp
-    src/gitfs/host_runtime.cpp
-    src/gitfs/lifecycle_gate.cpp
-    src/gitfs/deployment_init.cpp
-    src/gitfs/supervisor_ipc.cpp
-    src/gitfs/supervisor_runtime.cpp
-    src/gitfs/supervised_lifecycle.cpp
-    src/gitfs/mount.cpp
-    src/gitfs/cmd.cpp
-    src/gitfs/cmd_parse.cpp
-    src/gitfs/checkout.cpp
-    src/gitfs/clone.cpp
-    src/gitfs/merge.cpp
-    src/gitfs/lfs.cpp
-    ${ARCHIVE_RANDOM_SOURCES}
-    ${SQUASHFS_SOURCES}
-)
-target_include_directories(test_overlay PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${PLYFS_BACKENDS_DIR}/src
-    ${PLYFS_BACKENDS_DIR}/poc/libsquash
-    ${MSYS2_MINGW64_INCLUDE_DIR}
-)
-target_link_libraries(test_overlay PRIVATE vfsbridge fastfs-format-probe fastfs-cache-root ole32 advapi32 shlwapi z lzma lz4 bcrypt zstd_decompress ppmd7 lizard shell32)
-
-# 测试固件目录：编译期注入 tests/fixtures/archive-random（不再依赖 C:\tmp）
-# 用正斜杠（Win32 API 接受），避免反斜杠在字符串字面量里的转义问题。
-target_compile_definitions(test_overlay PRIVATE
-    _WIN32_WINNT=0x0A00
-    WINVER=0x0A00
-    UNIONFS_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/archive-random"
-    UNIONFS_TEST_DWARFS_FIXTURE="${PLYFS_PLUGINS_GPL_DIR}/tests/fixtures/nested.dwarfs"
-    UNIONFS_XZ_TEST_HOOK=1
-    UNIONFS_GZIP_TEST_HOOK=1
-    UNIONFS_ZIP_TEST_HOOK=1
-)
-endif()
 
 # 运行时 LoadLibrary 的第三方 DLL：POST_BUILD 拷到 exe 目录，使 test_overlay /
 # bench_archive 免 PATH 前缀直接可运行 —— 根治 libarchive-13.dll 等 LoadLibrary
 # 失败导致 ArchiveBackend 静默不加载（历史多次复发，见 AGENTS.md「关键操作记忆」）。
 # M1.1：基础 permissive 压缩库（bz2/lzma/zstd/zlib/lz4）为通用压缩后端共享依赖；
-# libarchive-13.dll 与 LGPL libiconv-2.dll 及其传递闭包仅在 UNIONFS_ENABLE_ARCFMT=ON 时打包。
 set(RUNTIME_LOAD_DLLS
     libbz2-1.dll liblzma-5.dll libzstd.dll zlib1.dll liblz4.dll
 )
@@ -75,12 +14,6 @@ set(RUNTIME_LOAD_DLLS
 # 若工具链存在 libz-1.dll，必须一并纳入运行时闭包，避免 archive/btrfs/squashfs 插件加载失败。
 if(EXISTS "${MSYS2_MINGW64_BIN_DIR}/libz-1.dll")
     list(APPEND RUNTIME_LOAD_DLLS libz-1.dll)
-endif()
-if(UNIONFS_ENABLE_ARCFMT)
-    list(APPEND RUNTIME_LOAD_DLLS
-        libarchive-13.dll libb2-1.dll libexpat-1.dll libiconv-2.dll
-        libbrotlidec.dll libbrotlicommon.dll
-    )
 endif()
 if(UNIONFS_BUILD_SFTP)
     list(APPEND RUNTIME_LOAD_DLLS libssh2-1.dll)
@@ -221,26 +154,6 @@ if(NOT UNIONFS_DWARFS_SECTION_READER_DLL STREQUAL "")
     )
     install(SCRIPT "${_fastfs_dwarfs_reader_install_script}")
 endif()
-if(UNIONFS_ENABLE_ARCFMT)
-    unionfs_copy_runtime_dlls(test_overlay)
-
-    # ArchiveBackend 随机读性能基准（手工运行，非测试；对比 XZ/BZ2 vs DwarFS/NTFS）
-    add_executable(bench_archive
-        tests/bench_archive.cpp
-        "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
-        src/backends/archive_backend.cpp
-        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp"
-        ${ARCHIVE_RANDOM_SOURCES}
-    )
-    target_include_directories(bench_archive PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${PLYFS_BACKENDS_DIR}/src
-        ${PLYFS_PLUGINS_GPL_DIR}/src
-        ${MSYS2_MINGW64_INCLUDE_DIR}
-    )
-    target_link_libraries(bench_archive PRIVATE fastfs-cache-root ole32 advapi32 shlwapi psapi bcrypt zstd_decompress ppmd7 lizard shell32 z)
-    unionfs_copy_runtime_dlls(bench_archive)
-endif()
 
 # FA10-OBS-01：只读、无挂载的跨进程 DwarFS 观测；手工运行，不注册 CTest。
 # DwarfsBackend 与动态 dwarfs.dll 属于 GPL-dependent 可选闭包，mit-only 不构建。
@@ -258,60 +171,6 @@ if(UNIONFS_BUILD_DWARFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fast
     target_link_options(bench_fastfs_shared_base PRIVATE -municode)
 endif()
 
-if(UNIONFS_ENABLE_ARCFMT)
-    # AR20：真实经过 ArchiveBackend/.aidx 的随机读状态机（机器可读 JSONL）。
-    # 该 target 只建立测量状态，不清理缓存、不尝试伪造 OS-cold。
-    execute_process(
-        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=12 HEAD
-        OUTPUT_VARIABLE UNIONFS_ARCHIVE_BENCH_COMMIT
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-    if(NOT UNIONFS_ARCHIVE_BENCH_COMMIT)
-        set(UNIONFS_ARCHIVE_BENCH_COMMIT "unknown")
-    endif()
-    add_executable(bench_archive_random
-        tools/archive/bench_archive_random.cpp
-        src/backends/archive_backend.cpp
-        ${ARCHIVE_RANDOM_SOURCES}
-    )
-    target_include_directories(bench_archive_random PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${PLYFS_BACKENDS_DIR}/src
-        ${MSYS2_MINGW64_INCLUDE_DIR}
-    )
-    target_compile_definitions(bench_archive_random PRIVATE
-        UNIONFS_ARCHIVE_BENCH_COMMIT="${UNIONFS_ARCHIVE_BENCH_COMMIT}"
-    )
-    target_link_options(bench_archive_random PRIVATE -municode)
-    target_link_libraries(bench_archive_random PRIVATE
-        fastfs-cache-root
-        ole32 advapi32 shlwapi bcrypt psapi zstd_decompress ppmd7 lizard shell32 z
-    )
-    unionfs_copy_runtime_dlls(bench_archive_random)
-
-    # 7z 算法矩阵基准（手工运行；LZMA2/LZMA1/COPY/BCJ 随机读性能，变体生成见
-    # tools/archive/gen_7z_matrix.py，结果记录 docs/AR/AR-benchmark.md §6）
-    add_executable(bench_7z_matrix
-        tools/archive/bench_7z_matrix.cpp
-        ${ARC_FMT_PLATFORM_SOURCE}
-        src/backends/archive/read_file_remote.cpp
-        src/backends/archive/sha256.cpp
-        src/backends/archive/blob_generation.cpp
-        src/backends/archive/utf8.cpp
-        src/backends/archive/fs_port.cpp
-        src/backends/archive/sevenzip_archive.cpp
-        src/backends/archive/unionfs_cache.cpp
-        src/backends/archive/sidecar_index.cpp
-        src/backends/archive/lz4_api.cpp
-        src/backends/archive/bcj_filters.cpp
-    )
-    target_include_directories(bench_7z_matrix PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${MSYS2_MINGW64_INCLUDE_DIR}
-    )
-    target_link_libraries(bench_7z_matrix PRIVATE bcrypt psapi zstd_decompress ppmd7 lizard)
-endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_gitfs.cpp")
 # gitfs 虚拟 base 性能基准（手工运行；M1 第一任务，见 fast-git-strategy §8.2）：
@@ -383,23 +242,6 @@ target_link_libraries(test_legacy_backend_adapter PRIVATE
     fastfs-contract-adapter
 )
 
-if(UNIONFS_ENABLE_ARCFMT)
-    # FA11 C2：内容库（arcfmt）独立契约测试。
-    # 只链接 arcfmt——若内容库残留任何产品侧符号，链接期即失败（未定义引用），
-    # 因此"可抽出为独立仓"这一主张在构建期就被证明，而不是靠文档承诺。
-    add_executable(test_arcfmt
-        tests/test_arcfmt.cpp
-    )
-    if(NOT _UNIONFS_EXTERNAL_ARCFMT)
-        target_include_directories(test_arcfmt PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/archive
-        )
-    endif()
-    target_include_directories(test_arcfmt PRIVATE
-        ${MSYS2_MINGW64_INCLUDE_DIR}
-    )
-    target_link_libraries(test_arcfmt PRIVATE arcfmt)
-endif()
 
 # M1.1：纯 MIT archive-basic 占位归档后端与插件回归测试（不依赖 src/backends/archive 与 libarchive）
 add_executable(test_archive_basic
@@ -418,11 +260,9 @@ target_link_libraries(test_archive_basic PRIVATE
     lzma
     bz2
 )
-if(NOT UNIONFS_ENABLE_ARCFMT)
     target_compile_definitions(test_archive_basic PRIVATE
         UNIONFS_ARCHIVE_BASIC_IS_ACTIVE_PLUGIN=1
     )
-endif()
 add_dependencies(test_archive_basic archive-backend)
 unionfs_copy_runtime_dlls(test_archive_basic)
 
@@ -595,33 +435,6 @@ target_link_libraries(test_fa14_11 PRIVATE
 )
 add_dependencies(test_fa14_11 udf-backend asar-backend)
 
-if(UNIONFS_ENABLE_ARCFMT)
-    # FA14.12：HTTP Range 远程按需 BlockImagePort + 远程压缩包三级路由回归测试
-    add_executable(test_fa14_12
-        tests/test_fa14_12.cpp
-        src/backends/archive_backend.cpp
-        src/backends/archive_remote_bridge.cpp
-        "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
-        "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
-        "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
-    )
-    target_include_directories(test_fa14_12 PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${PLYFS_BACKENDS_DIR}/src
-        ${MSYS2_MINGW64_INCLUDE_DIR}
-    )
-    target_link_libraries(test_fa14_12 PRIVATE
-        fastfs-block-container
-        vfsbridge
-        arcfmt
-        fastfs-cache-root
-        ws2_32
-        z
-        zstd
-    )
-    unionfs_copy_runtime_dlls(test_fa14_12)
-    add_dependencies(test_fa14_12 archive-backend)
-endif()
 
 # FA14.13：Android Sparse + super.img 容器 + F2FS 只读后端回归测试
 add_executable(test_fa14_13

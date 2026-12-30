@@ -448,4 +448,8 @@ VFSBRIDGE_EXPORT_PLUGIN_ABI()
 
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     vfsbridge_register(FrontendType::Smb, create_smb_frontend, smb_available);
+    vfsbridge_register_frontend_descriptor(
+        FrontendType::Smb,
+        {FRONTEND_CAP_REQUIRES_MISSING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+         FRONTEND_CAP_ZERO_DISK_WRITE, 80});
 }
