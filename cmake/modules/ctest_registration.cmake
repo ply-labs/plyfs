@@ -19,6 +19,8 @@ add_test(NAME test_plyfs_rescue_cli COMMAND test_plyfs_rescue_cli $<TARGET_FILE:
 set_tests_properties(test_plyfs_rescue_cli PROPERTIES TIMEOUT 60)
 add_test(NAME test_slab_fuzz COMMAND test_slab_fuzz)
 add_test(NAME test_cowgit_submount_isolation COMMAND test_cowgit_submount_isolation)
+add_test(NAME test_cowgit_disk_usage COMMAND test_cowgit_disk_usage)
+set_tests_properties(test_cowgit_disk_usage PROPERTIES TIMEOUT 30)
 
 # FA11 C0：依赖方向门禁（可移植层与内容库不得反向依赖产品侧）。
 # 纯 CMake 脚本，无需构建产物；已知债务冻结在 cmake/layer_boundary_baseline.txt。

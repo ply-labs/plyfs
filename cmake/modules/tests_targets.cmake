@@ -1063,6 +1063,11 @@ target_include_directories(test_cowgit_submount_isolation PRIVATE ${CMAKE_CURREN
 target_link_libraries(test_cowgit_submount_isolation PRIVATE cowgit_core)
 unionfs_copy_runtime_dlls(test_cowgit_submount_isolation)
 
+add_executable(test_cowgit_disk_usage tests/test_cowgit_disk_usage.cpp)
+target_include_directories(test_cowgit_disk_usage PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_cowgit_disk_usage PRIVATE cowgit_core)
+unionfs_copy_runtime_dlls(test_cowgit_disk_usage)
+
 # FA15.10：纯 MIT 加密块容器（LUKS2 / VeraCrypt / BitLocker）与 macOS UDIF DMG / APFS 只读端到端测试
 add_executable(test_fa15_10_crypto_and_macos
     tests/test_fa15_10_crypto_and_macos.cpp
