@@ -13,7 +13,7 @@
 #include "sshfs_args.h"
 
 #ifndef PLYFS_VERSION_STRING
-#define PLYFS_VERSION_STRING "0.6.0"
+#define PLYFS_VERSION_STRING "0.7.0"
 #endif
 
 #include <windows.h>
