@@ -280,11 +280,38 @@ void test_update_config_toml() {
     CHECK("get_config_key_string update.channel", get_config_key_string(roundtrip, "update.channel", &got) && got == "beta");
 }
 
+static void test_resolve_manifest_url() {
+    using namespace plyfs::update;
+    std::string url, err;
+    CHECK("default mit stable url",
+          resolve_manifest_url("mit", "stable", "", "", true, &url, &err) &&
+              url == "https://ply-labs.github.io/updates/stable-mit.json");
+    CHECK("default full-gpl beta url",
+          resolve_manifest_url("full-gpl", "beta", "", "", true, &url, &err) &&
+              url == "https://ply-labs.github.io/updates/beta-full-gpl.json");
+    CHECK("env override honored when allowed",
+          resolve_manifest_url("mit", "stable", "", "https://mirror.example/updates/stable-mit.json", true, &url, &err) &&
+              url == "https://mirror.example/updates/stable-mit.json");
+    CHECK("cli override beats env override",
+          resolve_manifest_url("mit", "stable", "https://cli.example/m.json", "https://env.example/m.json", true, &url, &err) &&
+              url == "https://cli.example/m.json");
+    CHECK("http override rejected",
+          !resolve_manifest_url("mit", "stable", "http://insecure.example/m.json", "", true, &url, &err));
+    CHECK("whitespace override rejected",
+          !resolve_manifest_url("mit", "stable", "https://bad.example/m .json", "", true, &url, &err));
+    CHECK("elevated mode ignores env override",
+          resolve_manifest_url("mit", "stable", "", "https://env.example/m.json", false, &url, &err) &&
+              url == "https://ply-labs.github.io/updates/stable-mit.json");
+    CHECK("elevated mode rejects explicit cli override",
+          !resolve_manifest_url("mit", "stable", "https://cli.example/m.json", "", false, &url, &err));
+}
+
 int main() {
     test_sha_vectors();
     test_update_config_toml();
     test_rfc8032_ed25519_vectors();
     test_semver_and_hint();
+    test_resolve_manifest_url();
     test_signed_manifest_policy_from_env();
     std::printf("update_manifest test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

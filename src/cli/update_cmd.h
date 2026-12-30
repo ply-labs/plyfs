@@ -156,6 +156,7 @@ inline int run_update_cli(const char *cli_name,
     bool json = false;
     bool clear_ignore = false;
     std::string ignore_ver;
+    std::string manifest_url_override;
 
     for (int i = 0; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--status") == 0) status_only = true;
@@ -168,6 +169,8 @@ inline int run_update_cli(const char *cli_name,
         else if (std::wcscmp(argv[i], L"--clear-ignore") == 0) clear_ignore = true;
         else if (std::wcscmp(argv[i], L"--ignore") == 0 && i + 1 < argc) {
             ignore_ver = update_wide_to_utf8(argv[++i]);
+        } else if (std::wcscmp(argv[i], L"--manifest-url") == 0 && i + 1 < argc) {
+            manifest_url_override = update_wide_to_utf8(argv[++i]);
         } else if (std::wcscmp(argv[i], L"-h") == 0 || std::wcscmp(argv[i], L"--help") == 0) {
             std::printf(
                 zh_ui
@@ -179,14 +182,16 @@ inline int run_update_cli(const char *cli_name,
                       "  --clear-ignore   清除已忽略的版本\n"
                       "  --stage          仅下载并校验 SHA-256 暂存安装包，不立即启动安装器\n"
                       "  --yes / -y       校验通过后以静默参数启动安装器\n"
-                    : "Usage: %s update [--status | --check | --check-bg | --ignore <ver> | --clear-ignore | --stage | --yes] [--json]\n"
+                      "  --manifest-url   临时覆盖 HTTPS 清单地址（亦支持 PLYFS_UPDATE_MANIFEST_URL，仍强制 Ed25519 验签）\n"
+                    : "Usage: %s update [--status | --check | --check-bg | --ignore <ver> | --clear-ignore | --stage | --yes] [--manifest-url <url>] [--json]\n"
                       "  --status         Show current version, edition/channel, and cached state (offline)\n"
                       "  --check          Fetch and Ed25519-verify the signed update manifest\n"
                       "  --check-bg       Silent background check (honors update.check_interval_hours)\n"
                       "  --ignore <ver>   Ignore notifications for a specific version\n"
                       "  --clear-ignore   Clear ignored version\n"
                       "  --stage          Download & SHA-256 verify installer into staging dir only\n"
-                      "  --yes / -y       Launch verified installer silently\n",
+                      "  --yes / -y       Launch verified installer silently\n"
+                      "  --manifest-url   Override HTTPS manifest URL (or set PLYFS_UPDATE_MANIFEST_URL; Ed25519 verification still enforced)\n",
                 cli_name);
             return 0;
         } else {
@@ -206,6 +211,25 @@ inline int run_update_cli(const char *cli_name,
     }
     const auto keys = plyfs::update::builtin_trusted_keys();
     const std::string cur_ver = current_version ? current_version : "0.0.0";
+    std::string env_manifest_url;
+    if (!apply_elevated) {
+        if (const char *ev = std::getenv("PLYFS_UPDATE_MANIFEST_URL"); ev && *ev) {
+            env_manifest_url = ev;
+        }
+    }
+    std::string effective_manifest_url;
+    std::string url_err;
+    if (!plyfs::update::resolve_manifest_url(
+            meta.edition, cfg.update_channel, manifest_url_override, env_manifest_url,
+            !apply_elevated, &effective_manifest_url, &url_err)) {
+        if (json) {
+            std::printf("{\"ok\":false,\"command\":\"update\",\"error\":\"invalid_manifest_url\",\"message\":\"%s\"}\n",
+                        update_json_escape(url_err).c_str());
+        } else {
+            std::fprintf(stderr, "%s: update: %s\n", cli_name, url_err.c_str());
+        }
+        return 2;
+    }
 
     if (!ignore_ver.empty() || clear_ignore) {
         state.ignored_version = clear_ignore ? std::string() : ignore_ver;
@@ -225,7 +249,7 @@ inline int run_update_cli(const char *cli_name,
     }
 
     if (status_only) {
-        const std::string manifest_url = plyfs::update::default_manifest_url(meta.edition, cfg.update_channel);
+        const std::string &manifest_url = effective_manifest_url;
         if (json) {
             std::printf(
                 "{\"ok\":true,\"command\":\"update\",\"action\":\"status\","
@@ -302,7 +326,7 @@ inline int run_update_cli(const char *cli_name,
         return check_bg ? 0 : 1;
     }
 
-    const std::string manifest_url = plyfs::update::default_manifest_url(meta.edition, cfg.update_channel);
+    const std::string &manifest_url = effective_manifest_url;
     const std::string sig_url = manifest_url + ".sig";
     std::string manifest_bytes, sig_text, http_err;
     if (!plyfs::update::http_get_https_text(manifest_url, &manifest_bytes, &http_err) ||
@@ -494,6 +518,9 @@ inline int run_update_cli(const char *cli_name,
     std::wstring cmd = L"\"" + wpath + L"\"";
     if (yes_flag) {
         cmd += L" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
+        if (apply_elevated || meta.elevated_updater_registered) {
+            cmd += L" /MERGETASKS=\"autoupdate\"";
+        }
     }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
