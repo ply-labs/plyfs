@@ -1843,7 +1843,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
                     "bound carrier leaf (requires in-place mount frontend)\n",
                     !candidate.custom_name.empty()
                         ? candidate.custom_name.c_str()
-                        : vfsbridge_frontend_name(candidate.type));
+                        : vfsbridge_type_name(candidate.type));
                 continue;
             }
             const bool is_custom_ext = !candidate.custom_name.empty();
