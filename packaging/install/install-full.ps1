@@ -2,7 +2,7 @@
 param(
     [string] $Version = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_VERSION)) { $env:PLYFS_VERSION } else { '0.7.0' }),
     [string] $InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_INSTALL_DIR)) { $env:PLYFS_INSTALL_DIR } else { '' }),
-    [string] $RepoOwner = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_OWNER)) { $env:PLYFS_REPO_OWNER } else { 'plyfs' }),
+    [string] $RepoOwner = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_OWNER)) { $env:PLYFS_REPO_OWNER } else { 'ply-labs' }),
     [string] $RepoName = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_NAME)) { $env:PLYFS_REPO_NAME } else { 'plyfs' }),
     [string] $LocalSetupExe = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_LOCAL_SETUP)) { $env:PLYFS_LOCAL_SETUP } else { '' }),
     [string] $Sha256 = '',
@@ -53,7 +53,7 @@ if (-not $NoWinFsp) {
 if ($WithDokany -and -not $NoDokany) {
     Write-Host "  - Pre-selects Dokany 2 driver (LGPL-3.0, optional secondary engine)"
 }
-Write-Host "  - For pure-MIT user-space CLI without UAC, use: irm https://plyfs.github.io/install.ps1 | iex"
+Write-Host "  - For pure-MIT user-space CLI without UAC, use: irm https://ply-labs.github.io/install.ps1 | iex"
 Write-Host ""
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12

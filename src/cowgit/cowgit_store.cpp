@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -1386,6 +1387,115 @@ void rollback_staged_stray_files(const fs::path &stage_dir,
         (void)move_or_copy_entry(it.path(), mount_point / it.path().filename(), nullptr);
     }
     remove_all_force(stage_dir, ec);
+}
+
+std::uint64_t dir_physical_bytes(const fs::path &root) {
+    std::error_code ec;
+    if (root.empty() || !fs::exists(root, ec)) return 0;
+    std::uint64_t total = 0;
+    auto add_file_phys = [&](const fs::path &p) {
+#ifndef _WIN32
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) == 0) {
+            if (S_ISREG(st.st_mode)) {
+                total += (st.st_blocks > 0) ? (static_cast<std::uint64_t>(st.st_blocks) * 512ULL)
+                                            : static_cast<std::uint64_t>(st.st_size);
+            }
+            return;
+        }
+#endif
+        std::error_code fec;
+        if (fs::is_regular_file(p, fec)) {
+            const auto sz = fs::file_size(p, fec);
+            if (!fec) total += static_cast<std::uint64_t>(sz);
+        }
+    };
+    if (fs::is_regular_file(root, ec)) {
+        add_file_phys(root);
+        return total;
+    }
+    for (auto it = fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        add_file_phys(it->path());
+    }
+    return total;
+}
+
+std::uint64_t entry_upper_disk_bytes(const StoreEntry &e) {
+    return dir_physical_bytes(path_from_utf8(e.cow_dir_abs));
+}
+
+std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
+    std::vector<std::pair<std::string, fs::path>> candidates;
+    auto add_candidate = [&](const fs::path &raw) {
+        if (raw.empty()) return;
+        std::error_code ec;
+        if (!fs::exists(raw, ec)) return;
+        const fs::path norm = normalize_abs_path(raw);
+        std::string key = to_generic_string(norm);
+        while (key.size() > 1 && key.back() == '/') key.pop_back();
+#ifdef _WIN32
+        for (char &c : key) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+#endif
+        candidates.emplace_back(std::move(key), norm);
+    };
+
+    if (!e.store_dir_abs.empty()) {
+        add_candidate(path_from_utf8(e.store_dir_abs) / "scratch");
+    }
+    for (const auto &spec : e.scratch_submounts) {
+        const auto eq = spec.find('=');
+        if (eq != std::string::npos && eq + 1 < spec.size()) {
+            add_candidate(path_from_utf8(spec.substr(eq + 1)));
+        }
+    }
+
+    // Sort shortest paths first so parent directories precede nested submount directories.
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto &a, const auto &b) {
+                  if (a.first.size() != b.first.size()) return a.first.size() < b.first.size();
+                  return a.first < b.first;
+              });
+
+    std::vector<std::string> kept_keys;
+    std::uint64_t total = 0;
+    for (const auto &[key, p] : candidates) {
+        bool covered = false;
+        for (const auto &kept : kept_keys) {
+            if (key == kept) {
+                covered = true;
+                break;
+            }
+            if (key.size() > kept.size() &&
+                key.compare(0, kept.size(), kept) == 0 &&
+                key[kept.size()] == '/') {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) continue;
+        kept_keys.push_back(key);
+        total += dir_physical_bytes(p);
+    }
+    return total;
+}
+
+std::string format_human_bytes(std::uint64_t bytes) {
+    char buf[32];
+    const double b = static_cast<double>(bytes);
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return std::string(buf);
 }
 
 } // namespace cowgit

@@ -2,7 +2,7 @@
 param(
     [string] $Version = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_VERSION)) { $env:PLYFS_VERSION } else { '0.7.0' }),
     [string] $InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_INSTALL_DIR)) { $env:PLYFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'PlyFS' }),
-    [string] $RepoOwner = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_OWNER)) { $env:PLYFS_REPO_OWNER } else { 'plyfs' }),
+    [string] $RepoOwner = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_OWNER)) { $env:PLYFS_REPO_OWNER } else { 'ply-labs' }),
     [string] $RepoName = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_NAME)) { $env:PLYFS_REPO_NAME } else { 'plyfs' }),
     [string] $LocalZip = '',
     [string] $LocalGplZip = '',
@@ -111,6 +111,25 @@ if ($Uninstall) {
     }
     Write-Host "Uninstalled PlyFS from $targetRoot"
     return
+}
+
+# Dual-path guard: warn if a system-wide PlyFS installation or service already exists
+$progFiles = [Environment]::GetEnvironmentVariable('ProgramFiles')
+if (-not [string]::IsNullOrWhiteSpace($progFiles)) {
+    $sysRoot = [IO.Path]::GetFullPath((Join-Path $progFiles 'PlyFS')).TrimEnd('\', '/')
+    $sysExe = Join-Path $sysRoot 'bin\plyfs.exe'
+    $hasSysExe = Test-Path -LiteralPath $sysExe -PathType Leaf
+    $hasBrokerSvc = $null -ne (Get-Service -Name 'PlyfsBrokerSvc' -ErrorAction SilentlyContinue)
+    if (($hasSysExe -or $hasBrokerSvc) -and -not [string]::Equals($targetRoot, $sysRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $sysVer = ''
+        if ($hasSysExe) {
+            try { $sysVer = (& $sysExe --version 2>&1 | Out-String).Trim() } catch { $sysVer = '' }
+        }
+        $verNote = if ($sysVer) { " ($sysVer)" } else { '' }
+        Write-Warning "Detected existing system-wide PlyFS installation at $sysRoot$verNote (or PlyfsBrokerSvc)."
+        Write-Warning "Installing user-scoped PlyFS into $targetRoot creates a second copy and may cause PATH/version split-brain."
+        Write-Warning "Recommended: upgrade the system installation via 'plyfs update --apply' or 'irm https://ply-labs.github.io/install-full.ps1 | iex'."
+    }
 }
 
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$') {
@@ -261,7 +280,7 @@ try {
     if (-not $WithGplPlugins) {
         Write-Host ""
         Write-Host "Tip: Need --cow/--rw mounts, WinFsp 2.2 / Dokany 2 drivers, or DwarFS/NTFS/writable-Ext4 plugins? Upgrade to Full-GPL Desktop:"
-        Write-Host "  irm https://plyfs.github.io/install-full.ps1 | iex"
+        Write-Host "  irm https://ply-labs.github.io/install-full.ps1 | iex"
     }
 } finally {
     if (Test-Path -LiteralPath $tempWork) {

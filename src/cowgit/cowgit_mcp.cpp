@@ -952,36 +952,13 @@ std::string handle_tool_call(const std::string &tool_name,
         const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
         std::vector<StoreEntry> entries;
         load_registry(cg_root, &entries);
-        auto dir_size = [](const fs::path &dir) -> std::uint64_t {
-            std::uint64_t bytes = 0;
-            std::error_code ec;
-            if (dir.empty() || !fs::exists(dir, ec)) return 0;
-            for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
-                 it != end; it.increment(ec)) {
-                if (ec) { ec.clear(); continue; }
-                if (it->is_regular_file(ec)) {
-                    auto sz = it->file_size(ec);
-                    if (!ec) bytes += static_cast<std::uint64_t>(sz);
-                }
-            }
-            return bytes;
-        };
         std::uint64_t total_upper = 0, total_scratch = 0;
         std::ostringstream os;
         os << "{\"ok\":true,\"entries\":[";
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const auto &e = entries[i];
-            const std::uint64_t ub = dir_size(path_from_utf8(e.cow_dir_abs));
-            std::uint64_t sb = 0;
-            for (const auto &spec : e.scratch_submounts) {
-                const auto eq = spec.find('=');
-                if (eq != std::string::npos && eq + 1 < spec.size()) {
-                    sb += dir_size(path_from_utf8(spec.substr(eq + 1)));
-                }
-            }
-            if (!e.store_dir_abs.empty()) {
-                sb += dir_size(path_from_utf8(e.store_dir_abs) / "scratch");
-            }
+            const std::uint64_t ub = entry_upper_disk_bytes(e);
+            const std::uint64_t sb = entry_scratch_disk_bytes(e);
             total_upper += ub;
             total_scratch += sb;
             if (i > 0) os << ",";
@@ -2009,9 +1986,15 @@ std::string handle_tool_call(const std::string &tool_name,
         os << "{\"ok\":true,\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
            << ",\"worktrees\":[";
         bool first = true;
+        std::uint64_t total_upper = 0;
+        std::uint64_t total_scratch = 0;
         for (const auto &e : all) {
             if (e.kind != EntryKind::Worktree) continue;
             const MountStatus st = engine_status(e);
+            const std::uint64_t ubytes = entry_upper_disk_bytes(e);
+            const std::uint64_t sbytes = entry_scratch_disk_bytes(e);
+            total_upper += ubytes;
+            total_scratch += sbytes;
             if (!first) os << ",";
             first = false;
             os << "{\"id\":" << json::quote(e.id)
@@ -2026,9 +2009,17 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"desired_state\":" << json::quote(e.desired_state.empty() ? "mounted" : e.desired_state)
                << ",\"pending_remount\":" << ((!st.mounted && e.desired_state != "unmounted") ? "true" : "false")
                << ",\"pid\":" << st.pid
+               << ",\"upper_bytes\":" << ubytes
+               << ",\"upper_human\":" << json::quote(format_human_bytes(ubytes))
+               << ",\"scratch_bytes\":" << sbytes
+               << ",\"scratch_human\":" << json::quote(format_human_bytes(sbytes))
                << ",\"share_ignored\":" << json::string_array(e.share_ignored) << "}";
         }
-        os << "]}";
+        os << "],\"total_upper_bytes\":" << total_upper
+           << ",\"total_upper_human\":" << json::quote(format_human_bytes(total_upper))
+           << ",\"total_scratch_bytes\":" << total_scratch
+           << ",\"total_scratch_human\":" << json::quote(format_human_bytes(total_scratch))
+           << "}";
         return make_tool_result(os.str(), false);
     }
 
