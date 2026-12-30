@@ -30,9 +30,33 @@
 // 注册表（函数内静态 = 延迟初始化，避免跨翻译单元静态初始化顺序问题）
 // ------------------------------------------------------------------
 struct FrontendReg {
-    VfsFrontendCreator creator;
-    VfsFrontendAvailable available;
+    VfsFrontendCreator creator = nullptr;
+    VfsFrontendAvailable available = nullptr;
+    uint32_t capabilities = FRONTEND_CAP_NONE;
+    int32_t priority = 0;
+    bool has_explicit_descriptor = false;
 };
+
+static FrontendDescriptor default_frontend_descriptor(FrontendType type) {
+    switch (type) {
+    case FrontendType::WinFsp:
+        return {FRONTEND_CAP_WRITABLE_OVERLAY | FRONTEND_CAP_SINGLE_LAYER_WRITABLE |
+                FRONTEND_CAP_REQUIRES_MISSING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                FRONTEND_CAP_ZERO_DISK_WRITE, 100};
+    case FrontendType::Smb:
+        return {FRONTEND_CAP_REQUIRES_MISSING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                FRONTEND_CAP_ZERO_DISK_WRITE, 80};
+    case FrontendType::Dokan:
+        return {FRONTEND_CAP_WRITABLE_OVERLAY | FRONTEND_CAP_SINGLE_LAYER_WRITABLE |
+                FRONTEND_CAP_REQUIRES_EXISTING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                FRONTEND_CAP_ZERO_DISK_WRITE, 60};
+    case FrontendType::ProjFs:
+        return {FRONTEND_CAP_PREOPENED_READONLY_LOWER |
+                FRONTEND_CAP_REQUIRES_EXISTING_DIR, 40};
+    default:
+        return {FRONTEND_CAP_NONE, 0};
+    }
+}
 
 static std::mutex &registry_mutex() {
     static std::mutex mu;
@@ -66,7 +90,25 @@ void vfsbridge_register(
     if (!creator)
         return;
     std::lock_guard<std::mutex> lk(registry_mutex());
-    registry()[type] = {creator, available_fn};
+    auto &entry = registry()[type];
+    entry.creator = creator;
+    entry.available = available_fn;
+    if (!entry.has_explicit_descriptor) {
+        const auto def = default_frontend_descriptor(type);
+        entry.capabilities = def.capabilities;
+        entry.priority = def.priority;
+    }
+}
+
+void vfsbridge_register_frontend_descriptor(
+    FrontendType type,
+    const FrontendDescriptor &desc)
+{
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto &entry = registry()[type];
+    entry.capabilities = desc.capabilities;
+    entry.priority = desc.priority;
+    entry.has_explicit_descriptor = true;
 }
 
 void vfsbridge_register_frontend_by_name(
@@ -80,7 +122,54 @@ void vfsbridge_register_frontend_by_name(
     if (key.empty() || key == "auto" || key == "winfsp" || key == "projfs" || key == "dokan")
         return;
     std::lock_guard<std::mutex> lk(registry_mutex());
-    named_frontend_registry()[std::move(key)] = {creator, available_fn};
+    auto &entry = named_frontend_registry()[std::move(key)];
+    entry.creator = creator;
+    entry.available = available_fn;
+}
+
+void vfsbridge_register_named_frontend_descriptor(
+    const char *name,
+    const FrontendDescriptor &desc)
+{
+    if (!name)
+        return;
+    std::string key = normalize_frontend_name(name);
+    if (key.empty())
+        return;
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto &entry = named_frontend_registry()[std::move(key)];
+    entry.capabilities = desc.capabilities;
+    entry.priority = desc.priority;
+    entry.has_explicit_descriptor = true;
+}
+
+uint32_t vfsbridge_frontend_capabilities(FrontendType type)
+{
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto it = registry().find(type);
+    if (it != registry().end() && (it->second.has_explicit_descriptor || it->second.creator)) {
+        return it->second.capabilities;
+    }
+    return default_frontend_descriptor(type).capabilities;
+}
+
+uint32_t vfsbridge_frontend_capabilities_by_name(const char *name)
+{
+    if (!name)
+        return FRONTEND_CAP_NONE;
+    const std::string key = normalize_frontend_name(name);
+    if (key == "winfsp") return vfsbridge_frontend_capabilities(FrontendType::WinFsp);
+    if (key == "projfs") return vfsbridge_frontend_capabilities(FrontendType::ProjFs);
+    if (key == "dokan")  return vfsbridge_frontend_capabilities(FrontendType::Dokan);
+    if (key == "smb" || key == "smb3" || key == "smb-loopback") {
+        return vfsbridge_frontend_capabilities(FrontendType::Smb);
+    }
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto it = named_frontend_registry().find(key);
+    if (it != named_frontend_registry().end()) {
+        return it->second.capabilities;
+    }
+    return FRONTEND_CAP_NONE;
 }
 
 extern "C" void vfsbridge_register_named_frontend_c(
@@ -298,6 +387,39 @@ const char *vfsbridge_type_name(FrontendType type) {
     }
 }
 
+FrontendType vfsbridge_select_frontend(
+    uint32_t required_caps,
+    uint32_t forbidden_caps)
+{
+    struct Candidate {
+        FrontendType type;
+        VfsFrontendAvailable available;
+        int32_t priority;
+    };
+    std::vector<Candidate> candidates;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        for (const auto &kv : registry()) {
+            if (!kv.second.creator) continue;
+            const uint32_t caps = kv.second.capabilities;
+            if ((caps & required_caps) != required_caps) continue;
+            if ((caps & forbidden_caps) != 0) continue;
+            candidates.push_back({kv.first, kv.second.available, kv.second.priority});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+                  if (a.priority != b.priority) return a.priority > b.priority;
+                  return static_cast<int>(a.type) < static_cast<int>(b.type);
+              });
+    for (const auto &c : candidates) {
+        if (!c.available || c.available()) {
+            return c.type;
+        }
+    }
+    return FrontendType::Auto;
+}
+
 std::unique_ptr<VfsFrontend> create_vfsbridge(
     FrontendType type,
     const FrontendConfig &config,
@@ -317,33 +439,36 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
         (!config.upper_backend_name.empty() &&
          normalize_backend_name(config.upper_backend_name) != "ntfs");
 
+    uint32_t required_caps = FRONTEND_CAP_NONE;
+    if (config.preopened_readonly_lower) {
+        required_caps |= FRONTEND_CAP_PREOPENED_READONLY_LOWER;
+    }
+    if (needs_writable_backend_frontend) {
+        required_caps |= FRONTEND_CAP_SINGLE_LAYER_WRITABLE;
+    }
+
     FrontendType resolved = type;
     if (type == FrontendType::Auto) {
-        if (config.preopened_readonly_lower) {
-            if (frontend_available(FrontendType::ProjFs))
-                resolved = FrontendType::ProjFs;
-            else
-                return fail("preopened readonly lower requires ProjFS");
-        } else if (frontend_available(FrontendType::WinFsp)) {
-            resolved = FrontendType::WinFsp;
-        } else if (!needs_writable_backend_frontend &&
-                   frontend_available(FrontendType::Smb)) {
-            resolved = FrontendType::Smb;
-        } else if (frontend_available(FrontendType::Dokan)) {
-            resolved = FrontendType::Dokan;
-        } else if (!needs_writable_backend_frontend &&
-                   frontend_available(FrontendType::ProjFs)) {
-            resolved = FrontendType::ProjFs;
-        } else {
+        resolved = vfsbridge_select_frontend(required_caps);
+        if (resolved == FrontendType::Auto) {
+            if (config.preopened_readonly_lower)
+                return fail("no registered frontend supports preopened readonly lower");
+            if (needs_writable_backend_frontend)
+                return fail("no registered frontend supports single-layer writable backend");
             return fail("no filesystem frontend available");
         }
     }
 
-    if (needs_writable_backend_frontend && resolved == FrontendType::ProjFs)
-        return fail("single-layer writable backend is not supported by ProjFS");
+    const uint32_t resolved_caps = vfsbridge_frontend_capabilities(resolved);
+    if (needs_writable_backend_frontend &&
+        (resolved_caps & FRONTEND_CAP_SINGLE_LAYER_WRITABLE) == 0) {
+        return fail("selected frontend does not support single-layer writable backend");
+    }
 
-    if (config.preopened_readonly_lower && resolved != FrontendType::ProjFs)
-        return fail("preopened readonly lower requires ProjFS");
+    if (config.preopened_readonly_lower &&
+        (resolved_caps & FRONTEND_CAP_PREOPENED_READONLY_LOWER) == 0) {
+        return fail("selected frontend does not support preopened readonly lower");
+    }
 
     VfsFrontendCreator creator = nullptr;
     {

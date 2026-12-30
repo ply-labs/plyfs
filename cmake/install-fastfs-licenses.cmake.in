@@ -21,7 +21,6 @@ set(_rel4_msys_licenses "${_rel4_mingw_prefix}/share/licenses")
 
 set(_rel4_package_mode "@UNIONFS_PACKAGE_MODE@")
 set(_rel4_project_version "@PROJECT_VERSION@")
-set(_rel4_enable_arcfmt "@UNIONFS_ENABLE_ARCFMT@")
 set(_rel4_build_winfsp "@UNIONFS_BUILD_WINFSP@")
 set(_rel4_build_dokan "@UNIONFS_BUILD_DOKAN@")
 set(_rel4_build_dwarfs "@UNIONFS_BUILD_DWARFS@")
@@ -105,16 +104,6 @@ set(_rel4_msys_runtime_files
     "zlib/LICENSE"
     "zstd/LICENSE"
 )
-if(_rel4_enable_arcfmt)
-    list(APPEND _rel4_msys_runtime_files
-        "libarchive/LICENSE"
-        "libb2/LICENSE"
-        "libiconv/COPYING.LIB"
-        "libiconv/README"
-        "expat/COPYING"
-        "brotli/LICENSE"
-    )
-endif()
 foreach(_rel IN LISTS _rel4_msys_runtime_files)
     _rel4_install_exact(
         "${_rel4_msys_licenses}/${_rel}"
@@ -133,16 +122,6 @@ _rel4_install_exact(
 set(_rel4_embedded_files
     "libsquash-BSD-2-Clause.txt"
 )
-if(_rel4_enable_arcfmt)
-    list(APPEND _rel4_embedded_files
-        "rar5-BSD-2-Clause.txt"
-        "blake2-CC0-Apache2.txt"
-        "ppmd7-PublicDomain.txt"
-        "zstd-embedded-BSD-3-Clause.txt"
-        "bcj-0BSD.txt"
-        "lizard-BSD-2-Clause.txt"
-    )
-endif()
 foreach(_fname IN LISTS _rel4_embedded_files)
     _rel4_install_exact(
         "${_rel4_src_root}/third_party/licenses/${_fname}"
@@ -246,16 +225,6 @@ if(_rel4_build_sftp)
         "libcrypto-4-x64.dll"
     )
 endif()
-if(_rel4_enable_arcfmt)
-    list(APPEND _rel4_known_bin_dlls
-        "libarchive-13.dll"
-        "libb2-1.dll"
-        "libexpat-1.dll"
-        "libiconv-2.dll"
-        "libbrotlidec.dll"
-        "libbrotlicommon.dll"
-    )
-endif()
 set(_rel4_extra_reader_dlls)
 file(GLOB _rel4_installed_bin_dlls LIST_DIRECTORIES false "${_rel4_bindir}/*.dll")
 foreach(_dll_path IN LISTS _rel4_installed_bin_dlls)
@@ -297,15 +266,6 @@ if(_rel4_build_dwarfs)
 ")
 endif()
 if(_rel4_plugin_section STREQUAL "")
-    if(_rel4_enable_arcfmt)
-        set(_rel4_plugin_section
-"  No GPL/LGPL optional frontend or backend plugins (winfsp-frontend.dll,
-  dokany-frontend.dll, dwarfs-backend.dll) are included in this build.
-  IMPORTANT: As detailed in Section 2, both full and mit-only packages still
-  ship MinGW-w64 GCC runtime DLLs (GPL-3.0-or-later WITH GCC-exception-3.1)
-  and libiconv-2.dll (LGPL-2.1-or-later).
-")
-    else()
         set(_rel4_plugin_section
 "  No GPL/LGPL optional frontend or backend plugins (winfsp-frontend.dll,
   dokany-frontend.dll, dwarfs-backend.dll) are included in this build.
@@ -313,7 +273,6 @@ if(_rel4_plugin_section STREQUAL "")
   IMPORTANT: As detailed in Section 2, this package still ships MinGW-w64
   GCC runtime DLLs (GPL-3.0-or-later WITH GCC-exception-3.1).
 ")
-    endif()
 endif()
 
 if(NOT _rel4_dwarfs_reader_dll STREQUAL "" OR _rel4_extra_reader_dlls)
@@ -351,72 +310,12 @@ else()
 "  No external dwarfs.dll section reader is bundled in this installation prefix.\n")
 endif()
 
-if(_rel4_enable_arcfmt)
-    set(_rel4_arcfmt_runtime_section
-"  - bin/libarchive-13.dll (mingw-w64-x86_64-libarchive)
-      License : BSD-3-Clause
-      Texts   : licenses/runtime/libarchive/LICENSE
-      Note    : Dynamically loaded via LoadLibraryW by archive-backend.dll.
-
-  - bin/libb2-1.dll (mingw-w64-x86_64-libb2)
-      License : CC0-1.0 (Universal)
-      Texts   : licenses/runtime/libb2/LICENSE
-
-  - bin/libexpat-1.dll (mingw-w64-x86_64-expat)
-      License : MIT
-      Texts   : licenses/runtime/expat/COPYING
-
-  - bin/libiconv-2.dll (mingw-w64-x86_64-libiconv)
-      License : LGPL-2.1-or-later (imported dynamically by libarchive-13.dll)
-      Texts   : licenses/runtime/libiconv/COPYING.LIB
-                licenses/runtime/libiconv/README
-      Notice  : Under LGPL-2.1, users may replace libiconv-2.dll with an
-                interface-compatible modified version. Corresponding source code
-                for GNU libiconv / MSYS2 package is available upstream at
-                https://ftp.gnu.org/pub/gnu/libiconv/ and
-                https://github.com/msys2/MINGW-packages (mingw-w64-libiconv).
-
-  - bin/libbrotlidec.dll, bin/libbrotlicommon.dll (mingw-w64-x86_64-brotli)
-      License : MIT
-      Texts   : licenses/runtime/brotli/LICENSE
-      Note    : Dynamically loaded by archive-backend.dll for 7z Brotli codec
-                (04f71102); libbrotlicommon.dll is imported by libbrotlidec.dll.
-")
-    set(_rel4_arcfmt_embedded_section
-"  - RAR5 Decoder (archive-backend.dll)
-      License : BSD-2-Clause
-      Texts   : licenses/embedded/rar5-BSD-2-Clause.txt
-
-  - BLAKE2 Reference Implementation (archive-backend.dll)
-      License : CC0-1.0 (chosen from CC0 / OpenSSL / Apache-2.0)
-      Texts   : licenses/embedded/blake2-CC0-Apache2.txt
-
-  - PPMd7 / PPMdH Codec (archive-backend.dll)
-      License : Public Domain
-      Texts   : licenses/embedded/ppmd7-PublicDomain.txt
-
-  - Zstandard Decompression Subset (archive-backend.dll)
-      License : BSD-3-Clause (chosen from BSD-3-Clause / GPL-2.0)
-      Texts   : licenses/embedded/zstd-embedded-BSD-3-Clause.txt
-
-  - BCJ Architecture Filters Decode Subset (archive-backend.dll)
-      License : 0BSD (ported from XZ Utils simple filters)
-      Texts   : licenses/embedded/bcj-0BSD.txt
-
-  - Lizard Decompression Subset & xxHash (archive-backend.dll)
-      License : BSD-2-Clause (only lib/ subset; no GPLv2 programs/)
-      Texts   : licenses/embedded/lizard-BSD-2-Clause.txt
-")
-    set(_rel4_archive_plugin_line
-        "  - plugins/archive-backend.dll   (MIT + embedded permissive codecs; runtime LoadLibrary)")
-else()
     set(_rel4_arcfmt_runtime_section
 "  (Pure-MIT archive-basic build: libarchive-13.dll and libiconv-2.dll is NOT bundled.)
 ")
     set(_rel4_arcfmt_embedded_section "")
     set(_rel4_archive_plugin_line
         "  - plugins/archive-backend.dll   (MIT archive-basic placeholder: native ZIP/TAR via zlib1.dll; no libarchive/libiconv bundled)")
-endif()
 
 if(_rel4_build_sftp)
     set(_rel4_sftp_runtime_section
@@ -441,7 +340,7 @@ endif()
 set(_rel4_notices_content
 "THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 ==========================================
-Product      : dwarfs-union / FastFS
+Product      : plyfs
 Version      : ${_rel4_project_version}
 Package Mode : ${_rel4_package_mode}
 Manifest     : licenses/package-licenses.json

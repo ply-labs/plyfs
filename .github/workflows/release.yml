@@ -32,7 +32,7 @@ jobs:
           path: plyfs
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           ref: ${{ github.ref }}
           path: backends
       - run: |
@@ -86,7 +86,7 @@ jobs:
           path: plyfs
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           ref: ${{ github.ref }}
           path: backends
       - run: |
@@ -126,7 +126,7 @@ jobs:
           path: plyfs
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           ref: ${{ github.ref }}
           path: backends
       - run: |
@@ -210,7 +210,7 @@ jobs:
           path: plyfs
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           ref: ${{ github.ref }}
           path: plyfs-backends
       - uses: msys2/setup-msys2@v2
@@ -220,7 +220,7 @@ jobs:
       - shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -267,12 +267,12 @@ jobs:
           path: plyfs
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           ref: ${{ github.ref }}
           path: plyfs-backends
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-plugins-gpl
+          repository: ply-labs/plyfs-plugins-gpl
           ref: ${{ github.ref }}
           path: plyfs-plugins-gpl
       - id: reader-plan
@@ -282,7 +282,7 @@ jobs:
           $forceRebuild = '${{ inputs.rebuild_dwarfs_reader }}' -eq 'true'
           $manifestPath = 'plyfs-plugins-gpl/src/dwarfs/prebuilt-reader.json'
           $mode = 'build'
-          $repo = 'plyfs/plyfs-plugins-gpl'
+          $repo = 'ply-labs/plyfs-plugins-gpl'
           $tag = ''
           $asset = 'dwarfs.dll'
           $sha = ''
@@ -390,7 +390,7 @@ jobs:
           READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
           test -f "$READER_DLL"
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh

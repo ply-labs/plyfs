@@ -8,30 +8,8 @@ set(UNIONFS_PLYFS_FETCH_URL "" CACHE STRING
     "Optional FetchContent Git repository or archive URL for plyfs")
 set(UNIONFS_PLYFS_FETCH_TAG "" CACHE STRING
     "Optional FetchContent Git tag/commit for plyfs")
-set(UNIONFS_ARCFMT_DIR "" CACHE PATH
-    "Optional local arcfmt source/cmake or install prefix override")
-set(UNIONFS_ARCFMT_FETCH_URL "" CACHE STRING
-    "Optional FetchContent Git repository or archive URL for arcfmt")
-set(UNIONFS_ARCFMT_FETCH_TAG "" CACHE STRING
-    "Optional FetchContent Git tag/commit for arcfmt")
-
-# M1.1：若完整 arcfmt 源码缺失且未配置外部路径/FetchContent，自动降级为纯 MIT archive-basic。
-if(UNIONFS_ENABLE_ARCFMT AND
-   UNIONFS_ARCFMT_DIR STREQUAL "" AND
-   UNIONFS_ARCFMT_FETCH_URL STREQUAL "" AND
-   NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/archive/file_image.h")
-    message(WARNING
-        "未检测到 src/backends/archive/file_image.h 且未设置 UNIONFS_ARCFMT_DIR/FETCH_URL；"
-        "自动降级 UNIONFS_ENABLE_ARCFMT=OFF（启用纯 MIT archive-basic 占位插件）。")
-    set(UNIONFS_ENABLE_ARCFMT OFF)
-endif()
-message(STATUS "Archive 引擎模式: UNIONFS_ENABLE_ARCFMT=${UNIONFS_ENABLE_ARCFMT}")
-if(NOT UNIONFS_ENABLE_ARCFMT)
-    add_compile_definitions(UNIONFS_DISABLE_ARCFMT=1)
-endif()
-
+add_compile_definitions(UNIONFS_DISABLE_ARCFMT=1)
 set(_UNIONFS_EXTERNAL_PLYFS FALSE)
-set(_UNIONFS_EXTERNAL_ARCFMT FALSE)
 
 # ================================================================
 # 抽象层：vfsbridge.dll / 外部 plyfs::plyfs（MIT 纯净核心，无任何 GPL 接触）

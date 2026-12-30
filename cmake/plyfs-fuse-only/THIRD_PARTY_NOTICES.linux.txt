@@ -1,4 +1,4 @@
-plyfs (Linux FUSE3 Pure-MIT Package: linux-mit-fuse3)
+plyfs (Linux FUSE3 Package: MIT Core + libfuse3 LGPL-2.1-only)
 Third-Party Notices and License Boundary Summary
 ==================================================
 
@@ -6,9 +6,9 @@ Disclaimer: This file records factual build, link, and runtime loading relations
 the Linux FUSE3 distribution slice and does not constitute formal legal advice.
 
 1. First-Party Project Components (MIT License, see LICENSE)
-   - plyfs (https://github.com/plyfs/plyfs): VFS core, C11 ABI, FUSE3 frontend,
+   - plyfs (https://github.com/ply-labs/plyfs): VFS core, C11 ABI, FUSE3 frontend,
      control plane, overlay store, and unified POSIX CLI.
-   - plyfs-backends (https://github.com/plyfs/plyfs-backends): pure-MIT container and
+   - plyfs-backends (https://github.com/ply-labs/plyfs-backends): pure-MIT container and
      filesystem parsers (ISO9660, UDF, ASAR, WIM, Ext2/3/4, exFAT, EROFS, F2FS, APFS,
      Btrfs, XFS, QCOW2, VHD/VHDX, DMG, GPT/MBR, Android Sparse/super, HTTP Range) and
      plyfs-inspect CLI.
@@ -18,9 +18,11 @@ the Linux FUSE3 distribution slice and does not constitute formal legal advice.
      * glibc distribution (.tar.gz / .deb / .rpm): dynamically links system libfuse3.
        Users can replace libfuse3 with any ABI-compatible modified library.
      * static musl distribution (.tar.gz / .apk): statically links libfuse3.a together
-       with 100% open-source MIT PlyFS source code. Complete corresponding build scripts
-       and source code are published at https://github.com/plyfs/plyfs and
-       https://github.com/plyfs/plyfs-backends so any user can rebuild and relink against
+       with 100% open-source MIT PlyFS source code (satisfying LGPL-2.1 §6(a) relinkability
+       via published source; closed-source downstream products should use dynamic libfuse3
+       rather than statically linking libfuse3.a). Complete corresponding build scripts
+       and source code are published at https://github.com/ply-labs/plyfs and
+       https://github.com/ply-labs/plyfs-backends so any user can rebuild and relink against
        a modified libfuse3 in full compliance with LGPL-2.1.
      * Note: Non-root FUSE3 mounting invokes the host system's setuid `fusermount3` helper.
    - zlib (libz): Zlib License

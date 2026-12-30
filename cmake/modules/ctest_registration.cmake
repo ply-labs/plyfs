@@ -33,17 +33,9 @@ add_test(NAME fastfs_layer_boundary
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_layer_boundaries.cmake")
 set_tests_properties(fastfs_layer_boundary PROPERTIES TIMEOUT 60)
 
-if(UNIONFS_ENABLE_ARCFMT)
-    add_test(NAME test_overlay COMMAND test_overlay)
-    add_test(NAME test_gitfs_contract COMMAND test_overlay --gitfs-only)
-    add_test(NAME test_fa01_format_probe COMMAND test_overlay --fa01-format-probe-only)
-endif()
 add_test(NAME test_capi COMMAND test_capi)
 add_test(NAME test_fastfs_contract COMMAND test_fastfs_contract)
 add_test(NAME test_legacy_backend_adapter COMMAND test_legacy_backend_adapter)
-if(UNIONFS_ENABLE_ARCFMT)
-    add_test(NAME test_arcfmt COMMAND test_arcfmt)
-endif()
 add_test(NAME test_archive_basic COMMAND test_archive_basic)
 set_tests_properties(test_archive_basic PROPERTIES TIMEOUT 60)
 add_test(NAME test_plyfs COMMAND test_plyfs)
@@ -64,10 +56,6 @@ if(TARGET test_fa14_08)
 endif()
 add_test(NAME test_fa14_10 COMMAND test_fa14_10)
 add_test(NAME test_fa14_11 COMMAND test_fa14_11)
-if(UNIONFS_ENABLE_ARCFMT)
-    add_test(NAME test_fa14_12 COMMAND test_fa14_12)
-    set_tests_properties(test_fa14_12 PROPERTIES TIMEOUT 60)
-endif()
 add_test(NAME test_fa14_13 COMMAND test_fa14_13)
 add_test(NAME test_fa14_14 COMMAND test_fa14_14)
 set_tests_properties(test_fa14_14 PROPERTIES TIMEOUT 60)
@@ -1174,21 +1162,9 @@ endif()
 if(TARGET test_fastgit_sl4_plugin_adoption)
     unionfs_configure_test(test_fastgit_sl4_plugin_adoption)
 endif()
-if(UNIONFS_ENABLE_ARCFMT)
-    unionfs_configure_test(test_overlay)
-    unionfs_configure_test(test_gitfs_contract)
-    unionfs_configure_test(test_fa01_format_probe)
-    unionfs_configure_test(test_arcfmt)
-    unionfs_configure_test(test_fa14_12)
-endif()
 
 # test_overlay 包含本地 GitFS/Archive 集成回归，正常约 150 秒；保留足够余量，
 # 防止外部工具异常时无限等待。注入测试会启动子进程，统一限制为 120 秒。
-if(UNIONFS_ENABLE_ARCFMT)
-    set_tests_properties(test_overlay PROPERTIES TIMEOUT 600 RESOURCE_LOCK "archive_cache")
-    set_tests_properties(test_gitfs_contract PROPERTIES TIMEOUT 180 RESOURCE_LOCK "archive_cache")
-    set_tests_properties(test_fa01_format_probe PROPERTIES TIMEOUT 60 RESOURCE_LOCK "archive_cache")
-endif()
 if(UNIONFS_BUILD_INJECT)
 set_tests_properties(
     test_inject_snapshot
@@ -1480,9 +1456,6 @@ endif()
 if(TARGET test_fa14_08)
     list(APPEND _ci_gate_targets test_fa14_08)
 endif()
-if(UNIONFS_ENABLE_ARCFMT)
-    list(APPEND _ci_gate_targets test_overlay test_arcfmt test_fa14_12)
-endif()
 if(TARGET test_ntfs_backend)
     list(APPEND _ci_gate_targets test_ntfs_backend)
 endif()
@@ -1495,20 +1468,6 @@ add_custom_target(ci-gate DEPENDS ${_ci_gate_targets})
 # （UNIONFS_TEST_WORK_ROOT 等）与 SKIP_RETURN_CODE 语义；裸命令行方式会因
 # 缺少门禁环境变量必失败，且会把 test_mount 的跳过当失败。正则避免 ^|$，
 # cmd.exe 会吞掉它们；test_overlay/test_mount 无同名子串测试。
-if(UNIONFS_ENABLE_ARCFMT)
-    if(TARGET test_mount)
-        add_custom_target(check
-            COMMAND ${CMAKE_CTEST_COMMAND} -R test_overlay --output-on-failure
-            COMMAND ${CMAKE_CTEST_COMMAND} -R test_mount --output-on-failure
-            DEPENDS test_overlay test_mount
-        )
-    else()
-        add_custom_target(check
-            COMMAND ${CMAKE_CTEST_COMMAND} -R test_overlay --output-on-failure
-            DEPENDS test_overlay
-        )
-    endif()
-else()
     if(TARGET test_mount)
         add_custom_target(check
             COMMAND ${CMAKE_CTEST_COMMAND} -R test_archive_basic --output-on-failure
@@ -1521,4 +1480,3 @@ else()
             DEPENDS test_archive_basic
         )
     endif()
-endif()

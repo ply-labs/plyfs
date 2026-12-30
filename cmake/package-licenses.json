@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "disclaimer": "Engineering license and notices manifest for dwarfs-union / FastFS. This file summarizes factual build, link, and runtime loading relationships and does not constitute legal advice. Formal legal review is required before public or commercial redistribution.",
+  "disclaimer": "Engineering license and notices manifest for plyfs / plyfs. This file summarizes factual build, link, and runtime loading relationships and does not constitute legal advice. Formal legal review is required before public or commercial redistribution.",
   "project": {
     "name": "plyfs",
     "spdx": "MIT",
@@ -35,7 +35,10 @@
         "licenses/runtime/gcc-libs/COPYING3",
         "licenses/runtime/gcc-libs/COPYING.RUNTIME"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "MinGW-w64 GCC SEH exception/runtime support imported by installed executables and DLLs.",
       "obligations": "Redistribute COPYING3 and GCC Runtime Library Exception 3.1 (COPYING.RUNTIME) with both full and mit-only packages."
     },
@@ -48,7 +51,10 @@
         "licenses/runtime/gcc-libs/COPYING3",
         "licenses/runtime/gcc-libs/COPYING.RUNTIME"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "MinGW-w64 libstdc++ C++ standard library runtime imported by installed executables and DLLs.",
       "obligations": "Redistribute COPYING3 and GCC Runtime Library Exception 3.1 (COPYING.RUNTIME) with both full and mit-only packages."
     },
@@ -60,21 +66,12 @@
       "installed_licenses": [
         "licenses/runtime/libwinpthread/COPYING"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "MinGW-w64 POSIX threads runtime imported by installed executables and plugin DLLs.",
       "obligations": "Preserve copyright notice and COPYING permission text."
-    },
-    {
-      "dll": "libarchive-13.dll",
-      "package": "mingw-w64-x86_64-libarchive",
-      "spdx": "BSD-3-Clause",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/libarchive/LICENSE"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Loaded at runtime via LoadLibraryW by archive-backend.dll for fallback archive format handling.",
-      "obligations": "Preserve copyright notices and LICENSE conditions."
     },
     {
       "dll": "libbz2-1.dll",
@@ -84,7 +81,10 @@
       "installed_licenses": [
         "licenses/runtime/bzip2/LICENSE"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Loaded at runtime by archive-backend.dll and imported by libarchive-13.dll.",
       "obligations": "Preserve bzip2 copyright notice and LICENSE."
     },
@@ -97,7 +97,10 @@
         "licenses/runtime/xz/COPYING",
         "licenses/runtime/xz/COPYING.0BSD"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Imported by squashfs-backend.dll, erofs-backend.dll, and libarchive-13.dll; also loaded dynamically by archive-backend.dll.",
       "obligations": "Include xz/liblzma COPYING and COPYING.0BSD notices."
     },
@@ -109,7 +112,10 @@
       "installed_licenses": [
         "licenses/runtime/zstd/LICENSE"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Imported by squashfs-backend.dll, f2fs-backend.dll, and libarchive-13.dll; also loaded dynamically by archive-backend.dll.",
       "obligations": "Upstream Zstandard is dual-licensed BSD-3-Clause OR GPL-2.0; BSD-3-Clause applies here."
     },
@@ -121,7 +127,10 @@
       "installed_licenses": [
         "licenses/runtime/zlib/LICENSE"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Imported by archive-backend.dll, squashfs-backend.dll, and libarchive-13.dll.",
       "obligations": "Preserve zlib LICENSE acknowledgement."
     },
@@ -133,7 +142,10 @@
       "installed_licenses": [
         "licenses/runtime/libssh2/LICENSE"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Imported by sftp-backend.dll for SSH2/SFTP transport.",
       "obligations": "Preserve libssh2 BSD-3-Clause LICENSE notice."
     },
@@ -145,46 +157,12 @@
       "installed_licenses": [
         "licenses/runtime/openssl/LICENSE"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Transitive crypto runtime imported by libssh2-1.dll.",
       "obligations": "Preserve OpenSSL 3 Apache-2.0 LICENSE notice."
-    },
-    {
-      "dll": "libb2-1.dll",
-      "package": "mingw-w64-x86_64-libb2",
-      "spdx": "CC0-1.0",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/libb2/LICENSE"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Transitive dynamic dependency imported by libarchive-13.dll.",
-      "obligations": "Include MSYS2 libb2 CC0 1.0 Universal license text (L-09)."
-    },
-    {
-      "dll": "libexpat-1.dll",
-      "package": "mingw-w64-x86_64-expat",
-      "spdx": "MIT",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/expat/COPYING"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Transitive dynamic dependency imported by libarchive-13.dll.",
-      "obligations": "Preserve Expat MIT copyright and COPYING notice."
-    },
-    {
-      "dll": "libiconv-2.dll",
-      "package": "mingw-w64-x86_64-libiconv",
-      "spdx": "LGPL-2.1-or-later",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/libiconv/COPYING.LIB",
-        "licenses/runtime/libiconv/README"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Transitive dynamic dependency imported by libarchive-13.dll (L-04, L-10).",
-      "obligations": "LGPL-2.1-or-later dynamic library notice: preserve COPYING.LIB, permit user replacement with an interface-compatible modified libiconv-2.dll, and provide corresponding source access on distribution (https://ftp.gnu.org/pub/gnu/libiconv/ and MSYS2 MINGW-packages)."
     },
     {
       "dll": "liblz4.dll",
@@ -194,102 +172,15 @@
       "installed_licenses": [
         "licenses/runtime/lz4/lz4-BSD-2-Clause.txt"
       ],
-      "modes": ["full", "mit-only"],
+      "modes": [
+        "full",
+        "mit-only"
+      ],
       "usage": "Imported by squashfs-backend.dll, erofs-backend.dll, f2fs-backend.dll, and libarchive-13.dll.",
       "obligations": "Preserve upstream BSD-2-Clause license text bundled in repo because MSYS2 lz4 omits share/licenses/lz4 (L-02)."
-    },
-    {
-      "dll": "libbrotlidec.dll",
-      "package": "mingw-w64-x86_64-brotli",
-      "spdx": "MIT",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/brotli/LICENSE"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Loaded at runtime via LoadLibraryW by archive-backend.dll (sevenzip_archive.cpp) for 7z Brotli codec 04f71102 (L-12).",
-      "obligations": "Preserve Brotli MIT copyright and LICENSE."
-    },
-    {
-      "dll": "libbrotlicommon.dll",
-      "package": "mingw-w64-x86_64-brotli",
-      "spdx": "MIT",
-      "source": "msys2",
-      "installed_licenses": [
-        "licenses/runtime/brotli/LICENSE"
-      ],
-      "modes": ["full", "mit-only"],
-      "usage": "Transitive dynamic dependency imported by libbrotlidec.dll (L-12).",
-      "obligations": "Preserve Brotli MIT copyright and LICENSE."
     }
   ],
   "static_embedded": [
-    {
-      "id": "rar5",
-      "name": "RAR5 Decoder (from libarchive)",
-      "source_dir": "src/backends/archive/rar5/rar5.c",
-      "target": "archive-backend.dll",
-      "spdx": "BSD-2-Clause",
-      "installed_licenses": [
-        "licenses/embedded/rar5-BSD-2-Clause.txt"
-      ],
-      "provenance": "Copyright (c) 2018 Grzegorz Antoniak; adapted from libarchive RAR5 reader."
-    },
-    {
-      "id": "blake2",
-      "name": "BLAKE2 Reference Implementation",
-      "source_dir": "src/backends/archive/rar5/blake2s-ref.c",
-      "target": "archive-backend.dll",
-      "spdx": "CC0-1.0",
-      "installed_licenses": [
-        "licenses/embedded/blake2-CC0-Apache2.txt"
-      ],
-      "provenance": "Copyright 2012 Samuel Neves (CC0 / OpenSSL / Apache-2.0 multi-license; CC0-1.0 selected)."
-    },
-    {
-      "id": "ppmd7",
-      "name": "PPMd7 (PPMdH codec)",
-      "source_dir": "src/backends/archive/ppmd7/",
-      "target": "archive-backend.dll",
-      "spdx": "Public-Domain",
-      "installed_licenses": [
-        "licenses/embedded/ppmd7-PublicDomain.txt"
-      ],
-      "provenance": "LZMA SDK Ppmd7.c by Igor Pavlov, based on Dmitry Shkarin's PPMd var.H."
-    },
-    {
-      "id": "zstd_decompress",
-      "name": "Zstandard Decompression Subset",
-      "source_dir": "src/backends/archive/zstd_decompress/",
-      "target": "archive-backend.dll",
-      "spdx": "BSD-3-Clause",
-      "installed_licenses": [
-        "licenses/embedded/zstd-embedded-BSD-3-Clause.txt"
-      ],
-      "provenance": "Meta Platforms Zstandard decompression subset (BSD-3-Clause selected under BSD/GPLv2 dual license), plus Tino Reichardt threading.h and Yann Collet xxhash."
-    },
-    {
-      "id": "bcj_filters",
-      "name": "BCJ Architecture Filters Decode Subset",
-      "source_dir": "src/backends/archive/bcj_filters.cpp",
-      "target": "archive-backend.dll",
-      "spdx": "0BSD",
-      "installed_licenses": [
-        "licenses/embedded/bcj-0BSD.txt"
-      ],
-      "provenance": "Decode-only branches ported from XZ Utils / liblzma src/liblzma/simple/ (Igor Pavlov / Lasse Collin)."
-    },
-    {
-      "id": "lizard",
-      "name": "Lizard Decompression Subset & xxHash",
-      "source_dir": "src/backends/archive/lizard/",
-      "target": "archive-backend.dll",
-      "spdx": "BSD-2-Clause",
-      "installed_licenses": [
-        "licenses/embedded/lizard-BSD-2-Clause.txt"
-      ],
-      "provenance": "Only files from upstream Lizard lib/ directory (BSD-2-Clause) plus xxHash (Yann Collet, BSD-2-Clause); GPLv2 programs/ are not included."
-    },
     {
       "id": "libsquash",
       "name": "libsquash / squashfuse Core Subset",
@@ -503,7 +394,9 @@
   "optional_external": {
     "dll": "dwarfs.dll",
     "option": "UNIONFS_DWARFS_SECTION_READER_DLL",
-    "modes": ["full"],
+    "modes": [
+      "full"
+    ],
     "category": "optional_gpl_reader",
     "sign_required": true,
     "resign_policy": "sign",

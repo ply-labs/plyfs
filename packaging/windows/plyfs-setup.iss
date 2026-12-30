@@ -363,13 +363,13 @@ const
   DOKANY_TARGET_BLD = 1;
   DOKANY_TARGET_REV = 1000;
   DOKANY_TARGET_VER_STR = '2.3.1.1000';
-  GPL_RELEASE_BASE_URL = 'https://github.com/plyfs/plyfs/releases/download/v{#MyAppVersion}';
+  GPL_RELEASE_BASE_URL = 'https://github.com/ply-labs/plyfs-plugins-gpl/releases/download/v{#MyAppVersion}';
   GPL_TARXZ_PINNED_SHA256 = '{#MyGplTarXzSha256}';
   GPL_ZIP_PINNED_SHA256 = '{#MyGplZipSha256}';
   BUNDLED_GPL_PLUGINS = {#MyBundledGplPlugins} = 1;
   BUNDLED_WINFSP_MSI = {#MyBundledWinFspMsi} = 1;
   BUNDLED_DOKANY_MSI = {#MyBundledDokanyMsi} = 1;
-  DEFAULT_MIRRORS_JSON_URL = 'https://plyfs.github.io/mirrors.json';
+  DEFAULT_MIRRORS_JSON_URL = 'https://ply-labs.github.io/mirrors.json';
 
 var
   GUninstallRenamedLocked: Boolean;

@@ -364,14 +364,7 @@ std::string find_wintun_dll(const std::string &hint_path) {
     if (found_len > 0 && found_len < MAX_PATH) {
         return std::string(found_buf, found_len);
     }
-    // Check well-known signed Wintun installations.
-    static constexpr const char *kWellKnown[] = {
-        "C:\\Program Files\\Tailscale\\wintun.dll",
-        "C:\\Program Files\\WireGuard\\wintun.dll",
-    };
-    for (const char *candidate : kWellKnown) {
-        if (file_exists_win(candidate)) return std::string(candidate);
-    }
+    // Passive discovery only: do not probe hardcoded third-party product install directories.
     return {};
 #else
     (void)hint_path;
