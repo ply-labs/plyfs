@@ -656,6 +656,9 @@ int GitLowerSource::refresh_head_locked(std::string *commit_hex_out,
         const int rrc = resolve_ref_locked(ref_rel, &commit_hex);
         if (rrc == -ENOENT) {
             // unborn 空分支
+            if (!cached_head_commit_.empty()) {
+                head_generation_.fetch_add(1, std::memory_order_release);
+            }
             cached_head_commit_.clear();
             cached_root_tree_.clear();
             cached_commit_mtime_ = git_dir_mtime_sec_;
@@ -692,6 +695,7 @@ int GitLowerSource::refresh_head_locked(std::string *commit_hex_out,
     cached_head_commit_ = commit_hex;
     cached_root_tree_ = tree_hex;
     cached_commit_mtime_ = cmtime;
+    head_generation_.fetch_add(1, std::memory_order_release);
     *commit_hex_out = cached_head_commit_;
     *root_tree_hex_out = cached_root_tree_;
     if (mtime_sec_out) *mtime_sec_out = cached_commit_mtime_;

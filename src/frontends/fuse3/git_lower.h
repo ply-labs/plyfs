@@ -68,6 +68,9 @@ public:
 
     bool is_protected_path(const char *fuse_path) const noexcept override;
     std::string head_commit() const override;
+    uint64_t generation() const noexcept override {
+        return head_generation_.load(std::memory_order_acquire);
+    }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override;
     int list_dir(const char *fuse_path,
@@ -227,6 +230,7 @@ private:
     mutable std::atomic<uint64_t> l2_errors_{0};
     mutable std::atomic<uint64_t> l0_blob_decompresses_{0};
     mutable std::string cached_head_commit_;
+    mutable std::atomic<uint64_t> head_generation_{1};
     mutable std::string cached_root_tree_;
     mutable int64_t cached_commit_mtime_ = 0;
     mutable std::unordered_map<std::string, std::vector<GitTreeItem>> tree_cache_;

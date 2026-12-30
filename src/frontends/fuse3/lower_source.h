@@ -54,6 +54,9 @@ public:
         return false;
     }
     virtual std::string head_commit() const { return {}; }
+    /// Monotonic generation counter bumped whenever a dynamic lower (e.g., GitLowerSource)
+    /// switches HEAD/tree in place, allowing cached read-only handles to detect staleness in O(1).
+    virtual uint64_t generation() const noexcept { return 0; }
 
     /// 便捷位置读取（主要供 copy-up 流式复制与测试使用）。
     int read_file_at(const char *fuse_path,

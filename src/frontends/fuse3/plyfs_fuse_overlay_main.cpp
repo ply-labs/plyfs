@@ -101,7 +101,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -555,15 +555,24 @@ private:
     void invalidate_prefix_dentries(const std::string &prefix) {
 #if defined(FUSE_MAJOR_VERSION) && (FUSE_MAJOR_VERSION > 3 || (FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 2))
         struct fuse *f = fuse_.load(std::memory_order_acquire);
-        if (!f) return;
-        ::fuse_invalidate_path(f, "/");
-        if (!prefix.empty()) {
-            const std::string p = "/" + prefix;
-            ::fuse_invalidate_path(f, p.c_str());
+        if (f) {
+            ::fuse_invalidate_path(f, "/");
+            if (!prefix.empty()) {
+                const std::string p = "/" + prefix;
+                ::fuse_invalidate_path(f, p.c_str());
+            }
         }
-#else
-        (void)prefix;
 #endif
+        if (auto *ll = ll_fuse_.load(std::memory_order_acquire)) {
+            ll->flush_and_release_all_handles();
+            std::vector<std::string> paths;
+            paths.push_back("/");
+            if (!prefix.empty()) paths.push_back("/" + prefix);
+            ll->invalidate_paths(paths);
+        }
+        if (auto *sh = shm_server_.load(std::memory_order_acquire)) {
+            sh->invalidate_all();
+        }
     }
 
     std::string sock_path_;
@@ -614,7 +623,11 @@ struct OverlayMountArgs {
     bool single_thread_explicit = false;
     int max_threads = 0;
     double cache_timeout_sec = -1.0;
+#if defined(__linux__)
+    bool lowlevel = true;
+#else
     bool lowlevel = false;
+#endif
     bool writeback_cache = true;
     bool writeback_cache_explicit = false;
     bool no_open_support = true;

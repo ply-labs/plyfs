@@ -84,6 +84,9 @@ public:
     std::string head_commit() const override {
         return inner_ ? inner_->head_commit() : std::string{};
     }
+    uint64_t generation() const noexcept override {
+        return inner_ ? inner_->generation() : 0;
+    }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override {
         if (!inner_) return -EBADF;
@@ -298,6 +301,13 @@ public:
         }
         return {};
     }
+    uint64_t generation() const noexcept override {
+        uint64_t g = 0;
+        for (const auto &l : layers_) {
+            if (l) g += l->generation();
+        }
+        return g;
+    }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override {
         int last_err = -ENOENT;
@@ -432,6 +442,9 @@ public:
 
     std::string head_commit() const override {
         return inner_ ? inner_->head_commit() : std::string{};
+    }
+    uint64_t generation() const noexcept override {
+        return inner_ ? inner_->generation() : 0;
     }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override {
@@ -581,6 +594,9 @@ public:
 
     std::string head_commit() const override {
         return inner_ ? inner_->head_commit() : std::string{};
+    }
+    uint64_t generation() const noexcept override {
+        return inner_ ? inner_->generation() : 0;
     }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override {

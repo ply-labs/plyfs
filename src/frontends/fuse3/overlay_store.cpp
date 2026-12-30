@@ -2077,7 +2077,7 @@ ssize_t OverlayStore::pwrite_handle(uint64_t handle,
     return static_cast<ssize_t>(done);
 }
 
-int OverlayStore::flush_handle(uint64_t handle) {
+int OverlayStore::flush_handle(uint64_t handle, bool sync_disk) {
     std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
@@ -2093,7 +2093,7 @@ int OverlayStore::flush_handle(uint64_t handle) {
         return rc == 0 ? 0 : -rc;
     }
 #endif
-    if (oh->is_upper && oh->upper_fd >= 0) {
+    if (sync_disk && oh->is_upper && oh->upper_fd >= 0) {
         if (::fsync(oh->upper_fd) != 0 && errno != EINVAL) return -errno;
     }
     return 0;
