@@ -110,7 +110,11 @@ void ll_init(void *userdata, struct fuse_conn_info *conn) {
         }
 #endif
 #ifdef FUSE_CAP_ATOMIC_O_TRUNC
-        if (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC) {
+        if (ll->no_open_support()) {
+            // FUSE_CAP_ATOMIC_O_TRUNC relies on FUSE_OPEN to apply O_TRUNC;
+            // combining it with FUSE_CAP_NO_OPEN_SUPPORT silently drops O_TRUNC!
+            conn->want &= ~static_cast<unsigned>(FUSE_CAP_ATOMIC_O_TRUNC);
+        } else if (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC) {
             conn->want |= FUSE_CAP_ATOMIC_O_TRUNC;
         }
 #endif
