@@ -57,6 +57,7 @@ set(_scope_dirs
     "src/backends/zip|pure-backend"
     "src/backends/webdav|pure-backend"
     "src/control_sdk|control-sdk"
+    "src/vstream|pure-backend"
 )
 if(IS_DIRECTORY "${_root}/src/backends/archive")
     list(APPEND _scope_dirs "src/backends/archive|content-library")

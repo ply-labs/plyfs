@@ -281,6 +281,7 @@ endif()
 
 option(PLYFS_BUILD_VSTREAM "Build VirtualStream recompression & virtual synthesis library" ON)
 option(PLYFS_ENABLE_PREFLATE "Enable optional L2 preflate C-ABI codec bridge" OFF)
+option(PLYFS_BUILD_VSTREAM_FUSE3_TEST "Build optional Linux FUSE3 live-mount E2E harness (links LGPL-2.1 libfuse3)" OFF)
 set(PLYFS_PREFLATE_LIB "" CACHE FILEPATH "Optional path to preflate C-ABI library when PLYFS_ENABLE_PREFLATE=ON")
 
 if(PLYFS_BUILD_VSTREAM)
@@ -332,7 +333,7 @@ if(PLYFS_BUILD_VSTREAM)
         endif()
         add_test(NAME test_plyfs_vstream COMMAND test_plyfs_vstream)
 
-        if(UNIX AND NOT APPLE)
+        if(PLYFS_BUILD_VSTREAM_FUSE3_TEST AND UNIX AND NOT APPLE)
             find_package(PkgConfig QUIET)
             if(PkgConfig_FOUND)
                 pkg_check_modules(FUSE3 QUIET fuse3)

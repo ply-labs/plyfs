@@ -16,7 +16,7 @@ namespace vstream {
 
 /**
  * Read-only Backend implementation serving VirtualStreamRecipe files through
- * plyfs's standard Backend interface (FUSE3 / WinFsp / ProjFS / NFS3 / SMB3).
+ * plyfs's standard Backend interface.
  */
 class VirtualStreamBackend : public Backend {
 public:
