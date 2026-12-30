@@ -1826,19 +1826,24 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
 
     for (const FrontendCandidate &candidate : activation_candidates) {
         if (!explicit_frontend_mode) {
+            const uint32_t candidate_caps = !candidate.custom_name.empty()
+                ? vfsbridge_frontend_capabilities_by_name(candidate.custom_name.c_str())
+                : vfsbridge_frontend_capabilities(candidate.type);
             if (pinned_bound_carrier_leaf &&
-                candidate.type == FrontendType::WinFsp) {
+                (candidate_caps & FRONTEND_CAP_REQUIRES_MISSING_DIR) != 0) {
                 /*
                  * Bound carrier leaf 由 Manager 持有打开的目录句柄并 Pin 了
-                 * 128-bit NTFS File ID；WinFsp 的目录挂载会 RemoveDirectoryW +
-                 * 重建 reparse point，在句柄打开期间必然触发 STATUS_DELETE_PENDING
-                 * 并污染该叶子目录。AUTO 模式下跳过 WinFsp，由原地挂载前端
-                 * （Dokan / ProjFS）承接。
+                 * 128-bit NTFS File ID；声明 FRONTEND_CAP_REQUIRES_MISSING_DIR 的
+                 * 前端在目录挂载时会删除/重建挂载点，在句柄打开期间必然触发
+                 * STATUS_DELETE_PENDING。AUTO 模式下按能力契约跳过，由原地挂载前端承接。
                  */
                 std::fprintf(
                     stderr,
-                    "plyfs-worker: skipping WinFsp in AUTO mode for pinned "
-                    "bound carrier leaf (requires in-place mount frontend)\n");
+                    "plyfs-worker: skipping frontend '%s' in AUTO mode for pinned "
+                    "bound carrier leaf (requires in-place mount frontend)\n",
+                    !candidate.custom_name.empty()
+                        ? candidate.custom_name.c_str()
+                        : vfsbridge_frontend_name(candidate.type));
                 continue;
             }
             const bool is_custom_ext = !candidate.custom_name.empty();

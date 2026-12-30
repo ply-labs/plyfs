@@ -649,20 +649,17 @@ int run_direct_mount_inprocess(const std::wstring &source,
                      kCliName);
     }
     probe_options.prefer_host_directory = has_cow;
-    if (requested_type == FrontendType::ProjFs) {
-        probe_options.is_projfs = true;
-    } else if (requested_type == FrontendType::Dokan ||
-               requested_type == FrontendType::WinFsp ||
-               !readonly_mode ||
-               has_cow) {
+    if (requested_type != FrontendType::Auto) {
+        probe_options.is_projfs =
+            (vfsbridge_frontend_capabilities(requested_type) &
+             FRONTEND_CAP_PREOPENED_READONLY_LOWER) != 0;
+    } else if (!readonly_mode || has_cow) {
         probe_options.is_projfs = false;
     } else {
 #if defined(UNIONFS_PACKAGE_MIT_ONLY)
         probe_options.is_projfs = true;
 #else
-        const bool winfsp_ok = probe_optional_driver_dll(L"winfsp-x64.dll", true);
-        probe_options.is_projfs = !winfsp_ok &&
-            !fastfs::security::probe_dokany_runtime().ready();
+        probe_options.is_projfs = false;
 #endif
     }
     BackendPlan plan;
@@ -780,104 +777,67 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (!load_frontend_plugin(L"smb-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
-    } else if (!readonly_mode || has_cow) {
-        // 可写挂载（--rw / --cow）：优先 WinFsp > Dokan（禁止回退到 ProjFS）
-        bool frontend_ready = false;
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
-            frontend_ready = true;
-        }
-        if (!frontend_ready &&
-            fastfs::security::probe_dokany_runtime().ready() &&
-            load_frontend_plugin(L"dokany-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Dokan)) {
-            requested_type = FrontendType::Dokan;
-            frontend_ready = true;
-        }
-#endif
-        if (!frontend_ready) {
-#if defined(UNIONFS_PACKAGE_MIT_ONLY)
-            const bool is_mit_only = true;
-#else
-            const bool is_mit_only = false;
-#endif
-            const std::string hint = fastfs::cli::format_writable_frontend_missing_hint(
-                has_cow, is_mit_only, plyfs_cli::detect_zh_ui());
-            std::fprintf(stderr, "%s: %s", kCliName, hint.c_str());
-            return static_cast<int>(ExitCode::ManagerRejected);
-        }
-    } else if (is_drive_mp) {
-        // 盘符挂载（如 X:）：按 WinFsp > SMB3 Loopback > Dokan > ProjFS 顺序探测
-        bool frontend_ready = false;
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
-            frontend_ready = true;
-        }
-#endif
-        if (!frontend_ready &&
-            load_frontend_plugin(L"smb-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Smb)) {
-            requested_type = FrontendType::Smb;
-            frontend_ready = true;
-        }
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (!frontend_ready &&
-            fastfs::security::probe_dokany_runtime().ready() &&
-            load_frontend_plugin(L"dokany-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Dokan)) {
-            requested_type = FrontendType::Dokan;
-            frontend_ready = true;
-        }
-#endif
-        if (!frontend_ready &&
-            load_frontend_plugin(L"projfs-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::ProjFs)) {
-            requested_type = FrontendType::ProjFs;
-            frontend_ready = true;
-        }
-        if (!frontend_ready) {
-            std::fprintf(stderr,
-                         plyfs_cli::is_zh() ? "%s: 盘符挂载 (%ls) 未找到可用前端（WinFsp / Dokany 2 / Windows ProjFS 均不可用）\n" : "%s: drive-letter mount (%ls) found no available frontend (WinFsp / Dokany 2 / Windows ProjFS unavailable)\n",
-                         kCliName, mount_point.c_str());
-            return static_cast<int>(ExitCode::ManagerRejected);
-        }
     } else {
-        // Auto：按 WinFsp > SMB3 Loopback > Dokan > ProjFS 顺序探测，
-        // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发加载失败。
-        bool frontend_ready = false;
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
-            frontend_ready = true;
-        }
+        // 被动插件发现 + 能力契约选择：扫描 plugins/*-frontend.dll，
+        // 所有允许加载的前端插件自注册其 FrontendDescriptor，再由 vfsbridge_select_frontend
+        // 按能力契约（可写/盘符/优先级）自动选取，不再硬编码驱动名查找链。
+        auto discover_frontend_plugins = [&]() {
+            DWORD prev_err_mode = 0;
+            SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prev_err_mode);
+            WIN32_FIND_DATAW fd{};
+            std::wstring pattern = plugin_dir + L"\\*-frontend.dll";
+            HANDLE hfind = FindFirstFileW(pattern.c_str(), &fd);
+            if (hfind != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                    if (!fastfs::runtime::PluginLoader::is_allowed_name(fd.cFileName)) continue;
+                    fastfs::runtime::PluginLoadResult lr{};
+                    std::string le;
+                    (void)loader.load_fixed(fd.cFileName, true, &lr, &le);
+                } while (FindNextFileW(hfind, &fd));
+                FindClose(hfind);
+            }
+            SetThreadErrorMode(prev_err_mode, nullptr);
+        };
+        discover_frontend_plugins();
+
+        if (!readonly_mode || has_cow) {
+            const FrontendType chosen = vfsbridge_select_frontend(
+                FRONTEND_CAP_WRITABLE_OVERLAY, FRONTEND_CAP_NONE);
+            if (chosen == FrontendType::Auto) {
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+                const bool is_mit_only = true;
+#else
+                const bool is_mit_only = false;
 #endif
-        if (!frontend_ready &&
-            load_frontend_plugin(L"smb-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Smb)) {
-            requested_type = FrontendType::Smb;
-            frontend_ready = true;
+                const std::string hint = fastfs::cli::format_writable_frontend_missing_hint(
+                    has_cow, is_mit_only, plyfs_cli::detect_zh_ui());
+                std::fprintf(stderr, "%s: %s", kCliName, hint.c_str());
+                return static_cast<int>(ExitCode::ManagerRejected);
+            }
+            requested_type = chosen;
+        } else if (is_drive_mp) {
+            FrontendType chosen = vfsbridge_select_frontend(
+                FRONTEND_CAP_DRIVE_LETTER, FRONTEND_CAP_NONE);
+            if (chosen == FrontendType::Auto) {
+                chosen = vfsbridge_select_frontend(FRONTEND_CAP_NONE, FRONTEND_CAP_NONE);
+            }
+            if (chosen == FrontendType::Auto) {
+                std::fprintf(stderr,
+                             plyfs_cli::is_zh()
+                                 ? "%s: 盘符挂载 (%ls) 未找到可用前端插件\n"
+                                 : "%s: drive-letter mount (%ls) found no available frontend plugin\n",
+                             kCliName, mount_point.c_str());
+                return static_cast<int>(ExitCode::ManagerRejected);
+            }
+            requested_type = chosen;
+        } else {
+            const FrontendType chosen = vfsbridge_select_frontend(
+                FRONTEND_CAP_NONE, FRONTEND_CAP_NONE);
+            if (chosen != FrontendType::Auto) {
+                requested_type = chosen;
+            }
         }
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (!frontend_ready &&
-            fastfs::security::probe_dokany_runtime().ready() &&
-            load_frontend_plugin(L"dokany-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Dokan)) {
-            requested_type = FrontendType::Dokan;
-            frontend_ready = true;
-        }
-#endif
-        if (!frontend_ready &&
-            load_frontend_plugin(L"projfs-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::ProjFs)) {
-            requested_type = FrontendType::ProjFs;
-            frontend_ready = true;
-        }
-        (void)frontend_ready;
     }
     }
 
@@ -3650,19 +3610,7 @@ bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs) 
             return true;
         }
     }
-    if (check_winfsp_dirs) {
-        for (const wchar_t *env_var : {L"ProgramFiles(x86)", L"ProgramFiles"}) {
-            wchar_t env_buf[MAX_PATH + 1]{};
-            DWORD len = GetEnvironmentVariableW(env_var, env_buf, MAX_PATH);
-            if (len > 0 && len < MAX_PATH) {
-                std::wstring p = std::wstring(env_buf) + L"\\WinFsp\\bin\\" + dll_name;
-                DWORD attr = GetFileAttributesW(p.c_str());
-                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                    return true;
-                }
-            }
-        }
-    }
+    (void)check_winfsp_dirs;
     return false;
 }
 
