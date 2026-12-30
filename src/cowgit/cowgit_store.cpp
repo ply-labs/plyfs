@@ -1426,7 +1426,7 @@ std::uint64_t entry_upper_disk_bytes(const StoreEntry &e) {
     return dir_physical_bytes(path_from_utf8(e.cow_dir_abs));
 }
 
-std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
+std::vector<fs::path> entry_scratch_dirs(const StoreEntry &e) {
     std::vector<std::pair<std::string, fs::path>> candidates;
     auto add_candidate = [&](const fs::path &raw) {
         if (raw.empty()) return;
@@ -1461,7 +1461,7 @@ std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
               });
 
     std::vector<std::string> kept_keys;
-    std::uint64_t total = 0;
+    std::vector<fs::path> out;
     for (const auto &[key, p] : candidates) {
         bool covered = false;
         for (const auto &kept : kept_keys) {
@@ -1478,9 +1478,34 @@ std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
         }
         if (covered) continue;
         kept_keys.push_back(key);
+        out.push_back(p);
+    }
+    return out;
+}
+
+std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
+    std::uint64_t total = 0;
+    for (const auto &p : entry_scratch_dirs(e)) {
         total += dir_physical_bytes(p);
     }
     return total;
+}
+
+std::uint64_t reclaim_entry_scratch(const StoreEntry &e, bool dry_run) {
+    std::uint64_t reclaimed = 0;
+    std::error_code ec;
+    for (const auto &dir : entry_scratch_dirs(e)) {
+        if (!fs::is_directory(dir, ec)) continue;
+        const std::uint64_t dir_bytes = dir_physical_bytes(dir);
+        reclaimed += dir_bytes;
+        if (dry_run || dir_bytes == 0) continue;
+        for (const auto &child : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            std::error_code rec;
+            remove_all_force(child.path(), rec);
+        }
+    }
+    return reclaimed;
 }
 
 std::string format_human_bytes(std::uint64_t bytes) {

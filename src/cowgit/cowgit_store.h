@@ -206,8 +206,15 @@ std::uint64_t dir_physical_bytes(const fs::path &root);
 /// Compute physical disk bytes of an entry's COW upper layer only (excludes scratch submounts).
 std::uint64_t entry_upper_disk_bytes(const StoreEntry &e);
 
+/// Return deduplicated existing scratch root directories (`store/scratch` + external scratch submounts).
+std::vector<fs::path> entry_scratch_dirs(const StoreEntry &e);
+
 /// Compute deduplicated physical disk bytes of an entry's scratch directories (`store/scratch` + external scratch submounts).
 std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e);
+
+/// Reclaim contents inside an unmounted entry's scratch directories (preserving root dirs and upper layer).
+/// Returns the physical bytes reclaimed (or reclaimable when `dry_run` is true).
+std::uint64_t reclaim_entry_scratch(const StoreEntry &e, bool dry_run);
 
 /// Format a byte count into a compact human-readable string (B / KB / MB / GB).
 std::string format_human_bytes(std::uint64_t bytes);

@@ -76,6 +76,24 @@ int main() {
     check(got_scratch == expected_target + expected_ext,
           "entry_scratch_disk_bytes deduplicates nested store/scratch and duplicate submounts");
 
+    // Verify dry-run scratch reclaim reports exact bytes without deleting files
+    const std::uint64_t dry_reclaim = cowgit::reclaim_entry_scratch(e, true);
+    check(dry_reclaim == expected_target + expected_ext,
+          "reclaim_entry_scratch(dry_run=true) reports exact deduplicated scratch bytes");
+    check(fs::exists(scratch_target / "b.bin") && fs::exists(scratch_ext / "c.bin"),
+          "reclaim_entry_scratch(dry_run=true) preserves scratch files");
+
+    // Verify real scratch reclaim clears scratch contents while preserving upper & scratch roots
+    const std::uint64_t real_reclaim = cowgit::reclaim_entry_scratch(e, false);
+    check(real_reclaim == expected_target + expected_ext,
+          "reclaim_entry_scratch(dry_run=false) reports exact reclaimed bytes");
+    check(cowgit::entry_scratch_disk_bytes(e) == 0,
+          "entry_scratch_disk_bytes is 0 after reclaim_entry_scratch");
+    check(cowgit::entry_upper_disk_bytes(e) == expected_upper && fs::exists(upper_dir / "a.bin"),
+          "reclaim_entry_scratch preserves COW upper layer untouched");
+    check(fs::is_directory(scratch_root) && fs::is_directory(scratch_ext),
+          "reclaim_entry_scratch preserves scratch root directories");
+
     check(cowgit::format_human_bytes(512) == "512 B", "format_human_bytes B");
     check(cowgit::format_human_bytes(2048) == "2.0 KB", "format_human_bytes KB");
     check(cowgit::format_human_bytes(5ULL * 1024 * 1024) == "5.0 MB", "format_human_bytes MB");

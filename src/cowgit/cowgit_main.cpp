@@ -115,7 +115,7 @@ void print_usage() {
         "                                    Clean dangling mounts and re-mount disconnected entries\n"
         "  service <install|uninstall|status|run>\n"
         "                                    Manage zero-admin boot/logon auto-recover service\n"
-        "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
+        "  prune [dir] [--all] [--reclaim-scratch] [--dry-run]  Clean orphans & reclaim unmounted scratch\n"
         "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
         "  mcp                               Start stdio JSON-RPC 2.0 MCP server (30 PlyFS & CowGit tools)\n"
@@ -4223,6 +4223,14 @@ int cmd_list(const std::vector<std::string> &args,
             }
             return 0;
         }
+        std::uint64_t total_upper = 0, total_scratch = 0;
+        std::vector<std::uint64_t> item_upper(items.size(), 0), item_scratch(items.size(), 0);
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            item_upper[i] = entry_upper_disk_bytes(items[i].entry);
+            item_scratch[i] = entry_scratch_disk_bytes(items[i].entry);
+            total_upper += item_upper[i];
+            total_scratch += item_scratch[i];
+        }
         if (as_json) {
             std::size_t active_count = 0, managed_repo_count = 0;
             for (const auto &it : items) {
@@ -4233,24 +4241,38 @@ int cmd_list(const std::vector<std::string> &args,
                         roots.size(), active_count, managed_repo_count);
             for (std::size_t i = 0; i < items.size(); ++i) {
                 if (i > 0) std::printf(", ");
-                std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"pid\": %lld, \"path\": %s, \"base_repo\": %s, \"cowgit_root\": %s}",
+                std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"pid\": %lld, \"upper_bytes\": %llu, \"upper_human\": %s, \"scratch_bytes\": %llu, \"scratch_human\": %s, \"path\": %s, \"base_repo\": %s, \"cowgit_root\": %s}",
                             json::quote(entry_kind_name(items[i].entry.kind)).c_str(),
                             json::quote(items[i].entry.id).c_str(),
                             items[i].st.mounted ? "true" : "false",
                             json::quote(items[i].st.frontend).c_str(),
                             items[i].st.pid,
+                            static_cast<unsigned long long>(item_upper[i]),
+                            json::quote(format_human_bytes(item_upper[i])).c_str(),
+                            static_cast<unsigned long long>(item_scratch[i]),
+                            json::quote(format_human_bytes(item_scratch[i])).c_str(),
                             json::quote(items[i].entry.mount_point_abs).c_str(),
                             json::quote(items[i].entry.base_repo).c_str(),
                             json::quote(items[i].cowgit_root).c_str());
             }
-            std::printf("]}\n");
+            std::printf("], \"total_upper_bytes\": %llu, \"total_upper_human\": %s, \"total_scratch_bytes\": %llu, \"total_scratch_human\": %s}\n",
+                        static_cast<unsigned long long>(total_upper),
+                        json::quote(format_human_bytes(total_upper)).c_str(),
+                        static_cast<unsigned long long>(total_scratch),
+                        json::quote(format_human_bytes(total_scratch)).c_str());
             return 0;
         }
-        std::printf("Global CowGit Index (%zu store(s), %zu entry/entries)\n", roots.size(), items.size());
-        for (const auto &it : items) {
-            std::printf("  [%-8s]  %-36s  %-9s  (%-6s)  %s\n",
+        std::printf("Global CowGit Index (%zu store(s), %zu entry/entries, UPPER: %s, SCRATCH: %s)\n",
+                    roots.size(), items.size(),
+                    format_human_bytes(total_upper).c_str(),
+                    format_human_bytes(total_scratch).c_str());
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto &it = items[i];
+            std::printf("  [%-8s]  %-36s  %-9s  UPPER:%9s  SCRATCH:%9s  (%-6s)  %s\n",
                         entry_kind_name(it.entry.kind), it.entry.id.c_str(),
                         it.st.mounted ? "mounted" : "unmounted",
+                        format_human_bytes(item_upper[i]).c_str(),
+                        format_human_bytes(item_scratch[i]).c_str(),
                         it.st.frontend.c_str(),
                         it.entry.mount_point_abs.c_str());
         }
@@ -4276,28 +4298,49 @@ int cmd_list(const std::vector<std::string> &args,
         }
         return 0;
     }
+    std::uint64_t total_upper = 0, total_scratch = 0;
+    std::vector<std::uint64_t> entry_upper(entries.size(), 0), entry_scratch(entries.size(), 0);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        entry_upper[i] = entry_upper_disk_bytes(entries[i]);
+        entry_scratch[i] = entry_scratch_disk_bytes(entries[i]);
+        total_upper += entry_upper[i];
+        total_scratch += entry_scratch[i];
+    }
     if (as_json) {
         std::printf("{\"ok\": true, \"cowgit_root\": %s, \"entries\": [",
                     json::quote(to_generic_string(cg_root)).c_str());
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const MountStatus st = engine_status(entries[i]);
             if (i > 0) std::printf(", ");
-            std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"path\": %s}",
+            std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"upper_bytes\": %llu, \"upper_human\": %s, \"scratch_bytes\": %llu, \"scratch_human\": %s, \"path\": %s}",
                         json::quote(entry_kind_name(entries[i].kind)).c_str(),
                         json::quote(entries[i].id).c_str(),
                         st.mounted ? "true" : "false",
                         json::quote(st.frontend).c_str(),
+                        static_cast<unsigned long long>(entry_upper[i]),
+                        json::quote(format_human_bytes(entry_upper[i])).c_str(),
+                        static_cast<unsigned long long>(entry_scratch[i]),
+                        json::quote(format_human_bytes(entry_scratch[i])).c_str(),
                         json::quote(entries[i].mount_point_abs).c_str());
         }
-        std::printf("]}\n");
+        std::printf("], \"total_upper_bytes\": %llu, \"total_upper_human\": %s, \"total_scratch_bytes\": %llu, \"total_scratch_human\": %s}\n",
+                    static_cast<unsigned long long>(total_upper),
+                    json::quote(format_human_bytes(total_upper)).c_str(),
+                    static_cast<unsigned long long>(total_scratch),
+                    json::quote(format_human_bytes(total_scratch)).c_str());
     } else {
-        std::printf("Store: %s (%zu entry/entries)\n",
-                    to_generic_string(cg_root).c_str(), entries.size());
-        for (const auto &e : entries) {
+        std::printf("Store: %s (%zu entry/entries, UPPER: %s, SCRATCH: %s)\n",
+                    to_generic_string(cg_root).c_str(), entries.size(),
+                    format_human_bytes(total_upper).c_str(),
+                    format_human_bytes(total_scratch).c_str());
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto &e = entries[i];
             const MountStatus st = engine_status(e);
-            std::printf("  [%-8s]  %-36s  %-9s  %s\n",
+            std::printf("  [%-8s]  %-36s  %-9s  UPPER:%9s  SCRATCH:%9s  %s\n",
                         entry_kind_name(e.kind), e.id.c_str(),
                         st.mounted ? "mounted" : "unmounted",
+                        format_human_bytes(entry_upper[i]).c_str(),
+                        format_human_bytes(entry_scratch[i]).c_str(),
                         e.mount_point_abs.c_str());
         }
     }
@@ -4308,76 +4351,146 @@ int cmd_prune(const std::vector<std::string> &args,
               const std::string &explicit_store_dir,
               bool as_json) {
     bool dry_run = false;
+    bool global_mode = false;
+    bool reclaim_scratch = false;
     std::string target_arg;
     for (const auto &a : args) {
-        if (a == "--dry-run" || a == "-n") dry_run = true;
-        else if (!a.empty() && a[0] != '-') target_arg = a;
+        if (a == "-h" || a == "--help") {
+            std::printf(
+                "Usage: cowgit prune [dir] [--all|--global] [--reclaim-scratch] [--dry-run|-n] [--json]\n\n"
+                "Cleans stale registry entries and orphaned .cowgit/sandboxes & .cowgit/worktrees directories.\n"
+                "  --all, --global     Prune across all known .cowgit/ roots in the machine-wide workspace index\n"
+                "  --reclaim-scratch   Clear scratch contents of unmounted worktrees/sandboxes (preserves upper & active mounts)\n"
+                "  --dry-run, -n       Preview what would be pruned/reclaimed without deleting files\n");
+            return 0;
+        } else if (a == "--dry-run" || a == "-n") {
+            dry_run = true;
+        } else if (a == "--all" || a == "--global" || a == "-g") {
+            global_mode = true;
+        } else if (a == "--reclaim-scratch") {
+            reclaim_scratch = true;
+        } else if (!a.empty() && a[0] != '-') {
+            target_arg = a;
+        } else {
+            print_error(as_json, "unknown option for prune: " + a);
+            return 2;
+        }
     }
-    const fs::path p = target_arg.empty() ? fs::current_path() : fs::path(target_arg);
-    const fs::path cg_root = resolve_cowgit_root(p, explicit_store_dir, nullptr, true);
 
-    std::vector<StoreEntry> entries;
-    load_registry(cg_root, &entries);
+    std::error_code ec;
+    std::vector<fs::path> target_roots;
+    if (global_mode) {
+        target_roots = load_global_cowgit_roots();
+        const fs::path probe = target_arg.empty() ? fs::current_path(ec) : fs::path(target_arg);
+        bool found_local = false;
+        const fs::path local_root = resolve_cowgit_root(probe, explicit_store_dir, &found_local, true);
+        if (found_local) {
+            const std::string ls = to_generic_string(normalize_abs_path(local_root));
+            bool dup = false;
+            for (const auto &r : target_roots) {
+                if (to_generic_string(normalize_abs_path(r)) == ls) { dup = true; break; }
+            }
+            if (!dup) target_roots.push_back(normalize_abs_path(local_root));
+        }
+    } else {
+        const fs::path p = target_arg.empty() ? fs::current_path(ec) : fs::path(target_arg);
+        target_roots.push_back(resolve_cowgit_root(p, explicit_store_dir, nullptr, true));
+    }
 
     std::vector<std::string> pruned_ids;
     std::vector<std::string> pruned_dirs;
-    std::vector<StoreEntry> kept;
-    std::error_code ec;
+    std::size_t reclaimed_scratch_entries = 0;
+    std::uint64_t reclaimed_bytes = 0;
 
-    for (const auto &e : entries) {
-        const bool store_exists = fs::exists(e.store_dir_abs, ec);
-        const MountStatus st = engine_status(e);
-        bool remove_entry = !store_exists;
-        if (!remove_entry && e.kind == EntryKind::Sandbox && !st.mounted &&
-            !e.base_repo.empty() && !fs::exists(e.base_repo, ec)) {
-            remove_entry = true;
-        }
-        if (remove_entry) {
-            pruned_ids.push_back(e.id);
-            if (!dry_run && store_exists && !st.mounted) {
-                remove_all_force(e.store_dir_abs, ec);
+    for (const auto &cg_root : target_roots) {
+        std::vector<StoreEntry> entries;
+        load_registry(cg_root, &entries);
+
+        std::vector<StoreEntry> kept;
+        bool root_changed = false;
+
+        for (const auto &e : entries) {
+            const bool store_exists = fs::exists(e.store_dir_abs, ec);
+            const MountStatus st = engine_status(e);
+            bool remove_entry = !store_exists;
+            if (!remove_entry &&
+                (e.kind == EntryKind::Sandbox || e.kind == EntryKind::Worktree) &&
+                !st.mounted && !e.base_repo.empty() && !fs::exists(e.base_repo, ec)) {
+                remove_entry = true;
             }
-        } else {
-            kept.push_back(e);
+            if (remove_entry) {
+                pruned_ids.push_back(e.id);
+                root_changed = true;
+                if (store_exists && !st.mounted) {
+                    reclaimed_bytes += dir_physical_bytes(path_from_utf8(e.store_dir_abs));
+                    if (!dry_run) remove_all_force(e.store_dir_abs, ec);
+                }
+            } else {
+                if (reclaim_scratch && !st.mounted) {
+                    const std::uint64_t sb = reclaim_entry_scratch(e, dry_run);
+                    if (sb > 0) {
+                        ++reclaimed_scratch_entries;
+                        reclaimed_bytes += sb;
+                    }
+                }
+                kept.push_back(e);
+            }
         }
-    }
 
-    if (!dry_run && !pruned_ids.empty()) {
-        save_registry(cg_root, kept);
-    }
-
-    // Check for orphaned directories inside .cowgit/sandboxes and .cowgit/worktrees
-    auto has_id = [&](const std::string &id) {
-        for (const auto &k : kept) {
-            if (k.id == id) return true;
+        if (!dry_run && root_changed) {
+            save_registry(cg_root, kept);
         }
-        return false;
-    };
-    for (const char *sub_dir : {"sandboxes", "worktrees"}) {
-        const fs::path bucket = cg_root / sub_dir;
-        if (!fs::is_directory(bucket, ec)) continue;
-        for (const auto &it : fs::directory_iterator(bucket, ec)) {
-            if (!it.is_directory(ec)) continue;
-            const std::string name = it.path().filename().string();
-            if (!has_id(name)) {
-                StoreEntry probe;
-                probe.mount_point_abs = to_generic_string(it.path() / "view");
-                if (!engine_status(probe).mounted) {
-                    pruned_dirs.push_back(to_generic_string(it.path()));
-                    if (!dry_run) remove_all_force(it.path(), ec);
+
+        // Check for orphaned directories inside .cowgit/sandboxes and .cowgit/worktrees
+        auto has_id = [&](const std::string &id) {
+            for (const auto &k : kept) {
+                if (k.id == id) return true;
+            }
+            return false;
+        };
+        for (const char *sub_dir : {"sandboxes", "worktrees"}) {
+            const fs::path bucket = cg_root / sub_dir;
+            if (!fs::is_directory(bucket, ec)) continue;
+            for (const auto &it : fs::directory_iterator(bucket, ec)) {
+                if (!it.is_directory(ec)) continue;
+                const std::string name = it.path().filename().string();
+                if (!has_id(name)) {
+                    StoreEntry probe;
+                    probe.mount_point_abs = to_generic_string(it.path() / "view");
+                    if (!engine_status(probe).mounted) {
+                        pruned_dirs.push_back(to_generic_string(it.path()));
+                        reclaimed_bytes += dir_physical_bytes(it.path());
+                        if (!dry_run) remove_all_force(it.path(), ec);
+                    }
                 }
             }
         }
     }
 
     if (as_json) {
-        std::printf("{\"ok\": true, \"dry_run\": %s, \"pruned_entries\": %zu, \"pruned_dirs\": %zu}\n",
-                    dry_run ? "true" : "false", pruned_ids.size(), pruned_dirs.size());
+        std::printf("{\"ok\": true, \"dry_run\": %s, \"global\": %s, \"stores\": %zu, \"pruned_entries\": %zu, \"pruned_dirs\": %zu, \"reclaimed_scratch_entries\": %zu, \"reclaimed_bytes\": %llu, \"reclaimed_human\": %s}\n",
+                    dry_run ? "true" : "false",
+                    global_mode ? "true" : "false",
+                    target_roots.size(),
+                    pruned_ids.size(),
+                    pruned_dirs.size(),
+                    reclaimed_scratch_entries,
+                    static_cast<unsigned long long>(reclaimed_bytes),
+                    json::quote(format_human_bytes(reclaimed_bytes)).c_str());
     } else {
-        std::printf("%sPruned %zu stale registry entry/entries and %zu orphaned directory/directories in %s.\n",
+        const std::string scope = global_mode
+            ? (std::to_string(target_roots.size()) + " global store(s)")
+            : (target_roots.empty() ? std::string("(none)") : to_generic_string(target_roots.front()));
+        std::printf("%sPruned %zu stale registry entry/entries and %zu orphaned directory/directories",
                     dry_run ? "[dry-run] " : "",
-                    pruned_ids.size(), pruned_dirs.size(),
-                    to_generic_string(cg_root).c_str());
+                    pruned_ids.size(), pruned_dirs.size());
+        if (reclaim_scratch) {
+            std::printf(", reclaimed scratch on %zu unmounted entry/entries", reclaimed_scratch_entries);
+        }
+        std::printf(" (%s %s) in %s.\n",
+                    dry_run ? "reclaimable" : "reclaimed",
+                    format_human_bytes(reclaimed_bytes).c_str(),
+                    scope.c_str());
     }
     return 0;
 }
