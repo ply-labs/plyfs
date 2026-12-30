@@ -1388,6 +1388,99 @@ int main()
         }
     }
 
+    // ---------------------------------------------------------- FrontendCapability 能力契约与被动选择
+    {
+        // 1. 默认能力契约：WinFsp 要求挂载目录不存在，Dokan/ProjFS 要求目录已存在；
+        //    ProjFS 不支持可写叠加层，WinFsp/Dokan 支持可写叠加层。
+        const uint32_t cap_winfsp = vfsbridge_frontend_capabilities(FrontendType::WinFsp);
+        const uint32_t cap_dokan  = vfsbridge_frontend_capabilities(FrontendType::Dokan);
+        const uint32_t cap_projfs = vfsbridge_frontend_capabilities(FrontendType::ProjFs);
+        const uint32_t cap_smb    = vfsbridge_frontend_capabilities(FrontendType::Smb);
+
+        state.check("FrontendCapability: WinFsp 声明 REQUIRES_MISSING_DIR + WRITABLE_OVERLAY",
+                    (cap_winfsp & FRONTEND_CAP_REQUIRES_MISSING_DIR) != 0 &&
+                    (cap_winfsp & FRONTEND_CAP_WRITABLE_OVERLAY) != 0 &&
+                    (cap_winfsp & FRONTEND_CAP_REQUIRES_EXISTING_DIR) == 0);
+        state.check("FrontendCapability: Dokan 声明 REQUIRES_EXISTING_DIR + WRITABLE_OVERLAY + ZERO_DISK_WRITE",
+                    (cap_dokan & FRONTEND_CAP_REQUIRES_EXISTING_DIR) != 0 &&
+                    (cap_dokan & FRONTEND_CAP_WRITABLE_OVERLAY) != 0 &&
+                    (cap_dokan & FRONTEND_CAP_ZERO_DISK_WRITE) != 0);
+        state.check("FrontendCapability: ProjFS 声明 REQUIRES_EXISTING_DIR + PREOPENED_READONLY_LOWER 且不可写",
+                    (cap_projfs & FRONTEND_CAP_REQUIRES_EXISTING_DIR) != 0 &&
+                    (cap_projfs & FRONTEND_CAP_PREOPENED_READONLY_LOWER) != 0 &&
+                    (cap_projfs & FRONTEND_CAP_WRITABLE_OVERLAY) == 0);
+        state.check("FrontendCapability: SMB 声明 DRIVE_LETTER + ZERO_DISK_WRITE 且按名称查询一致",
+                    (cap_smb & FRONTEND_CAP_DRIVE_LETTER) != 0 &&
+                    (cap_smb & FRONTEND_CAP_ZERO_DISK_WRITE) != 0 &&
+                    vfsbridge_frontend_capabilities_by_name("smb") == cap_smb &&
+                    vfsbridge_frontend_capabilities_by_name("smb3") == cap_smb);
+
+        // 2. 模拟插件被动注册 + 能力筛选 + forbidden_caps 排除 + 优先级择优
+        auto dummy_creator = [](const FrontendConfig &) -> std::unique_ptr<VfsFrontend> {
+            return nullptr;
+        };
+        auto always_ok = []() -> bool { return true; };
+        auto always_false = []() -> bool { return false; };
+
+        // 隔离前面 FA14.01 测试注册的 WinFsp/Dokan，模拟纯 MIT 宿主机（仅 ProjFS + SMB 可用）
+        vfsbridge_register(FrontendType::WinFsp, dummy_creator, always_false);
+        vfsbridge_register(FrontendType::Dokan, dummy_creator, always_false);
+        vfsbridge_register(FrontendType::ProjFs, dummy_creator, always_ok);
+        vfsbridge_register_frontend_descriptor(
+            FrontendType::ProjFs,
+            FrontendDescriptor{
+                FRONTEND_CAP_PREOPENED_READONLY_LOWER | FRONTEND_CAP_REQUIRES_EXISTING_DIR,
+                40});
+
+        vfsbridge_register(FrontendType::Smb, dummy_creator, always_ok);
+        vfsbridge_register_frontend_descriptor(
+            FrontendType::Smb,
+            FrontendDescriptor{
+                FRONTEND_CAP_REQUIRES_MISSING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                    FRONTEND_CAP_ZERO_DISK_WRITE,
+                80});
+
+        // 仅注册 MIT 前端（ProjFS + SMB）时：
+        // - 要求可写叠加层 -> 无匹配，返回 Auto（绝不误选 ProjFS/SMB）
+        state.check("vfsbridge_select_frontend: 无可写前端时返回 Auto",
+                    vfsbridge_select_frontend(FRONTEND_CAP_WRITABLE_OVERLAY) == FrontendType::Auto);
+        // - 要求盘符 -> 选中 SMB (priority 80)
+        state.check("vfsbridge_select_frontend: DRIVE_LETTER 选中 SMB",
+                    vfsbridge_select_frontend(FRONTEND_CAP_DRIVE_LETTER) == FrontendType::Smb);
+        // - 禁止 REQUIRES_MISSING_DIR（如 pinned bound carrier leaf）-> 跳过 SMB，选中 ProjFS
+        state.check("vfsbridge_select_frontend: 禁止 REQUIRES_MISSING_DIR 时跳过 SMB 选 ProjFS",
+                    vfsbridge_select_frontend(FRONTEND_CAP_NONE, FRONTEND_CAP_REQUIRES_MISSING_DIR) ==
+                        FrontendType::ProjFs);
+
+        // 3. 再被动注册高优先级可写前端（WinFsp=100, Dokan=60）后按能力与优先级自动切换
+        vfsbridge_register(FrontendType::WinFsp, dummy_creator, always_ok);
+        vfsbridge_register_frontend_descriptor(
+            FrontendType::WinFsp,
+            FrontendDescriptor{
+                FRONTEND_CAP_WRITABLE_OVERLAY | FRONTEND_CAP_SINGLE_LAYER_WRITABLE |
+                    FRONTEND_CAP_REQUIRES_MISSING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                    FRONTEND_CAP_ZERO_DISK_WRITE,
+                100});
+        vfsbridge_register(FrontendType::Dokan, dummy_creator, always_ok);
+        vfsbridge_register_frontend_descriptor(
+            FrontendType::Dokan,
+            FrontendDescriptor{
+                FRONTEND_CAP_WRITABLE_OVERLAY | FRONTEND_CAP_SINGLE_LAYER_WRITABLE |
+                    FRONTEND_CAP_REQUIRES_EXISTING_DIR | FRONTEND_CAP_DRIVE_LETTER |
+                    FRONTEND_CAP_ZERO_DISK_WRITE,
+                60});
+
+        state.check("vfsbridge_select_frontend: 可写挂载按优先级选中 WinFsp (100 > 60)",
+                    vfsbridge_select_frontend(FRONTEND_CAP_WRITABLE_OVERLAY) == FrontendType::WinFsp);
+        state.check("vfsbridge_select_frontend: 可写且禁止 REQUIRES_MISSING_DIR 自动选 Dokan",
+                    vfsbridge_select_frontend(FRONTEND_CAP_WRITABLE_OVERLAY,
+                                              FRONTEND_CAP_REQUIRES_MISSING_DIR) ==
+                        FrontendType::Dokan);
+        state.check("vfsbridge_select_frontend: 要求 PREOPENED_READONLY_LOWER 精准选 ProjFS",
+                    vfsbridge_select_frontend(FRONTEND_CAP_PREOPENED_READONLY_LOWER) ==
+                        FrontendType::ProjFs);
+    }
+
     std::printf("plyfs contract: %d checks, %d failures\n", state.tests,
                 state.failures);
     return state.failures == 0 ? 0 : 1;
