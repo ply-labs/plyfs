@@ -124,3 +124,14 @@ if(BUILD_TESTING AND EXISTS "${PLYFS_ROOT}/tests/test_cowgit_disk_usage.cpp")
     add_test(NAME test_cowgit_disk_usage COMMAND test_cowgit_disk_usage)
     set_tests_properties(test_cowgit_disk_usage PROPERTIES TIMEOUT 30)
 endif()
+if(BUILD_TESTING AND EXISTS "${PLYFS_ROOT}/tests/test_plyrun_interop.cpp")
+    add_executable(test_plyrun_interop
+        "${PLYFS_ROOT}/tests/test_plyrun_interop.cpp"
+    )
+    target_include_directories(test_plyrun_interop PRIVATE
+        "${PLYFS_ROOT}/src"
+    )
+    target_compile_options(test_plyrun_interop PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_plyrun_interop COMMAND test_plyrun_interop)
+    set_tests_properties(test_plyrun_interop PROPERTIES TIMEOUT 30)
+endif()

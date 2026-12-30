@@ -67,6 +67,10 @@ Commands:
       Forward subcommands to plyfs-ctl (runtime mount control).
   daemon <args...>
       Run plyfs-daemon control server.
+  cowgit <args...>
+      Forward subcommands to cowgit (CoW Git worktrees & sandboxes).
+  plugin-manifest
+      Print PlyRun Schema v2 plugin manifest TOML to stdout.
   version | --version | -v | -V
       Print plyfs CLI version.
   help [<command>] | --help | -h | -?
@@ -262,6 +266,30 @@ case "$CMD" in
     -v|-V|--version|version)
         printf 'plyfs %s\n' "$PLYFS_VERSION"
         exit 0
+        ;;
+    plugin-manifest)
+        cat <<EOF
+schema = 2
+product = "plyfs"
+version = "$PLYFS_VERSION"
+tier = "oss"
+priority = 10
+min_core_abi = 1
+binary = "plyfs"
+commands = ["fs", "mount", "cowgit"]
+description = "PlyFS cross-platform multi-FS VFS (28+ formats), CowGit & .plyenv storage fabric"
+EOF
+        exit 0
+        ;;
+    cowgit)
+        if [ -x "$BIN_DIR/cowgit" ]; then
+            exec "$BIN_DIR/cowgit" "$@"
+        elif command -v cowgit >/dev/null 2>&1; then
+            exec cowgit "$@"
+        else
+            echo "plyfs: cowgit binary not found next to $BIN_DIR/plyfs or in PATH" >&2
+            exit 1
+        fi
         ;;
     inspect|ls|cat)
         if [ "$#" -eq 0 ]; then

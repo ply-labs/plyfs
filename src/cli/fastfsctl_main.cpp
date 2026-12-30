@@ -39,6 +39,7 @@
 #include "edition_guidance.h"
 #include "doctor_smoke.h"
 #include "update_cmd.h"
+#include "plyrun_interop.h"
 #include "unmount_dump.h"
 #include <io.h>
 #include <iostream>
@@ -4592,6 +4593,16 @@ int wmain(int argc, wchar_t **argv)
                          : "%s: unknown help topic or command '%s'; run `%s help` for an overview.\n",
                      kCliName, cmd_utf8.c_str(), kCliName);
         return static_cast<int>(ExitCode::Usage);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"plugin-manifest") == 0) {
+#ifdef PLYFS_VERSION_STRING
+        const char *ver_str = PLYFS_VERSION_STRING;
+#else
+        const char *ver_str = "0.7.0";
+#endif
+        const std::string toml = plyfs::interop::format_plugin_manifest_toml(ver_str);
+        std::fwrite(toml.data(), 1, toml.size(), stdout);
+        return static_cast<int>(ExitCode::Ok);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"doctor") == 0) {
         return run_doctor(argc - 2, argv + 2);

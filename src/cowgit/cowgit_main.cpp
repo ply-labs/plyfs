@@ -14,6 +14,7 @@
 #include "cowgit_plaza.h"
 #include "cowgit_shim.h"
 #include "cowgit_store.h"
+#include "cli/plyrun_interop.h"
 #ifdef _WIN32
 #include "runtime/config/plyfs_config.h"
 #include "cowgit_fsmonitor_win.h"
@@ -65,7 +66,8 @@ void print_usage() {
         "cowgit %s — Instant Copy-on-Write Git Workspaces & AI Agent Sandboxes (powered by PlyFS)\n\n"
         "Usage: cowgit [-C <dir>] [--store-dir <dir>] [--json] <command> [args...]\n\n"
         "Instant Sandbox Flow:\n"
-        "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
+        "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep]\n"
+        "      [--runner <subcmd>|--boost|--pod|--win] [--isolation isolated|fused] [--] <cmd...>\n"
         "                                    Run command/agent in an instant COW sandbox of current repo\n\n"
         "Sandbox Lifecycle:\n"
         "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local]\n"
@@ -2260,6 +2262,8 @@ int cmd_run(const std::vector<std::string> &args,
             bool as_json) {
     std::string name;
     std::string upper_backend;
+    std::string runner_subcmd;
+    std::string isolation = "isolated";
     bool keep = false;
     bool include_dirty = true;
     bool no_profile = false;
@@ -2276,8 +2280,11 @@ int cmd_run(const std::vector<std::string> &args,
         if (args[i] == "-h" || args[i] == "--help") {
             std::printf(
                 "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] "
-                "[--on-exit ask|apply|discard|keep] [--] <cmd...>\n\n"
-                "Runs <cmd...> inside an isolated Copy-on-Write sandbox of the current Git repository.\n");
+                "[--on-exit ask|apply|discard|keep] [--runner <subcmd>|--boost|--pod|--win] "
+                "[--isolation isolated|fused] [--] <cmd...>\n\n"
+                "Runs <cmd...> inside a Copy-on-Write sandbox of the current Git repository.\n"
+                "When --runner/--boost/--pod/--win is specified, delegates out-of-process to `plyrun <subcmd>`\n"
+                "with PLY_HOP_DEPTH (hard limit <= 2), PLY_MOUNT_SESSION, PLY_STATE_REF, and PLY_ISOLATION.\n");
             return 0;
         }
         if (args[i] == "--name" && i + 1 < args.size()) {
@@ -2302,14 +2309,58 @@ int cmd_run(const std::vector<std::string> &args,
             cli_scratch.push_back(args[++i]);
         } else if (args[i] == "--on-exit" && i + 1 < args.size()) {
             on_exit = args[++i];
+        } else if (args[i] == "--runner" && i + 1 < args.size()) {
+            runner_subcmd = args[++i];
+        } else if (args[i].rfind("--runner=", 0) == 0) {
+            runner_subcmd = args[i].substr(9);
+        } else if (args[i] == "--boost") {
+            runner_subcmd = "boost";
+        } else if (args[i] == "--pod") {
+            runner_subcmd = "pod";
+        } else if (args[i] == "--win") {
+            runner_subcmd = "win";
+        } else if (args[i] == "--isolation" && i + 1 < args.size()) {
+            isolation = args[++i];
+        } else if (args[i].rfind("--isolation=", 0) == 0) {
+            isolation = args[i].substr(12);
         } else {
             for (std::size_t j = i; j < args.size(); ++j) cmd_argv.push_back(args[j]);
             break;
         }
     }
     if (cmd_argv.empty()) {
-        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
+        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--runner <subcmd>|--boost|--pod|--win] [--isolation isolated|fused] [--] <cmd...>");
         return 2;
+    }
+
+    std::string interop_err;
+    if (!plyfs::interop::validate_isolation_mode(isolation, &isolation, &interop_err)) {
+        print_error(as_json, interop_err);
+        return 2;
+    }
+    int current_hop_depth = 0;
+    if (!plyfs::interop::parse_hop_depth(std::getenv(plyfs::interop::kEnvHopDepth), &current_hop_depth, &interop_err)) {
+        print_error(as_json, interop_err);
+        return 2;
+    }
+    int next_hop_depth = current_hop_depth;
+    std::string plyrun_bin;
+    if (!runner_subcmd.empty()) {
+        if (!plyfs::interop::validate_runner_subcmd(runner_subcmd, &interop_err)) {
+            print_error(as_json, interop_err);
+            return 2;
+        }
+        if (!plyfs::interop::next_hop_depth_or_reject(current_hop_depth, &next_hop_depth, &interop_err)) {
+            print_error(as_json, interop_err);
+            return 1;
+        }
+        plyrun_bin = plyfs::interop::find_plyrun_executable();
+        if (plyrun_bin.empty()) {
+            print_error(as_json,
+                        "requested --runner " + runner_subcmd +
+                        " but `plyrun` was not found in PATH or ~/.local/bin (install plyrun or omit --runner for native exec)");
+            return 1;
+        }
     }
 
     StoreEntry sb;
@@ -2343,7 +2394,54 @@ int cmd_run(const std::vector<std::string> &args,
         }
     }
 
-    const int child_rc = run_interactive_process(cmd_argv, sb.mount_point_abs);
+    // ADR-004 Wave 1: Write StateRef v1 & propagate PLY_* anti-loop / isolation env vars.
+    const std::string session_tok = plyfs::interop::compute_session_token(sb.mount_point_abs, sb.id);
+    std::string updated_sessions;
+    if (!plyfs::interop::check_and_append_mount_session(
+            std::getenv(plyfs::interop::kEnvMountSession), session_tok, &updated_sessions, &interop_err)) {
+        destroy_entry_impl(cg_root, sb, true, nullptr, true);
+        print_error(as_json, interop_err);
+        return 1;
+    }
+    plyfs::interop::StateRefV1 state_ref;
+    state_ref.mount_root = sb.mount_point_abs;
+    if (!sb.env_submounts.empty()) {
+        const std::size_t eq = sb.env_submounts[0].find('=');
+        state_ref.lower_env_manifest = (eq == std::string::npos) ? sb.env_submounts[0] : sb.env_submounts[0].substr(eq + 1);
+    }
+    if (sb.upper_backend == "slab" && !sb.cow_dir_abs.empty()) {
+        state_ref.upper_slab = to_generic_string(path_from_utf8(sb.cow_dir_abs) / "upper.slab");
+    }
+    for (const auto &sc : sb.scratch_submounts) {
+        const std::size_t eq = sc.find('=');
+        state_ref.scratch_dirs.push_back((eq == std::string::npos) ? sc : sc.substr(0, eq));
+    }
+    state_ref.isolation = isolation;
+    const fs::path state_ref_path = path_from_utf8(sb.meta_dir_abs) / "state_ref.json";
+    std::string state_ref_err;
+    if (!plyfs::interop::write_state_ref_file(state_ref_path, state_ref, &state_ref_err) && !as_json) {
+        std::fprintf(stderr, "[cowgit] warning: %s\n", state_ref_err.c_str());
+    }
+    auto set_env_force = [](const char *k, const std::string &v) {
+#ifdef _WIN32
+        _putenv_s(k, v.c_str());
+#else
+        ::setenv(k, v.c_str(), 1);
+#endif
+    };
+    set_env_force(plyfs::interop::kEnvHopDepth, std::to_string(next_hop_depth));
+    set_env_force(plyfs::interop::kEnvMountSession, updated_sessions);
+    set_env_force(plyfs::interop::kEnvStateRef, to_generic_string(state_ref_path));
+    set_env_force(plyfs::interop::kEnvIsolation, isolation);
+
+    const std::vector<std::string> exec_argv = runner_subcmd.empty()
+        ? cmd_argv
+        : plyfs::interop::build_delegated_argv(plyrun_bin, runner_subcmd, cmd_argv);
+    if (!runner_subcmd.empty() && !as_json) {
+        std::fprintf(stderr, "[cowgit] Delegating via %s %s (PLY_HOP_DEPTH=%d, PLY_ISOLATION=%s)\n",
+                     plyrun_bin.c_str(), runner_subcmd.c_str(), next_hop_depth, isolation.c_str());
+    }
+    const int child_rc = run_interactive_process(exec_argv, sb.mount_point_abs);
 
     std::vector<CowChange> changes;
     scan_cow_changes(sb.base_repo, sb.cow_dir_abs, &changes, nullptr, sb.env_submounts);
