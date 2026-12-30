@@ -710,14 +710,22 @@ void ll_write(fuse_req_t req,
     fuse_reply_write(req, static_cast<size_t>(n));
 }
 
-void ll_flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
+void ll_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     auto *ll = ll_from_req(req);
     if (!ll || !ll->store()) {
         fuse_reply_err(req, EIO);
         return;
     }
     if (fi && fi->fh != 0) {
-        const int r = ll->store()->flush_handle(fi->fh);
+        const int r = ll->store()->flush_handle(fi->fh, /*sync_disk=*/false);
+        fuse_reply_err(req, r == 0 ? 0 : -r);
+        return;
+    }
+    // Under FUSE_CAP_NO_OPEN_SUPPORT, close() sends FUSE_FLUSH with fi->fh == 0.
+    // Flush any cached RW handle (commits SlabUpper pending writes to upper.slab
+    // without forcing an unrequested disk fsync on POSIX upper).
+    if (auto node = ll->find_inode(ino)) {
+        const int r = ll->flush_inode_handle(node, /*sync_disk=*/false);
         fuse_reply_err(req, r == 0 ? 0 : -r);
         return;
     }
@@ -1056,10 +1064,10 @@ bool FuseOverlayLowLevel::mount(const std::string &mount_dir,
     ops.rmdir = ll_rmdir;
     ops.symlink = ll_symlink;
     ops.rename = ll_rename;
+    ops.flush = ll_flush;
     ops.release = ll_release;
     if (!no_open_support_) {
         ops.open = ll_open;
-        ops.flush = ll_flush;
     } else {
         // libfuse3 requires ops.open != NULL (returning ENOSYS) to trigger kernel fc->no_open!
         // ops.release still runs for CREATE handles without disabling fc->no_open on read opens.
@@ -1380,11 +1388,12 @@ void FuseOverlayLowLevel::attach_rw_handle(const std::shared_ptr<InodeNode> &nod
     }
 }
 
-int FuseOverlayLowLevel::flush_inode_handle(const std::shared_ptr<InodeNode> &node) {
+int FuseOverlayLowLevel::flush_inode_handle(const std::shared_ptr<InodeNode> &node,
+                                            bool sync_disk) {
     if (!node || !store_) return 0;
     std::shared_lock<std::shared_mutex> lk(node->mu);
     if (node->cached_rw_handle != 0) {
-        return store_->flush_handle(node->cached_rw_handle);
+        return store_->flush_handle(node->cached_rw_handle, sync_disk);
     }
     return 0;
 }

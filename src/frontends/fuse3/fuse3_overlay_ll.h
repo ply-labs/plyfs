@@ -127,7 +127,7 @@ public:
     void attach_rw_handle(const std::shared_ptr<InodeNode> &node, uint64_t handle, bool pinned = false);
 
     /// 刷新 inode 上缓存的可写句柄。
-    int flush_inode_handle(const std::shared_ptr<InodeNode> &node);
+    int flush_inode_handle(const std::shared_ptr<InodeNode> &node, bool sync_disk = true);
 
     /// 释放 inode 上所有缓存句柄。
     void release_inode_handles(const std::shared_ptr<InodeNode> &node);

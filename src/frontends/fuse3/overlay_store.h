@@ -92,7 +92,7 @@ public:
                           const void *buf,
                           size_t size,
                           uint64_t offset);
-    int flush_handle(uint64_t handle);
+    int flush_handle(uint64_t handle, bool sync_disk = true);
     int release_handle(uint64_t handle);
 
     int truncate_path(const char *fuse_path, off_t size);
