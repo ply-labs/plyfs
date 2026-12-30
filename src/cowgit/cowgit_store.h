@@ -200,4 +200,16 @@ void cleanup_external_mountpoint(const StoreEntry &entry);
 /// as Git loose objects before calling `fs::remove_all`).
 std::uintmax_t remove_all_force(const fs::path &path, std::error_code &ec);
 
+/// Compute physical disk bytes occupied by a file or directory tree (st_blocks on POSIX).
+std::uint64_t dir_physical_bytes(const fs::path &root);
+
+/// Compute physical disk bytes of an entry's COW upper layer only (excludes scratch submounts).
+std::uint64_t entry_upper_disk_bytes(const StoreEntry &e);
+
+/// Compute deduplicated physical disk bytes of an entry's scratch directories (`store/scratch` + external scratch submounts).
+std::uint64_t entry_scratch_disk_bytes(const StoreEntry &e);
+
+/// Format a byte count into a compact human-readable string (B / KB / MB / GB).
+std::string format_human_bytes(std::uint64_t bytes);
+
 } // namespace cowgit

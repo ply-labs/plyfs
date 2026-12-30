@@ -164,6 +164,12 @@ plyfs-rescue history [--limit N] [--json]
 ### `plyfs run <源路径> -m <目录> --mode readonly --wait-ready [-j] -- <程序绝对路径> [参数]`
 挂载只读视图并在其中启动指定程序，等待程序退出后自动卸载。
 
+### `plyfs update [--check | --apply] [--channel <通道>] [--manifest-url <https://...>] [-j]`
+检查或应用经 Ed25519 签名校验的 PlyFS 更新（默认拉取 `https://ply-labs.github.io/updates/stable-mit.json` / `stable-full-gpl.json`）。
+- `--check`：查询签名清单并检查是否存在新版本，不修改本地文件。
+- `--apply`：下载并校验 SHA-256 与 Ed25519 签名后执行就地升级；Windows 系统级静默升级会保留 `PlyFS-AutoUpdate` 免 UAC 计划任务。
+- `--manifest-url <https://...>`（或环境变量 `PLYFS_UPDATE_MANIFEST_URL`）：可选的仅 HTTPS 清单地址覆盖，便于镜像站或灰度校验（拒绝明文 `http://` 及非 HTTPS 协议）。
+
 ### `plyfs backends` / `stats` / `system-dirs`
 - `plyfs backends [-j]`：零加载读取 `plugins.manifest` 中声明的后端与选项定义。
 - `plyfs stats [-j]`：查看控制面与底层 I/O 诊断统计。
@@ -208,7 +214,9 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
-直接调用 FUSE3 二进制（`plyfs-fuse-ro` / `plyfs-fuse-overlay`）时，可按需调整内核元数据缓存与只读镜像数据缓存：
+自 `v0.7.0` 起，`plyfs-fuse-overlay` 默认启用 **Tier 1 Low-Level FUSE3 引擎**（`--lowlevel`），并支持 **Tier 3 SHM-L1/L2** 共享内存加速通道：
+- `--lowlevel`（默认）/ `--highlevel`（或环境变量 `PLYFS_FUSE_HIGHLEVEL=1`）：在 Low-Level 引擎与传统 High-Level 引擎之间切换。
+- `--shm-accel`（`plyfs-fuse-overlay`）配合 `plyfs run --shm -- <命令>`：启用零 `libstdc++` 依赖的 `LD_PRELOAD` 共享内存加速库（`libplyfs_shm_preload.so`），加速挂载目录内的读写与元数据高频调用。
 - `--cache-timeout <秒>`（`plyfs-fuse-ro`）或环境变量 `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<秒>`（默认 `0`，保证底层目录外部变更立即可见；挂载静态只读树时可设为如 `60`）。
 - `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>`（0–2048 MiB），用于控制只读镜像底层有界 LRU 数据缓存容量。
 

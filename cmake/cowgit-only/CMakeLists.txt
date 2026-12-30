@@ -108,3 +108,19 @@ if(EXISTS "${PLYFS_ROOT}/tools/posix/plyfs-env")
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
 endif()
+
+include(CTest)
+if(BUILD_TESTING AND EXISTS "${PLYFS_ROOT}/tests/test_cowgit_disk_usage.cpp")
+    add_executable(test_cowgit_disk_usage
+        "${PLYFS_ROOT}/tests/test_cowgit_disk_usage.cpp"
+        "${PLYFS_ROOT}/src/cowgit/cowgit_store.cpp"
+    )
+    target_include_directories(test_cowgit_disk_usage PRIVATE
+        "${PLYFS_ROOT}/src/cowgit"
+        "${PLYFS_ROOT}/src"
+    )
+    target_compile_options(test_cowgit_disk_usage PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_cowgit_disk_usage PRIVATE Threads::Threads)
+    add_test(NAME test_cowgit_disk_usage COMMAND test_cowgit_disk_usage)
+    set_tests_properties(test_cowgit_disk_usage PROPERTIES TIMEOUT 30)
+endif()

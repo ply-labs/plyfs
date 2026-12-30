@@ -165,6 +165,12 @@ In **PlyFS Settings** (Windows native GUI), the **Unmount History & Recovery** s
 ### `plyfs run <source> -m <dir> --mode readonly --wait-ready [-j] -- <absolute-exe> [arg]`
 Mounts a read-only view, runs one target executable against it, waits for exit, and unmounts automatically.
 
+### `plyfs update [--check | --apply] [--channel <name>] [--manifest-url <https://...>] [-j]`
+Checks or applies signed PlyFS updates verified with Ed25519 (`https://ply-labs.github.io/updates/stable-mit.json` / `stable-full-gpl.json`).
+- `--check`: Queries the signed update manifest and reports whether a newer release is available without modifying files.
+- `--apply`: Downloads, verifies SHA-256 + Ed25519 signatures, and applies the update. On Windows system-wide installs, silent upgrades preserve the `PlyFS-AutoUpdate` zero-UAC scheduled task.
+- `--manifest-url <https://...>` (or `PLYFS_UPDATE_MANIFEST_URL`): Optional HTTPS-only manifest override for staged mirrors or verification (plaintext `http://` and non-HTTPS schemes are rejected).
+
 ### `plyfs backends` / `stats` / `system-dirs`
 - `plyfs backends [-j]`: Lists backends declared in `plugins.manifest` without loading DLLs.
 - `plyfs stats [-j]`: Shows control-plane and I/O diagnostic counters.
@@ -209,7 +215,9 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
-For direct FUSE3 binaries (`plyfs-fuse-ro` / `plyfs-fuse-overlay`), kernel metadata caching and read-only image data caching can be tuned via:
+Starting in `v0.7.0`, `plyfs-fuse-overlay` defaults to the **Tier 1 Low-Level FUSE3 engine** (`--lowlevel`, inode-cached direct kernel dispatch) and supports **Tier 3 SHM-L1/L2** shared-memory acceleration:
+- `--lowlevel` (default) / `--highlevel` (or `PLYFS_FUSE_HIGHLEVEL=1`): Switch between the Low-Level and legacy High-Level FUSE3 engines.
+- `--shm-accel` (on `plyfs-fuse-overlay`) + `plyfs run --shm -- <cmd>`: Enables the zero-dependency `LD_PRELOAD` shared-memory fast path (`libplyfs_shm_preload.so`) for read/stat/write/mkdir/unlink/rename workloads inside the mounted tree.
 - `--cache-timeout <sec>` (on `plyfs-fuse-ro`) or `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<sec>` (default `0`, keeping external lower changes immediately visible; set e.g. `60` for static read-only trees).
 - `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>` (0–2048 MiB) to size the bounded LRU data cache for read-only image lower layers.
 
