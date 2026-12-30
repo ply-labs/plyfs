@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.7.0"
 #endif
 #ifndef MyPeVersion
-  #define MyPeVersion "0.6.0.0"
+  #define MyPeVersion "0.7.0.0"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "stage-mit"

@@ -4,6 +4,28 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+### Added
+- **Linux Low-Level FUSE3 Default Engine (`FuseOverlayLowLevel`) (#88, #90)**:
+  - Implemented the Tier 1 Low-Level FUSE3 overlay engine (`--lowlevel`, now default on Linux with `--highlevel` fallback) featuring `FUSE_CAP_NO_OPEN_SUPPORT`, a 256-entry LRU cached-handle pool (eliminating Linux `fc->no_open` FD exhaustion), and `FUSE_CAP_WRITEBACK_CACHE`.
+  - Delivered `3.07x` faster Git object reads (`40.2 ms`, within `1.15x` of native XFS) and `35.8 ms` small-file deletes on real-disk XFS.
+- **Tier 3 SHM-L1/L2 Shared-Memory Preload Acceleration (`plyfs run --shm`) (#89)**:
+  - Added `--shm-accel <path|auto>` to `plyfs-fuse-overlay`, a pure-C11 `35 KB` `libplyfs_shm_preload.so` client library (zero `libstdc++`, `+0.15 ms/proc` `execve` overhead), and `plyfs run --shm` CLI launcher with default short-lived process denylist (`--shm-allow` / `--shm-deny` / `--shm-all`).
+  - Supports `0600` SHM file with `r--s` L1 / `rw-s` L2 separation, `chdir`/`fchdir` relative paths, virtual-FD `mmap`/`mmap64`, reverse FUSE + `SNAP_ROLLBACK` invalidation, achieving `2.17x` faster stat, `2.36x` faster small-file reads, and `1.44x` faster deletes than native XFS on mixed workloads.
+
+### Performance
+- **`SlabUpper` Single-Lock Overlay Lookup & Shared-Lock Read Path (#86)**:
+  - Consolidated `OverlayStore` lookup under a single lock, switched read paths to `std::shared_lock`, and introduced an O(1) handle table.
+
+### Fixed
+- **Low-Level FUSE3 `NO_OPEN` Kernel & Cache Edge Cases (#90)**:
+  - Unconditionally registered `ops.flush = ll_flush` and added `sync_disk` separation so `SlabUpper` commits pending WAL writes on `close()` without forcing per-close `fsync()` on POSIX upper.
+  - Explicitly cleared `FUSE_CAP_ATOMIC_O_TRUNC` when `FUSE_CAP_NO_OPEN_SUPPORT` is active to prevent Linux FUSE from silently dropping `O_TRUNC` on shorter overwrites.
+  - Added monotonic `LowerSource::generation()` tracking (propagated through `GitLowerSource`, `StackedLowerSource`, `IndexedLowerSource`, and `OverlayStore`) so `pread_inode` drops stale cached RO handles in O(1) on in-place `cowgit worktree switch` HEAD hot-swaps, and ensured `SUBMOUNT_ATTACH`/`SUBMOUNT_DETACH` invalidates Low-Level dentries and handles.
+- **Updater Manifest & Installer Domain Migration (#87)**:
+  - Migrated updater manifest URLs (`stable-mit.json`, `stable-full-gpl.json`) and installer/CI references to `ply-labs.github.io` and `github.com/ply-labs/plyfs`.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
