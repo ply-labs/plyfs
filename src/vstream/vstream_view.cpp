@@ -234,6 +234,13 @@ int VirtualStreamView::materialize_stream(uint32_t stream_id, std::vector<uint8_
         }
         case CodecKind::PreflateRawL2:
         case CodecKind::PreflateZlibL2: {
+            if (external_codec_) {
+                const int rc = external_codec_(desc, plain.data(), plain.size(),
+                                               patch_ptr, desc.patch_length, out);
+                if (rc != 0) return rc;
+                if (out.size() != desc.compressed_size) return EIO;
+                return 0;
+            }
 #ifdef PLYFS_VSTREAM_HAS_PREFLATE
             uint8_t *comp_ptr = nullptr;
             size_t comp_len = 0;
@@ -245,13 +252,6 @@ int VirtualStreamView::materialize_stream(uint32_t stream_id, std::vector<uint8_
             if (out.size() != desc.compressed_size) return EIO;
             return 0;
 #else
-            if (external_codec_) {
-                const int rc = external_codec_(desc, plain.data(), plain.size(),
-                                               patch_ptr, desc.patch_length, out);
-                if (rc != 0) return rc;
-                if (out.size() != desc.compressed_size) return EIO;
-                return 0;
-            }
             return ENOTSUP;
 #endif
         }
