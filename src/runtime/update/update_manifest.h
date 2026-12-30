@@ -117,6 +117,17 @@ std::vector<TrustedUpdateKey> builtin_trusted_keys();
 /// Always returns a hardcoded HTTPS URL (never reads untrusted user URLs in elevated mode).
 std::string default_manifest_url(std::string_view edition, std::string_view channel);
 
+/// Resolve the effective manifest URL, optionally honoring a CLI or environment HTTPS override
+/// when `allow_override` is true (always false in elevated SYSTEM mode for anti-LPE).
+/// Ed25519 signature verification over the fetched manifest remains strictly mandatory.
+bool resolve_manifest_url(std::string_view edition,
+                          std::string_view channel,
+                          std::string_view cli_override,
+                          std::string_view env_override,
+                          bool allow_override,
+                          std::string *out_url,
+                          std::string *error = nullptr);
+
 /// Verify detached Ed25519 signature over `manifest_bytes`, parse manifest, and enforce:
 ///   - key edition scope matches `local_meta.edition`
 ///   - manifest edition == `local_meta.edition`

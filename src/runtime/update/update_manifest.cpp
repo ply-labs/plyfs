@@ -624,6 +624,47 @@ std::string default_manifest_url(std::string_view edition, std::string_view chan
     return "https://ply-labs.github.io/updates/" + safe_ch + "-" + safe_ed + ".json";
 }
 
+bool resolve_manifest_url(std::string_view edition,
+                          std::string_view channel,
+                          std::string_view cli_override,
+                          std::string_view env_override,
+                          bool allow_override,
+                          std::string *out_url,
+                          std::string *error) {
+    if (!out_url) {
+        if (error) *error = "null output pointer";
+        return false;
+    }
+    if (!allow_override) {
+        if (!cli_override.empty()) {
+            if (error) *error = "manifest URL override is disabled in elevated SYSTEM mode";
+            return false;
+        }
+        *out_url = default_manifest_url(edition, channel);
+        return true;
+    }
+
+    const std::string_view chosen = !cli_override.empty() ? cli_override : env_override;
+    if (chosen.empty()) {
+        *out_url = default_manifest_url(edition, channel);
+        return true;
+    }
+
+    constexpr std::string_view kHttps = "https://";
+    if (chosen.size() <= kHttps.size() || chosen.substr(0, kHttps.size()) != kHttps) {
+        if (error) *error = "manifest URL override must use https://";
+        return false;
+    }
+    for (unsigned char c : chosen) {
+        if (c <= 0x20 || c == 0x7f) {
+            if (error) *error = "manifest URL override contains invalid whitespace or control characters";
+            return false;
+        }
+    }
+    *out_url = std::string(chosen);
+    return true;
+}
+
 UpdateEvaluation evaluate_signed_update_manifest(
     std::string_view manifest_bytes,
     std::string_view signature_text,

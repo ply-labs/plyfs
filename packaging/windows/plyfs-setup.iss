@@ -60,8 +60,8 @@ AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyPeVersion}
 AppVerName=PlyFS {#MyAppVersion}
 AppPublisher=PlyFS Contributors
-AppPublisherURL=https://plyfs.github.io
-AppSupportURL=https://github.com/plyfs/plyfs
+AppPublisherURL=https://ply-labs.github.io
+AppSupportURL=https://github.com/ply-labs/plyfs
 DefaultDirName={autopf}\PlyFS
 DisableProgramGroupPage=yes
 LicenseFile={#MyStageDir}\LICENSE
@@ -2366,6 +2366,8 @@ end;
 procedure WriteInstallMetaAndUpdateTasks(const AppDir, BinDir, PlyfsExe: string);
 var
   Edition, InstallMode, ElevatedStr, JsonText: string;
+  PrevMetaRaw: AnsiString;
+  PrevElevated, ElevatedEnabled: Boolean;
   DummyCode: Integer;
 begin
   if not FileExists(PlyfsExe) then
@@ -2378,7 +2380,19 @@ begin
     InstallMode := 'machine'
   else
     InstallMode := 'user';
-  if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then
+
+  // Preserve an already-registered zero-UAC auto-updater across /VERYSILENT upgrades
+  // (since UsePreviousTasks=no + Flags: unchecked would otherwise drop it).
+  PrevElevated := FileExists(ExpandConstant('{sys}\Tasks\PlyFS-AutoUpdate'));
+  if (not PrevElevated) and FileExists(AppDir + '\install-meta.json') then begin
+    if LoadStringFromFile(AppDir + '\install-meta.json', PrevMetaRaw) then begin
+      if Pos('"elevated_updater_registered": true', string(PrevMetaRaw)) > 0 then
+        PrevElevated := True;
+    end;
+  end;
+
+  ElevatedEnabled := IsAdminInstallMode and (WizardIsTaskSelected('autoupdate') or (WizardSilent and PrevElevated));
+  if ElevatedEnabled then
     ElevatedStr := 'true'
   else
     ElevatedStr := 'false';
@@ -2393,7 +2407,7 @@ begin
     '}' + #13#10;
   SaveStringToFile(AppDir + '\install-meta.json', JsonText, False);
 
-  if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then begin
+  if ElevatedEnabled then begin
     EnsureSystemAutoUpdateConfig();
     Exec('schtasks.exe',
          '/Create /F /TN "PlyFS-AutoUpdate" /RU SYSTEM /RL HIGHEST /SC DAILY /ST 03:30 /TR "\"' + PlyfsExe + '\" update --apply-elevated"',
