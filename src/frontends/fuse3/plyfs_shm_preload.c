@@ -38,24 +38,34 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifndef PLYFS_HAVE_LFS64
+#if defined(__GLIBC__)
+#define PLYFS_HAVE_LFS64 1
+#else
+#define PLYFS_HAVE_LFS64 0
+#endif
+#endif
+
 /* ---- Real libc function pointers ---- */
 typedef int     (*fn_open_t)(const char *, int, ...);
 typedef int     (*fn_openat_t)(int, const char *, int, ...);
 typedef ssize_t (*fn_read_t)(int, void *, size_t);
 typedef ssize_t (*fn_pread_t)(int, void *, size_t, off_t);
-typedef ssize_t (*fn_pread64_t)(int, void *, size_t, off64_t);
 typedef ssize_t (*fn_write_t)(int, const void *, size_t);
 typedef off_t   (*fn_lseek_t)(int, off_t, int);
-typedef off64_t (*fn_lseek64_t)(int, off64_t, int);
 typedef int     (*fn_close_t)(int);
 typedef int     (*fn_fstat_t)(int, struct stat *);
-typedef int     (*fn_fstat64_t)(int, struct stat64 *);
 typedef int     (*fn_stat_t)(const char *, struct stat *);
-typedef int     (*fn_stat64_t)(const char *, struct stat64 *);
 typedef int     (*fn_lstat_t)(const char *, struct stat *);
-typedef int     (*fn_lstat64_t)(const char *, struct stat64 *);
 typedef int     (*fn_fstatat_t)(int, const char *, struct stat *, int);
+#if PLYFS_HAVE_LFS64
+typedef ssize_t (*fn_pread64_t)(int, void *, size_t, off64_t);
+typedef off64_t (*fn_lseek64_t)(int, off64_t, int);
+typedef int     (*fn_fstat64_t)(int, struct stat64 *);
+typedef int     (*fn_stat64_t)(const char *, struct stat64 *);
+typedef int     (*fn_lstat64_t)(const char *, struct stat64 *);
 typedef int     (*fn_fstatat64_t)(int, const char *, struct stat64 *, int);
+#endif
 typedef int     (*fn_access_t)(const char *, int);
 typedef int     (*fn_unlink_t)(const char *);
 typedef int     (*fn_unlinkat_t)(int, const char *, int);
@@ -67,27 +77,21 @@ typedef int     (*fn_fcntl_t)(int, int, ...);
 typedef int     (*fn_chdir_t)(const char *);
 typedef int     (*fn_fchdir_t)(int);
 typedef void   *(*fn_mmap_t)(void *, size_t, int, int, int, off_t);
+#if PLYFS_HAVE_LFS64
 typedef void   *(*fn_mmap64_t)(void *, size_t, int, int, int, off64_t);
+#endif
 
 static fn_open_t      real_open      = NULL;
-static fn_open_t      real_open64    = NULL;
 static fn_openat_t    real_openat    = NULL;
-static fn_openat_t    real_openat64  = NULL;
 static fn_read_t      real_read      = NULL;
 static fn_pread_t     real_pread     = NULL;
-static fn_pread64_t   real_pread64   = NULL;
 static fn_write_t     real_write     = NULL;
 static fn_lseek_t     real_lseek     = NULL;
-static fn_lseek64_t   real_lseek64   = NULL;
 static fn_close_t     real_close     = NULL;
 static fn_fstat_t     real_fstat     = NULL;
-static fn_fstat64_t   real_fstat64   = NULL;
 static fn_stat_t      real_stat      = NULL;
-static fn_stat64_t    real_stat64    = NULL;
 static fn_lstat_t     real_lstat     = NULL;
-static fn_lstat64_t   real_lstat64   = NULL;
 static fn_fstatat_t   real_fstatat   = NULL;
-static fn_fstatat64_t real_fstatat64 = NULL;
 static fn_access_t    real_access    = NULL;
 static fn_unlink_t    real_unlink    = NULL;
 static fn_unlinkat_t  real_unlinkat  = NULL;
@@ -99,7 +103,17 @@ static fn_fcntl_t     real_fcntl     = NULL;
 static fn_chdir_t     real_chdir     = NULL;
 static fn_fchdir_t    real_fchdir    = NULL;
 static fn_mmap_t      real_mmap      = NULL;
+#if PLYFS_HAVE_LFS64
+static fn_open_t      real_open64    = NULL;
+static fn_openat_t    real_openat64  = NULL;
+static fn_pread64_t   real_pread64   = NULL;
+static fn_lseek64_t   real_lseek64   = NULL;
+static fn_fstat64_t   real_fstat64   = NULL;
+static fn_stat64_t    real_stat64    = NULL;
+static fn_lstat64_t   real_lstat64   = NULL;
+static fn_fstatat64_t real_fstatat64 = NULL;
 static fn_mmap64_t    real_mmap64    = NULL;
+#endif
 
 static _Atomic int g_syms_ready = 0;
 static __thread int t_in_hook = 0;
@@ -126,24 +140,16 @@ static void resolve_real_syms(void) {
     if (atomic_compare_exchange_strong_explicit(&g_syms_ready, &exp, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
         real_open      = (fn_open_t)dlsym(RTLD_NEXT, "open");
-        real_open64    = (fn_open_t)dlsym(RTLD_NEXT, "open64");
         real_openat    = (fn_openat_t)dlsym(RTLD_NEXT, "openat");
-        real_openat64  = (fn_openat_t)dlsym(RTLD_NEXT, "openat64");
         real_read      = (fn_read_t)dlsym(RTLD_NEXT, "read");
         real_pread     = (fn_pread_t)dlsym(RTLD_NEXT, "pread");
-        real_pread64   = (fn_pread64_t)dlsym(RTLD_NEXT, "pread64");
         real_write     = (fn_write_t)dlsym(RTLD_NEXT, "write");
         real_lseek     = (fn_lseek_t)dlsym(RTLD_NEXT, "lseek");
-        real_lseek64   = (fn_lseek64_t)dlsym(RTLD_NEXT, "lseek64");
         real_close     = (fn_close_t)dlsym(RTLD_NEXT, "close");
         real_fstat     = (fn_fstat_t)dlsym(RTLD_NEXT, "fstat");
-        real_fstat64   = (fn_fstat64_t)dlsym(RTLD_NEXT, "fstat64");
         real_stat      = (fn_stat_t)dlsym(RTLD_NEXT, "stat");
-        real_stat64    = (fn_stat64_t)dlsym(RTLD_NEXT, "stat64");
         real_lstat     = (fn_lstat_t)dlsym(RTLD_NEXT, "lstat");
-        real_lstat64   = (fn_lstat64_t)dlsym(RTLD_NEXT, "lstat64");
         real_fstatat   = (fn_fstatat_t)dlsym(RTLD_NEXT, "fstatat");
-        real_fstatat64 = (fn_fstatat64_t)dlsym(RTLD_NEXT, "fstatat64");
         real_access    = (fn_access_t)dlsym(RTLD_NEXT, "access");
         real_unlink    = (fn_unlink_t)dlsym(RTLD_NEXT, "unlink");
         real_unlinkat  = (fn_unlinkat_t)dlsym(RTLD_NEXT, "unlinkat");
@@ -155,7 +161,17 @@ static void resolve_real_syms(void) {
         real_chdir     = (fn_chdir_t)dlsym(RTLD_NEXT, "chdir");
         real_fchdir    = (fn_fchdir_t)dlsym(RTLD_NEXT, "fchdir");
         real_mmap      = (fn_mmap_t)dlsym(RTLD_NEXT, "mmap");
+#if PLYFS_HAVE_LFS64
+        real_open64    = (fn_open_t)dlsym(RTLD_NEXT, "open64");
+        real_openat64  = (fn_openat_t)dlsym(RTLD_NEXT, "openat64");
+        real_pread64   = (fn_pread64_t)dlsym(RTLD_NEXT, "pread64");
+        real_lseek64   = (fn_lseek64_t)dlsym(RTLD_NEXT, "lseek64");
+        real_fstat64   = (fn_fstat64_t)dlsym(RTLD_NEXT, "fstat64");
+        real_stat64    = (fn_stat64_t)dlsym(RTLD_NEXT, "stat64");
+        real_lstat64   = (fn_lstat64_t)dlsym(RTLD_NEXT, "lstat64");
+        real_fstatat64 = (fn_fstatat64_t)dlsym(RTLD_NEXT, "fstatat64");
         real_mmap64    = (fn_mmap64_t)dlsym(RTLD_NEXT, "mmap64");
+#endif
         atomic_store_explicit(&g_syms_ready, 2, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_syms_ready, memory_order_acquire) != 2) {
@@ -808,6 +824,7 @@ int stat(const char *path, struct stat *buf) {
     return real_stat(path, buf);
 }
 
+#if PLYFS_HAVE_LFS64
 int stat64(const char *path, struct stat64 *buf) {
     resolve_real_syms();
     if (!t_in_hook) {
@@ -822,6 +839,7 @@ int stat64(const char *path, struct stat64 *buf) {
     }
     return real_stat64(path, buf);
 }
+#endif
 
 int lstat(const char *path, struct stat *buf) {
     resolve_real_syms();
@@ -834,6 +852,7 @@ int lstat(const char *path, struct stat *buf) {
     return real_lstat(path, buf);
 }
 
+#if PLYFS_HAVE_LFS64
 int lstat64(const char *path, struct stat64 *buf) {
     resolve_real_syms();
     if (!t_in_hook) {
@@ -848,6 +867,7 @@ int lstat64(const char *path, struct stat64 *buf) {
     }
     return real_lstat64(path, buf);
 }
+#endif
 
 int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
     resolve_real_syms();
@@ -860,6 +880,7 @@ int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
     return real_fstatat(dirfd, path, buf, flags);
 }
 
+#if PLYFS_HAVE_LFS64
 int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
     resolve_real_syms();
     if (!t_in_hook && dirfd == AT_FDCWD && (flags == 0 || flags == AT_SYMLINK_NOFOLLOW)) {
@@ -874,6 +895,7 @@ int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
     }
     return real_fstatat64(dirfd, path, buf, flags);
 }
+#endif
 
 int access(const char *path, int mode) {
     resolve_real_syms();
@@ -905,6 +927,7 @@ int open(const char *path, int flags, ...) {
     return (flags & (O_CREAT | O_TMPFILE)) ? real_open(path, flags, mode) : real_open(path, flags);
 }
 
+#if PLYFS_HAVE_LFS64
 int open64(const char *path, int flags, ...) {
     resolve_real_syms();
     mode_t mode = 0;
@@ -922,6 +945,7 @@ int open64(const char *path, int flags, ...) {
     }
     return (flags & (O_CREAT | O_TMPFILE)) ? real_open64(path, flags, mode) : real_open64(path, flags);
 }
+#endif
 
 int openat(int dirfd, const char *path, int flags, ...) {
     resolve_real_syms();
@@ -943,6 +967,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
         : real_openat(dirfd, path, flags);
 }
 
+#if PLYFS_HAVE_LFS64
 int openat64(int dirfd, const char *path, int flags, ...) {
     resolve_real_syms();
     mode_t mode = 0;
@@ -962,6 +987,7 @@ int openat64(int dirfd, const char *path, int flags, ...) {
         ? real_openat64(dirfd, path, flags, mode)
         : real_openat64(dirfd, path, flags);
 }
+#endif
 
 ssize_t read(int fd, void *buf, size_t count) {
     resolve_real_syms();
@@ -1023,9 +1049,11 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
     return real_pread(fd, buf, count, offset);
 }
 
+#if PLYFS_HAVE_LFS64
 ssize_t pread64(int fd, void *buf, size_t count, off64_t offset) {
     return pread(fd, buf, count, (off_t)offset);
 }
+#endif
 
 ssize_t write(int fd, const void *buf, size_t count) {
     resolve_real_syms();
@@ -1118,9 +1146,11 @@ off_t lseek(int fd, off_t offset, int whence) {
     return real_lseek(fd, offset, whence);
 }
 
+#if PLYFS_HAVE_LFS64
 off64_t lseek64(int fd, off64_t offset, int whence) {
     return (off64_t)lseek(fd, (off_t)offset, whence);
 }
+#endif
 
 int fstat(int fd, struct stat *buf) {
     resolve_real_syms();
@@ -1144,6 +1174,7 @@ int fstat(int fd, struct stat *buf) {
     return real_fstat(fd, buf);
 }
 
+#if PLYFS_HAVE_LFS64
 int fstat64(int fd, struct stat64 *buf) {
     resolve_real_syms();
     if (get_vfd(fd) != NULL) {
@@ -1154,6 +1185,7 @@ int fstat64(int fd, struct stat64 *buf) {
     }
     return real_fstat64(fd, buf);
 }
+#endif
 
 int fcntl(int fd, int cmd, ...) {
     resolve_real_syms();
@@ -1387,7 +1419,18 @@ int rmdir(const char *path) {
     return real_rmdir(path);
 }
 
-static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd, off64_t offset, bool is64) {
+static inline void *call_real_mmap(void *addr, size_t length, int prot, int flags,
+                                   int fd, int64_t offset, bool is64) {
+#if PLYFS_HAVE_LFS64
+    return is64 ? real_mmap64(addr, length, prot, flags, fd, (off64_t)offset)
+                : real_mmap(addr, length, prot, flags, fd, (off_t)offset);
+#else
+    (void)is64;
+    return real_mmap(addr, length, prot, flags, fd, (off_t)offset);
+#endif
+}
+
+static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd, int64_t offset, bool is64) {
     resolve_real_syms();
     if (!t_in_hook && fd >= PLYFS_VFD_BASE && fd < PLYFS_VFD_BASE + PLYFS_MAX_VFDS) {
         VirtualFd *v = &g_vfds[fd - PLYFS_VFD_BASE];
@@ -1396,8 +1439,7 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
             if (v->real_fallback_fd >= 0) {
                 int rfd = v->real_fallback_fd;
                 pthread_mutex_unlock(&v->mu);
-                return is64 ? real_mmap64(addr, length, prot, flags, rfd, offset)
-                            : real_mmap(addr, length, prot, flags, rfd, (off_t)offset);
+                return call_real_mmap(addr, length, prot, flags, rfd, offset, is64);
             }
             if (!v->is_write && (flags & MAP_PRIVATE) && !(prot & PROT_WRITE)) {
                 void *mem = real_mmap(addr, length, PROT_READ | PROT_WRITE,
@@ -1424,8 +1466,7 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
             int rfd = real_open(fpath, (prot & PROT_WRITE) ? O_RDWR : O_RDONLY, 0);
             void *res = MAP_FAILED;
             if (rfd >= 0) {
-                res = is64 ? real_mmap64(addr, length, prot, flags, rfd, offset)
-                           : real_mmap(addr, length, prot, flags, rfd, (off_t)offset);
+                res = call_real_mmap(addr, length, prot, flags, rfd, offset, is64);
                 int saved = errno;
                 real_close(rfd);
                 errno = saved;
@@ -1435,14 +1476,15 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
         }
         pthread_mutex_unlock(&v->mu);
     }
-    return is64 ? real_mmap64(addr, length, prot, flags, fd, offset)
-                : real_mmap(addr, length, prot, flags, fd, (off_t)offset);
+    return call_real_mmap(addr, length, prot, flags, fd, offset, is64);
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    return do_mmap_impl(addr, length, prot, flags, fd, (off64_t)offset, false);
+    return do_mmap_impl(addr, length, prot, flags, fd, (int64_t)offset, false);
 }
 
+#if PLYFS_HAVE_LFS64
 void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
-    return do_mmap_impl(addr, length, prot, flags, fd, offset, true);
+    return do_mmap_impl(addr, length, prot, flags, fd, (int64_t)offset, true);
 }
+#endif
