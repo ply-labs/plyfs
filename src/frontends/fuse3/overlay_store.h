@@ -65,6 +65,10 @@ public:
     void close() noexcept;
     bool is_open() const noexcept { return upper_fd_ >= 0 && lower_ != nullptr; }
     bool is_slab_upper() const noexcept { return use_slab_; }
+    /// Monotonic generation from dynamic lower_ (e.g. GitLowerSource HEAD hot-swap).
+    uint64_t lower_generation() const noexcept {
+        return lower_ ? lower_->generation() : 0;
+    }
     const char *upper_backend_name() const noexcept { return use_slab_ ? "slab" : "posix"; }
 
     std::size_t recovered_temp_files_cleaned() const noexcept {
@@ -267,6 +271,9 @@ public:
 
     std::string head_commit() const override {
         return inner_ ? inner_->head_commit() : std::string{};
+    }
+    uint64_t generation() const noexcept override {
+        return inner_ ? inner_->generation() : 0;
     }
 
     int stat_path(const char *fuse_path, struct stat *st_out) const override {

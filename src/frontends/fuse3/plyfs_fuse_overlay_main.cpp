@@ -564,6 +564,7 @@ private:
         }
 #endif
         if (auto *ll = ll_fuse_.load(std::memory_order_acquire)) {
+            ll->flush_and_release_all_handles();
             std::vector<std::string> paths;
             paths.push_back("/");
             if (!prefix.empty()) paths.push_back("/" + prefix);

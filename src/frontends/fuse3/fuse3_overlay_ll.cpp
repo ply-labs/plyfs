@@ -1317,21 +1317,31 @@ ssize_t FuseOverlayLowLevel::pread_inode(const std::shared_ptr<InodeNode> &node,
                                          size_t size,
                                          uint64_t offset) {
     if (!node || !store_) return -EIO;
+    const uint64_t cur_gen = store_->lower_generation();
     {
         std::shared_lock<std::shared_mutex> lk(node->mu);
-        const uint64_t h = (node->cached_rw_handle != 0) ? node->cached_rw_handle : node->cached_ro_handle;
-        if (h != 0) {
-            return store_->pread_handle(h, buf, size, offset);
+        if (node->cached_rw_handle != 0) {
+            return store_->pread_handle(node->cached_rw_handle, buf, size, offset);
+        }
+        if (node->cached_ro_handle != 0 && node->cached_ro_lower_gen == cur_gen) {
+            return store_->pread_handle(node->cached_ro_handle, buf, size, offset);
         }
     }
-    // Cold path: lazily open read-only handle once per inode.
+    // Cold path (or dynamic lower HEAD changed): lazily (re)open read-only handle.
     {
         std::unique_lock<std::shared_mutex> lk(node->mu);
-        uint64_t h = (node->cached_rw_handle != 0) ? node->cached_rw_handle : node->cached_ro_handle;
-        if (h == 0) {
-            const int r = store_->open_file(node->path.c_str(), O_RDONLY, &h);
-            if (r != 0) return r;
-            node->cached_ro_handle = h;
+        if (node->cached_rw_handle == 0) {
+            if (node->cached_ro_handle != 0 && node->cached_ro_lower_gen != cur_gen) {
+                store_->release_handle(node->cached_ro_handle);
+                node->cached_ro_handle = 0;
+            }
+            if (node->cached_ro_handle == 0) {
+                uint64_t h = 0;
+                const int r = store_->open_file(node->path.c_str(), O_RDONLY, &h);
+                if (r != 0) return r;
+                node->cached_ro_handle = h;
+                node->cached_ro_lower_gen = store_->lower_generation();
+            }
         }
     }
     touch_cached_handle_lru(node->ino);

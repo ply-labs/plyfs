@@ -118,6 +118,9 @@ public:
     std::string head_commit() const override {
         return inner_ ? inner_->head_commit() : std::string{};
     }
+    uint64_t generation() const noexcept override {
+        return inner_ ? inner_->generation() : 0;
+    }
 
 private:
     std::shared_ptr<LowerSource> inner_;

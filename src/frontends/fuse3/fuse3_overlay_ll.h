@@ -91,6 +91,7 @@ public:
         bool unlinked = false;
         bool pinned_rw = false;
         uint64_t cached_ro_handle = 0;
+        uint64_t cached_ro_lower_gen = 0;
         uint64_t cached_rw_handle = 0;
     };
 
