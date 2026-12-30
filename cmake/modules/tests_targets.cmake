@@ -1068,6 +1068,10 @@ target_include_directories(test_cowgit_disk_usage PRIVATE ${CMAKE_CURRENT_SOURCE
 target_link_libraries(test_cowgit_disk_usage PRIVATE cowgit_core)
 unionfs_copy_runtime_dlls(test_cowgit_disk_usage)
 
+add_executable(test_plyrun_interop tests/test_plyrun_interop.cpp)
+target_include_directories(test_plyrun_interop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+unionfs_copy_runtime_dlls(test_plyrun_interop)
+
 # FA15.10：纯 MIT 加密块容器（LUKS2 / VeraCrypt / BitLocker）与 macOS UDIF DMG / APFS 只读端到端测试
 add_executable(test_fa15_10_crypto_and_macos
     tests/test_fa15_10_crypto_and_macos.cpp
