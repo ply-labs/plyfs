@@ -165,6 +165,10 @@ int main() {
     test_isolation_and_runner_validation();
     test_state_ref_v1_json_and_file();
     test_plyrun_discovery();
+    check(plyfs::interop::should_prepend_invoked_subcmd("mount"), "invoked mount restores verb");
+    check(plyfs::interop::should_prepend_invoked_subcmd("cowgit"), "invoked cowgit restores verb");
+    check(!plyfs::interop::should_prepend_invoked_subcmd("fs"), "invoked fs does not prepend");
+    check(!plyfs::interop::should_prepend_invoked_subcmd(nullptr), "null invoked cmd does not prepend");
     std::printf("test_plyrun_interop: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

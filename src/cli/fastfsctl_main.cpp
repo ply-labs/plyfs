@@ -4562,6 +4562,26 @@ int wmain(int argc, wchar_t **argv)
     std::setlocale(LC_ALL, ".UTF8");
     plyfs::config::load_and_apply_runtime_config(false);
 
+    // ADR-004: Restore verb alias stripped by `plyrun mount ...` or `plyrun cowgit ...`
+    std::wstring invoked_cmd_w;
+    std::vector<wchar_t *> effective_argv;
+    {
+        wchar_t inv_buf[64] = {};
+        const DWORD inv_len = GetEnvironmentVariableW(L"PLYRUN_INVOKED_CMD", inv_buf, 64);
+        if (inv_len > 0 && inv_len < 64) {
+            invoked_cmd_w.assign(inv_buf, inv_len);
+            SetEnvironmentVariableW(L"PLYRUN_INVOKED_CMD", nullptr);
+            if (invoked_cmd_w == L"mount" || invoked_cmd_w == L"cowgit") {
+                effective_argv.reserve(static_cast<size_t>(argc) + 1);
+                effective_argv.push_back(argv[0]);
+                effective_argv.push_back(invoked_cmd_w.data());
+                for (int i = 1; i < argc; ++i) effective_argv.push_back(argv[i]);
+                argc = static_cast<int>(effective_argv.size());
+                argv = effective_argv.data();
+            }
+        }
+    }
+
     if (argc == 2 && plyfs_cli::is_help_flag(argv[1])) {
         print_usage(stdout);
         return static_cast<int>(ExitCode::Ok);

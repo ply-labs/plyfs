@@ -246,6 +246,13 @@ run_doctor() {
     fi
 }
 
+# ADR-004: Restore verb alias stripped by `plyrun mount ...` / `plyrun cowgit ...`
+if [ "${PLYRUN_INVOKED_CMD:-}" = "mount" ] || [ "${PLYRUN_INVOKED_CMD:-}" = "cowgit" ]; then
+    _invoked_cmd=$PLYRUN_INVOKED_CMD
+    unset PLYRUN_INVOKED_CMD
+    set -- "$_invoked_cmd" "$@"
+fi
+
 if [ "$#" -eq 0 ]; then
     print_help
     exit 0

@@ -38,6 +38,7 @@ inline constexpr const char *kEnvMountSession = "PLY_MOUNT_SESSION";
 inline constexpr const char *kEnvStateRef = "PLY_STATE_REF";
 inline constexpr const char *kEnvIsolation = "PLY_ISOLATION";
 inline constexpr const char *kEnvPlyrunBin = "PLYRUN_BIN";
+inline constexpr const char *kEnvInvokedCmd = "PLYRUN_INVOKED_CMD";
 
 inline std::string escape_toml_basic_string(const std::string &s) {
     std::string out;
@@ -79,6 +80,13 @@ inline std::string escape_json_string(const std::string &s) {
         }
     }
     return out;
+}
+
+/// True when `plyrun` stripped a verb alias (`mount` or `cowgit`) that `plyfs` must restore.
+inline bool should_prepend_invoked_subcmd(const char *invoked_cmd) {
+    if (!invoked_cmd || invoked_cmd[0] == '\0') return false;
+    const std::string s(invoked_cmd);
+    return s == "mount" || s == "cowgit";
 }
 
 /// Emit flat Schema v2 TOML manifest consumed by `plyrun plugin register`.
