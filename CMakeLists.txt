@@ -153,6 +153,33 @@ if(PLYFS_INSTALL)
         "${CMAKE_CURRENT_BINARY_DIR}/plyfsConfigVersion.cmake"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs"
     )
+    if(PLYFS_BUILD_SHARED AND EXISTS "${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake")
+        if(WIN32)
+            set(_PLYFS_VFS_INSTALL_SUBDIR "${CMAKE_INSTALL_BINDIR}")
+        else()
+            set(_PLYFS_VFS_INSTALL_SUBDIR "${CMAKE_INSTALL_LIBDIR}")
+        endif()
+        set(_PLYFS_VFS_VER "${PROJECT_VERSION}")
+        if(DEFINED PLYFS_VERSION_OVERRIDE AND NOT "${PLYFS_VERSION_OVERRIDE}" STREQUAL "")
+            set(_PLYFS_VFS_VER "${PLYFS_VERSION_OVERRIDE}")
+        endif()
+        install(CODE "
+            set(_vfs_prefix \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+            set(_vfs_lib \"\${_vfs_prefix}/${_PLYFS_VFS_INSTALL_SUBDIR}/$<TARGET_FILE_NAME:plyfs>\")
+            set(_vfs_out \"\${_vfs_prefix}/plugins.d/plyfs.toml\")
+            execute_process(
+                COMMAND \"${CMAKE_COMMAND}\"
+                    \"-DLIB_PATH=\${_vfs_lib}\"
+                    \"-DVERSION=${_PLYFS_VFS_VER}\"
+                    \"-DOUT_PATH=\${_vfs_out}\"
+                    -P \"${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake\"
+                RESULT_VARIABLE _vfs_res
+            )
+            if(NOT _vfs_res EQUAL 0)
+                message(FATAL_ERROR \"Failed to generate plyfs.toml (rc=\${_vfs_res})\")
+            endif()
+        ")
+    endif()
 endif()
 
 if(PLYFS_BUILD_TESTS)

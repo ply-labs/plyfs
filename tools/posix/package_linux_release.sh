@@ -240,6 +240,20 @@ if [ "$STATIC_BUILD" -eq 0 ]; then
         -DCMAKE_INSTALL_PREFIX="$STAGE"
     cmake --build "$WORK/bld-vstream" --parallel
     cmake --install "$WORK/bld-vstream"
+    if [ -f "$STAGE/lib/libplyfs.so" ] && [ -f "$REPO/cmake/generate_vfs_manifest.cmake" ]; then
+        cmake "-DLIB_PATH=$STAGE/lib/libplyfs.so" "-DVERSION=$PKG_VER" "-DOUT_PATH=$STAGE/plugins.d/plyfs.toml" -P "$REPO/cmake/generate_vfs_manifest.cmake"
+    fi
+    cmake -G "$GENERATOR" \
+        ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+        ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
+        -S "$REPO/cmake/plyfs-cas-only" \
+        -B "$WORK/bld-cas" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DPLYFS_VERSION_OVERRIDE="$PKG_VER" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_INSTALL_PREFIX="$STAGE"
+    cmake --build "$WORK/bld-cas" --parallel
+    cmake --install "$WORK/bld-cas"
 fi
 
 echo
