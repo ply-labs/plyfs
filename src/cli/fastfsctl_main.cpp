@@ -24,6 +24,7 @@
 #include "runtime/manager/manager_runtime.h"
 #include "runtime/config/plyfs_config.h"
 #include "runtime/config/adjacent_mount_registry.h"
+#include "runtime/config/mount_ux_helpers.h"
 #include "runtime/worker/mount_plan_codec.h"
 #include "runtime/worker/service_owned_frontend_policy.h"
 #ifdef PLYFS_CLI_BRAND
@@ -3099,7 +3100,9 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             continue;
         }
         if (is_unmount && kIsPlyfs &&
-            (std::wcscmp(argv[index], L"--all") == 0 || std::wcscmp(argv[index], L"-a") == 0)) {
+            (std::wcscmp(argv[index], L"--all") == 0 ||
+             std::wcscmp(argv[index], L"-a") == 0 ||
+             std::wcscmp(argv[index], L"--all-matches") == 0)) {
             unmount_all = true;
             continue;
         }
@@ -3151,8 +3154,12 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         return static_cast<int>(ExitCode::Usage);
     }
     if (unmount_all) {
-        if (!mount_id_text.empty() || have_operation_id || !dump_to_dir.empty()) {
-            std::fprintf(stderr, "%s: unmount --all 不能同时指定目标或 --operation-id\n", kCliName);
+        if (have_operation_id || !dump_to_dir.empty()) {
+            std::fprintf(stderr,
+                         plyfs_cli::is_zh()
+                             ? "%s: unmount --all 不能同时指定 --operation-id 或 --dump-to\n"
+                             : "%s: unmount --all cannot be combined with --operation-id or --dump-to\n",
+                         kCliName);
             return static_cast<int>(ExitCode::Usage);
         }
         fastfs::manager::ProductManagerListConfig list_cfg;
@@ -3162,12 +3169,49 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         if (!fastfs::manager::list_product_manager_entry(list_cfg, &list_res, &list_err)) {
             return print_list_error(json, list_err);
         }
-        const auto metas = temporary_only ? load_active_mounts_meta()
-                                          : std::vector<ActiveMountMetaEntry>{};
+        const bool has_target_filter = !mount_id_text.empty();
+        const auto metas = (temporary_only || has_target_filter)
+            ? load_active_mounts_meta()
+            : std::vector<ActiveMountMetaEntry>{};
+        std::vector<std::string> allowed_ids;
+        std::string target_utf8_filter;
+        if (has_target_filter) {
+            (void)to_utf8(mount_id_text, &target_utf8_filter);
+            std::vector<plyfs::ux::ActiveMountEntry> ux_entries;
+            ux_entries.reserve(metas.size());
+            for (const auto &e : metas) {
+                ux_entries.push_back({e.mount_id, e.request_key, e.state, e.lifetime, e.source, e.mount_point});
+            }
+            const auto matched = plyfs::ux::find_matching_mounts(ux_entries, target_utf8_filter);
+            for (const auto &m : matched) {
+                allowed_ids.push_back(m.mount_id);
+            }
+            if (allowed_ids.empty()) {
+                if (json) {
+                    std::printf("{\"ok\":false,\"command\":\"unmount\",\"all\":true,\"target\":\"%s\",\"error\":\"no_matching_mount\"}\n",
+                                json_escape(target_utf8_filter).c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 plyfs_cli::is_zh()
+                                     ? "%s: unmount --all 未找到匹配的活跃挂载：%s\n"
+                                     : "%s: unmount --all found no matching active mounts for: %s\n",
+                                 kCliName, target_utf8_filter.c_str());
+                }
+                return static_cast<int>(ExitCode::Usage);
+            }
+        }
         size_t total = 0;
         size_t failed = 0;
-        if (json) std::printf("{\"ok\":true,\"command\":\"unmount\",\"all\":true,\"temporary_only\":%s,\"results\":[",
-                              temporary_only ? "true" : "false");
+        if (json) {
+            if (has_target_filter) {
+                std::printf("{\"ok\":true,\"command\":\"unmount\",\"all\":true,\"target\":\"%s\",\"temporary_only\":%s,\"results\":[",
+                            json_escape(target_utf8_filter).c_str(),
+                            temporary_only ? "true" : "false");
+            } else {
+                std::printf("{\"ok\":true,\"command\":\"unmount\",\"all\":true,\"temporary_only\":%s,\"results\":[",
+                            temporary_only ? "true" : "false");
+            }
+        }
         for (const auto &rec : list_res.records) {
             if (!rec.mount_id_valid) continue;
             if (rec.mount_state == FASTFS_MOUNT_STATE_STOPPED ||
@@ -3175,11 +3219,14 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
                 continue;
             }
             const std::string id_hex = runtime_id_hex(rec.mount_id);
-            if (temporary_only) {
-                const ActiveMountMetaEntry *meta = find_active_meta_by_id(metas, id_hex);
-                if (meta != nullptr && meta->lifetime == "persistent") {
-                    continue;
-                }
+            if (has_target_filter &&
+                std::find(allowed_ids.begin(), allowed_ids.end(), id_hex) == allowed_ids.end()) {
+                continue;
+            }
+            const ActiveMountMetaEntry *meta =
+                (temporary_only || has_target_filter) ? find_active_meta_by_id(metas, id_hex) : nullptr;
+            if (temporary_only && meta != nullptr && meta->lifetime == "persistent") {
+                continue;
             }
             fastfs::manager::ProductManagerMountControlConfig ucfg;
             ucfg.manager_namespace_suffix = g_test_manager_namespace;
@@ -3187,17 +3234,31 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             fastfs::manager::ProductManagerMountControlResult ures;
             std::string uerr;
             const bool ok = fastfs::manager::unmount_product_manager_entry(ucfg, &ures, &uerr);
-            if (!ok) ++failed;
+            if (!ok) {
+                ++failed;
+            } else if (meta != nullptr && !meta->mount_point.empty()) {
+                std::wstring mp_w;
+                if (fastfs::worker::utf8_to_wide(meta->mount_point, &mp_w)) {
+                    plyfs::adjacent::cleanup_tracked_adjacent_mount(mp_w);
+                }
+            }
             if (json) {
                 if (total != 0) std::putchar(',');
-                std::printf("{\"mount_id\":\"%s\",\"ok\":%s,\"mount_state\":\"%s\",\"message\":\"%s\"}",
+                std::printf("{\"mount_id\":\"%s\",\"mount_point\":\"%s\",\"ok\":%s,\"mount_state\":\"%s\",\"message\":\"%s\"}",
                             id_hex.c_str(),
+                            json_escape(meta ? meta->mount_point : "").c_str(),
                             ok ? "true" : "false",
                             ok ? mount_state_name(ures.unmount_reply.mount_state) : "failed",
                             json_escape(uerr).c_str());
             } else if (ok) {
-                std::printf("unmounted: %s (%s)\n", id_hex.c_str(),
-                            mount_state_name(ures.unmount_reply.mount_state));
+                if (meta != nullptr && !meta->mount_point.empty()) {
+                    std::printf("unmounted: %s (%s) -> %s\n", id_hex.c_str(),
+                                mount_state_name(ures.unmount_reply.mount_state),
+                                meta->mount_point.c_str());
+                } else {
+                    std::printf("unmounted: %s (%s)\n", id_hex.c_str(),
+                                mount_state_name(ures.unmount_reply.mount_state));
+                }
             } else {
                 std::fprintf(stderr, "%s: unmount failed mount_id='%s': %s\n",
                              kCliName, id_hex.c_str(), uerr.c_str());
@@ -3210,7 +3271,7 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             std::printf("%s\n", plyfs_cli::is_zh() ? "当前没有活跃挂载。" : "No active mounts.");
         }
         if (failed == 0) {
-            plyfs::adjacent::cleanup_tracked_adjacent_mount({});
+            plyfs::adjacent::cleanup_tracked_adjacent_mount(has_target_filter ? mount_id_text : std::wstring{});
         }
         return failed == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
     }
@@ -3261,11 +3322,34 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
                 mount_id_utf8 = matches[0];
             }
         } else if (matches.size() > 1) {
-            std::fprintf(stderr,
-                         plyfs_cli::is_zh()
-                             ? "%s: %s 目标匹配到多个挂载（%zu 个），请提供完整 mount-id 或具体挂载目录\n"
-                             : "%s: %s target matches multiple mounts (%zu); specify full mount-id or mount point\n",
-                         kCliName, command, matches.size());
+            std::vector<plyfs::ux::ActiveMountEntry> matched_entries;
+            matched_entries.reserve(matches.size());
+            for (const auto &mid : matches) {
+                if (const auto *m = find_active_meta_by_id(metas, mid)) {
+                    matched_entries.push_back({m->mount_id, m->request_key, m->state, m->lifetime, m->source, m->mount_point});
+                } else {
+                    matched_entries.push_back({mid, "", 0, "temporary", "", ""});
+                }
+            }
+            if (json) {
+                std::printf("{\"ok\":false,\"command\":\"%s\",\"error\":\"multiple_matches\",\"count\":%zu,\"matches\":[",
+                            command, matched_entries.size());
+                for (size_t i = 0; i < matched_entries.size(); ++i) {
+                    const auto &m = matched_entries[i];
+                    if (i != 0) std::putchar(',');
+                    std::printf("{\"mount_id\":\"%s\",\"short_id\":\"%s\",\"lifetime\":\"%s\",\"mount_point\":\"%s\",\"source\":\"%s\"}",
+                                json_escape(m.mount_id).c_str(),
+                                json_escape(plyfs::ux::short_mount_id(m.mount_id)).c_str(),
+                                json_escape(m.lifetime).c_str(),
+                                json_escape(m.mount_point).c_str(),
+                                json_escape(m.source).c_str());
+                }
+                std::printf("]}\n");
+            } else {
+                const std::string formatted = plyfs::ux::format_multi_match_cli_error(
+                    kCliName, command, target_utf8, matched_entries, plyfs_cli::is_zh());
+                std::fputs(formatted.c_str(), stderr);
+            }
             return static_cast<int>(ExitCode::Usage);
         }
         if (mount_id_utf8.empty()) {
