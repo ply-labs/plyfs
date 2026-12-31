@@ -19,6 +19,7 @@
 #include <winver.h>
 
 #include <algorithm>
+#include <cstring>
 #include <atomic>
 #include <cctype>
 #include <cwctype>
@@ -528,6 +529,8 @@ enum ControlId : int {
     IDC_BTN_MNT_UMNT      = 1275,
     IDC_BTN_MNT_UMNT_ALL  = 1276,
     IDC_BTN_MNT_QUICK     = 1277,
+    IDC_CMB_MNT_FILTER    = 1278,
+    IDC_BTN_MNT_COPY      = 1279,
 
     // Bottom Action Bar
     IDC_BTN_RESET      = 1301,
@@ -620,6 +623,7 @@ struct SettingsDialogState final {
     std::vector<std::string> frontend_values;
     std::vector<UnmountHistoryEntry> history_entries;
     std::vector<plyfs::ux::ActiveMountEntry> active_mounts;
+    std::vector<plyfs::ux::ActiveMountEntry> visible_mounts;
 
     bool update_busy = false;
     bool update_available = false;
@@ -1340,8 +1344,37 @@ struct SettingsDialogState final {
                       product_dir.empty() ? nullptr : product_dir.c_str(), SW_SHOWNORMAL);
     }
 
-    void refresh_active_mounts(HWND hwnd) {
-        active_mounts = load_active_mounts_live(product_dir);
+    plyfs::ux::MountFilterKind current_mount_filter(HWND hwnd) const {
+        if (uninstall_mode) return plyfs::ux::MountFilterKind::All;
+        HWND cmb = ctrl(hwnd, IDC_CMB_MNT_FILTER);
+        if (!cmb) return plyfs::ux::MountFilterKind::All;
+        const LRESULT sel = SendMessageW(cmb, CB_GETCURSEL, 0, 0);
+        if (sel == 1) return plyfs::ux::MountFilterKind::Temporary;
+        if (sel == 2) return plyfs::ux::MountFilterKind::Persistent;
+        if (sel == 3) return plyfs::ux::MountFilterKind::Remote;
+        return plyfs::ux::MountFilterKind::All;
+    }
+
+    void sync_mount_selection_buttons(HWND hwnd) {
+        const auto *sel = selected_active_mount(hwnd);
+        const BOOL has_sel = sel ? TRUE : FALSE;
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_OPEN)) EnableWindow(b, has_sel);
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_COPY)) EnableWindow(b, has_sel);
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT)) {
+            EnableWindow(b, has_sel);
+            const bool is_pinned = (sel && sel->lifetime == "persistent");
+            SetWindowTextW(b, is_pinned
+                ? (zh ? L"\u5378\u8f7d/\u53d6\u6d88\u56fa\u5b9a" : L"Unmount/Unpin")
+                : (zh ? L"\u5378\u8f7d\u9009\u4e2d" : L"Unmount"));
+        }
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT_ALL)) {
+            EnableWindow(b, active_mounts.empty() ? FALSE : TRUE);
+        }
+    }
+
+    void populate_active_mounts_listview(HWND hwnd) {
+        const auto flt = current_mount_filter(hwnd);
+        visible_mounts = plyfs::ux::filter_active_mounts(active_mounts, flt);
         HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
         if (lv) {
             SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
@@ -1351,8 +1384,8 @@ struct SettingsDialogState final {
                 sub.pszText = val.data();
                 SendMessageW(lv, LVM_SETITEMTEXTW, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&sub));
             };
-            for (size_t i = 0; i < active_mounts.size(); ++i) {
-                const auto &e = active_mounts[i];
+            for (size_t i = 0; i < visible_mounts.size(); ++i) {
+                const auto &e = visible_mounts[i];
                 std::wstring mp = utf8_to_wide(e.mount_point);
                 std::wstring src = utf8_to_wide(plyfs::ux::redact_source_credentials_utf8(e.source));
                 std::wstring kind;
@@ -1374,22 +1407,27 @@ struct SettingsDialogState final {
                 set_sub(static_cast<int>(i), 2, kind);
                 set_sub(static_cast<int>(i), 3, short_id);
             }
-            if (!active_mounts.empty()) {
+            if (!visible_mounts.empty()) {
                 LVITEMW sel{};
                 sel.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
                 sel.state = LVIS_SELECTED | LVIS_FOCUSED;
                 SendMessageW(lv, LVM_SETITEMSTATE, 0, reinterpret_cast<LPARAM>(&sel));
             }
         }
-        const BOOL has_any = active_mounts.empty() ? FALSE : TRUE;
-        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_OPEN)) EnableWindow(b, has_any);
-        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT)) EnableWindow(b, has_any);
-        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT_ALL)) EnableWindow(b, has_any);
+        sync_mount_selection_buttons(hwnd);
         if (HWND stat = ctrl(hwnd, IDC_LBL_MNT_STAT)) {
             std::wstring msg;
             if (active_mounts.empty()) {
                 msg = zh ? L"\u5f53\u524d\u6ca1\u6709\u6d3b\u8dc3\u6302\u8f7d\u3002"
                          : L"No active mounts.";
+            } else if (visible_mounts.size() != active_mounts.size()) {
+                msg = zh
+                    ? (L"\u5df2\u7b5b\u9009\u663e\u793a " + std::to_wstring(visible_mounts.size()) +
+                       L" / " + std::to_wstring(active_mounts.size()) +
+                       L" \u4e2a\u6302\u8f7d\uff08\u53cc\u51fb\u6253\u5f00\u76ee\u5f55\uff09")
+                    : (L"Showing " + std::to_wstring(visible_mounts.size()) + L" of " +
+                       std::to_wstring(active_mounts.size()) +
+                       L" active mount(s) (double-click to open)");
             } else {
                 msg = zh
                     ? (L"\u5f53\u524d\u5171 " + std::to_wstring(active_mounts.size()) +
@@ -1401,12 +1439,43 @@ struct SettingsDialogState final {
         }
     }
 
+    void refresh_active_mounts(HWND hwnd) {
+        active_mounts = load_active_mounts_live(product_dir);
+        populate_active_mounts_listview(hwnd);
+    }
+
     const plyfs::ux::ActiveMountEntry *selected_active_mount(HWND hwnd) const {
         HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
         if (!lv) return nullptr;
         const int sel = static_cast<int>(SendMessageW(lv, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), MAKELPARAM(LVNI_SELECTED, 0)));
-        if (sel < 0 || static_cast<size_t>(sel) >= active_mounts.size()) return nullptr;
-        return &active_mounts[static_cast<size_t>(sel)];
+        if (sel < 0 || static_cast<size_t>(sel) >= visible_mounts.size()) return nullptr;
+        return &visible_mounts[static_cast<size_t>(sel)];
+    }
+
+    void on_mount_copy_path(HWND hwnd) {
+        const auto *e = selected_active_mount(hwnd);
+        if (!e || e->mount_point.empty()) return;
+        const std::wstring mp = utf8_to_wide(e->mount_point);
+        if (OpenClipboard(hwnd)) {
+            EmptyClipboard();
+            const size_t bytes = (mp.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hmem) {
+                void *dst = GlobalLock(hmem);
+                if (dst) {
+                    std::memcpy(dst, mp.c_str(), bytes);
+                    GlobalUnlock(hmem);
+                    SetClipboardData(CF_UNICODETEXT, hmem);
+                } else {
+                    GlobalFree(hmem);
+                }
+            }
+            CloseClipboard();
+            if (HWND stat = ctrl(hwnd, IDC_LBL_MNT_STAT)) {
+                const std::wstring msg = (zh ? L"\u5df2\u590d\u5236\u6302\u8f7d\u70b9\uff1a" : L"Copied mount point: ") + mp;
+                SetWindowTextW(stat, msg.c_str());
+            }
+        }
     }
 
     void on_mount_open(HWND hwnd) {
@@ -1821,6 +1890,22 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               0, 0, px, y, gw, S(34), IDC_LBL_UNINST_BANNER, st->font_bold);
                 y += S(38);
                 list_h = S(264);
+            } else {
+                add_tab_child(st, 3, hwnd, L"STATIC",
+                              zh ? L"\u7b5b\u9009\uff1a" : L"Filter:",
+                              0, 0, px, y + S(3), S(48), S(20), 0, st->font);
+                HWND cmb_f = add_tab_child(st, 3, hwnd, L"COMBOBOX", L"",
+                                           CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
+                                           px + S(52), y, S(148), S(120), IDC_CMB_MNT_FILTER, st->font);
+                if (cmb_f) {
+                    SendMessageW(cmb_f, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zh ? L"\u5168\u90e8\u6302\u8f7d" : L"All Mounts"));
+                    SendMessageW(cmb_f, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zh ? L"\u4ec5\u4e34\u65f6" : L"Temporary Only"));
+                    SendMessageW(cmb_f, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zh ? L"\u4ec5\u56fa\u5b9a (Pinned)" : L"Pinned Only"));
+                    SendMessageW(cmb_f, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zh ? L"\u4ec5\u8fdc\u7a0b URL" : L"Remote URLs"));
+                    SendMessageW(cmb_f, CB_SETCURSEL, 0, 0);
+                }
+                y += S(30);
+                list_h = S(272);
             }
             HWND lv = add_tab_child(st, 3, hwnd, WC_LISTVIEWW, L"",
                                     LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
@@ -1846,16 +1931,18 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                           px, y, gw, S(20), IDC_LBL_MNT_STAT, st->font);
             y += S(26);
             add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5237\u65b0" : L"Refresh",
-                          BS_PUSHBUTTON | WS_TABSTOP, 0, px, y, S(76), S(28), IDC_BTN_MNT_REF, st->font);
-            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u6253\u5f00\u76ee\u5f55" : L"Open Folder",
-                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(84), y, S(96), S(28), IDC_BTN_MNT_OPEN, st->font);
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px, y, S(62), S(28), IDC_BTN_MNT_REF, st->font);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u6253\u5f00" : L"Open",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(70), y, S(64), S(28), IDC_BTN_MNT_OPEN, st->font);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u590d\u5236\u8def\u5f84" : L"Copy Path",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(142), y, S(82), S(28), IDC_BTN_MNT_COPY, st->font);
             add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5378\u8f7d\u9009\u4e2d" : L"Unmount",
-                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(188), y, S(96), S(28), IDC_BTN_MNT_UMNT, st->font);
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(232), y, S(102), S(28), IDC_BTN_MNT_UMNT, st->font);
             add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5168\u90e8\u5378\u8f7d" : L"Unmount All",
-                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(292), y, S(104), S(28), IDC_BTN_MNT_UMNT_ALL, st->font);
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(342), y, S(88), S(28), IDC_BTN_MNT_UMNT_ALL, st->font);
             if (!st->uninstall_mode) {
                 add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5feb\u901f\u6302\u8f7d..." : L"Quick Mount...",
-                              BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(404), y, S(138), S(28), IDC_BTN_MNT_QUICK, st->font);
+                              BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(438), y, S(104), S(28), IDC_BTN_MNT_QUICK, st->font);
             }
         }
 
@@ -1919,6 +2006,10 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->on_mount_open(hwnd);
             return 0;
         }
+        if (nm && nm->idFrom == IDC_LV_MOUNTS && nm->code == LVN_ITEMCHANGED) {
+            st->sync_mount_selection_buttons(hwnd);
+            return 0;
+        }
         break;
     }
     case WM_APP_UPDATE_CHECK_DONE:
@@ -1936,6 +2027,10 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int code = HIWORD(wp);
         if (id == IDC_CMB_PROFILE && code == CBN_SELCHANGE) {
             st->on_profile_changed(hwnd);
+            return 0;
+        }
+        if (id == IDC_CMB_MNT_FILTER && code == CBN_SELCHANGE) {
+            st->populate_active_mounts_listview(hwnd);
             return 0;
         }
         if (code != BN_CLICKED) break;
@@ -2001,6 +2096,9 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_BTN_MNT_OPEN:
             st->on_mount_open(hwnd);
+            return 0;
+        case IDC_BTN_MNT_COPY:
+            st->on_mount_copy_path(hwnd);
             return 0;
         case IDC_BTN_MNT_UMNT:
             st->on_mount_unmount_selected(hwnd);
@@ -2316,6 +2414,10 @@ int run_settings_dialog_impl(const std::wstring &product_dir,
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = settings_wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kClassName;
