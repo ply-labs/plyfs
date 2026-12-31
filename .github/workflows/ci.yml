@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           path: _ci-backends
       - name: Install Linux build and FUSE3 dependencies
         if: runner.os == 'Linux'
@@ -226,7 +226,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           path: _ci-backends
       - id: msys2
         uses: msys2/setup-msys2@v2
@@ -237,16 +237,30 @@ jobs:
             mingw-w64-x86_64-lld
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-ccache
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-zstd
             mingw-w64-x86_64-lz4
             mingw-w64-x86_64-xz
             mingw-w64-x86_64-bzip2
+      - name: Restore Windows MinGW64 ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-mingw64
+          key: mingw64-ccache-ci-${{ hashFiles('CMakeLists*.txt', 'cmake/**/*.cmake') }}-${{ github.sha }}
+          restore-keys: |
+            mingw64-ccache-ci-${{ hashFiles('CMakeLists*.txt', 'cmake/**/*.cmake') }}-
+            mingw64-ccache-ci-
       - name: Build and test core, runtime SDK, M2/M3 CTests, and CowGit
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/inst"
+          export CCACHE_DIR="$(cygpath -u "$RUNNER_TEMP/ccache-mingw64")"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_SLOPPINESS="pch_defines,time_macros"
+          mkdir -p "$CCACHE_DIR"
+          ccache -z || true
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/inst" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           cmake --install build
@@ -255,7 +269,7 @@ jobs:
           cmake --build build-ex --parallel
           PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure
 
-          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs plyfs-rescue plyfs-svc smb-frontend \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
@@ -263,6 +277,7 @@ jobs:
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
+          ccache -s || true
           PATH="$PATH:/c/Program Files/Git/cmd" ctest --test-dir bld-cowgit --output-on-failure \
             -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_unmount_dump|test_doctor_smoke|test_unmount_history_model|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_cowgit_disk_usage|test_plyrun_interop|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
@@ -308,8 +323,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $rootVer = (Select-String -Path 'CMakeLists.txt' -Pattern '^\s*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $rtVer = (Select-String -Path 'CMakeLists.runtime.txt' -Pattern '^\s*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $rootVer = (Select-String -Path 'CMakeLists.txt' -Pattern '(?:^\s*VERSION\s+|_plyfs_project_version\s+")([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $rtVer = (Select-String -Path 'CMakeLists.runtime.txt' -Pattern '(?:^\s*VERSION\s+|_plyfs_rt_version\s+")([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
           if ([string]::IsNullOrWhiteSpace($rootVer) -or $rootVer -ne $rtVer) {
             throw "Version mismatch: CMakeLists.txt=$rootVer vs CMakeLists.runtime.txt=$rtVer"
           }
@@ -380,7 +395,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: plyfs/plyfs-backends
+          repository: ply-labs/plyfs-backends
           path: _ci-backends
       - name: Install build and FUSE3 dependencies
         run: |
