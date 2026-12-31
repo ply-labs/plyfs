@@ -455,6 +455,40 @@ int main() {
         check(read_all_backend(vcb, L"logs\\a.gz") == gz_l1, "dedup logs/a.gz (L1) 100% bit-exact");
         check(read_all_backend(vcb, L"logs\\b.gz") == gz_l9, "dedup logs/b.gz (L9) 100% bit-exact");
 
+        // Verify container-level global bounded cache budget & cross-file LRU eviction
+        {
+            // Set a tight global budget strictly smaller than the combined cached streams of all 4 files
+            const size_t full_cached = vcb.total_cached_bytes();
+            check(full_cached > 64u, "4 virtual files populated stream caches");
+            const size_t tight_budget = std::max<size_t>(1u, full_cached / 3u);
+            vcb.set_total_cache_budget_bytes(tight_budget);
+            check(vcb.total_cache_budget_bytes() == tight_budget, "global budget getter matches");
+            check(vcb.total_cached_bytes() <= tight_budget || vcb.global_cache_evictions() >= 1u,
+                  "setting tight budget evicted cold file caches");
+
+            // Re-read all 4 files under tight global budget -> 100% bit-exact with cross-file LRU eviction
+            check(read_all_backend(vcb, L"v1\\app.jar") == zip_v1, "budget v1/app.jar exact");
+            check(read_all_backend(vcb, L"v2\\app.jar") == zip_v2, "budget v2/app.jar exact");
+            check(read_all_backend(vcb, L"logs\\a.gz") == gz_l1, "budget logs/a.gz exact");
+            check(read_all_backend(vcb, L"logs\\b.gz") == gz_l9, "budget logs/b.gz exact");
+            check(vcb.global_cache_evictions() >= 2u, "cross-file global LRU evictions occurred");
+            const std::string stats_str = vcb.format_cache_stats();
+            check(stats_str.find("budget_bytes=" + std::to_string(tight_budget)) != std::string::npos,
+                  "format_cache_stats reports budget_bytes");
+            check(stats_str.find("global_evictions=") != std::string::npos,
+                  "format_cache_stats reports global_evictions");
+
+            // Verify prefer_zero_data_cache drops cached_bytes to 0 immediately
+            BackendCacheHints zero_hints{};
+            zero_hints.prefer_zero_data_cache = true;
+            vcb.configure_cache(zero_hints);
+            check(vcb.total_cached_bytes() == 0u, "prefer_zero_data_cache clears all virtual file caches");
+            check(read_all_backend(vcb, L"logs\\a.gz") == gz_l1, "zero-cache mode still 100% bit-exact");
+            check(vcb.total_cached_bytes() == 0u, "zero-cache mode keeps cached_bytes == 0 after read");
+            std::cout << "[PASS] Global bounded cache budget & cross-file LRU eviction verified (evictions="
+                      << vcb.global_cache_evictions() << ")\n";
+        }
+
         std::cout << "[PASS] Cross-file content dedup verified (blobs=" << st_on.blobs_written
                   << ", deduped=" << st_on.blobs_deduped
                   << ", saved_bytes=" << st_on.dedup_saved_bytes
