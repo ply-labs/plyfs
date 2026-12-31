@@ -1,7 +1,7 @@
 /**
  * @file settings_dialog.h
  *
- * 原生 Win32 PlyFS 设置对话框与配套工具函数（零第三方 UI 依赖，中英双语）。
+ * 原生 Win32 PlyFS 设置对话框、活跃挂载管理与通用快速挂载对话框（零第三方 UI 依赖，中英双语）。
  * 同时导出纯函数便于单元测试：
  *   - compute_adjacent_mount_path()：右键「挂载到旁边」目标目录推导与冲突避让
  *   - probe_settings_driver_summary()：WinFsp / Dokany 2 / ProjFS 版本、信任与熔断状态探测
@@ -81,8 +81,17 @@ bool clear_user_dokan_quarantine();
 bool apply_system_config_from_temp_file(const std::wstring &temp_toml_path,
                                         std::string *error = nullptr);
 
-/// 打开原生 Win32 PlyFS 设置窗口（阻塞直到用户关闭）。
-int run_settings_dialog(const std::wstring &product_dir, bool zh);
+/// 打开原生 Win32 PlyFS 设置窗口（阻塞直到用户关闭；initial_tab=3 直接进入「活跃挂载」页）。
+int run_settings_dialog(const std::wstring &product_dir, bool zh, int initial_tab = 0);
+
+/// 供卸载程序复用：无活跃挂载时静默返回 0；有活跃挂载时打开「活跃挂载」管理页供用户
+/// 查看/一键全部卸载。返回 0 表示继续卸载软件，返回非 0 表示用户取消卸载。
+int run_active_mounts_uninstall_dialog(const std::wstring &product_dir, bool zh);
+
+/// 打开通用快速挂载对话框（支持所有远程 URL 与本地压缩包/镜像/目录路径）。
+int run_quick_mount_dialog(const std::wstring &product_dir,
+                           const std::wstring &default_parent_dir,
+                           bool zh);
 
 } // namespace fastfs::shell
 

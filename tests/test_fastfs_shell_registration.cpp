@@ -129,6 +129,7 @@ struct Fixture {
             write_value(root.value, L"CLSID\\OtherProduct", L"Keep", L"class-neighbour");
             write_value(root.value, L"*\\shell\\OtherProduct", L"Keep", L"verb-neighbour");
             write_value(root.value, L"Directory\\shell\\OtherProduct", L"Keep", L"dir-verb-neighbour");
+            write_value(root.value, L"Directory\\Background\\shell\\OtherProduct", L"Keep", L"bg-verb-neighbour");
         }
         std::wprintf(L"TEST_ROOT HKCU\\%ls\n", path.c_str());
     }
@@ -324,6 +325,8 @@ int wmain(int argc, wchar_t **argv) {
             CHECK(_wcsicmp(text, kCommandClsidText) == 0);
             CHECK(StringFromGUID2(kDirUnmountClsid, text, 64));
             CHECK(_wcsicmp(text, kDirUnmountClsidText) == 0);
+            CHECK(StringFromGUID2(kBgMenuClsid, text, 64));
+            CHECK(_wcsicmp(text, kBgMenuClsidText) == 0);
         });
         run("empty Classes ancestors roll back / exact uninstall preserves containers", [&] {
             Fixture fixture(L"empty", false);
@@ -338,6 +341,7 @@ int wmain(int argc, wchar_t **argv) {
             containers[L"\\"] = {}; containers[L"\\CLSID\\"] = {};
             containers[L"\\*\\"] = {}; containers[L"\\*\\shell\\"] = {};
             containers[L"\\Directory\\"] = {}; containers[L"\\Directory\\shell\\"] = {};
+            containers[L"\\Directory\\Background\\"] = {}; containers[L"\\Directory\\Background\\shell\\"] = {};
             CHECK(snapshot(fixture.root.value) == containers);
             CHECK(apply(fixture.root.value, request(RegistrationAction::Unregister, v1)) == 0);
             CHECK(snapshot(fixture.root.value) == containers);

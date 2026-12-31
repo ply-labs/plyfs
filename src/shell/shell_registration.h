@@ -12,7 +12,11 @@ inline constexpr wchar_t kDirUnmountClsidText[] = L"{7C6A58B2-3E49-4F91-9A2E-4D1
 inline constexpr wchar_t kDirUnmountClassKey[] =
     L"CLSID\\{7C6A58B2-3E49-4F91-9A2E-4D12F8B50C94}";
 inline constexpr wchar_t kDirUnmountVerbKey[] = L"Directory\\shell\\PlyFS.Unmount";
-inline constexpr wchar_t kRegistrationOwner[] = L"PlyFS.Shell.v2";
+inline constexpr wchar_t kBgMenuClsidText[] = L"{9E4C71D3-5B20-4A82-8F14-62C93A715E20}";
+inline constexpr wchar_t kBgMenuClassKey[] =
+    L"CLSID\\{9E4C71D3-5B20-4A82-8F14-62C93A715E20}";
+inline constexpr wchar_t kBgMenuVerbKey[] = L"Directory\\Background\\shell\\PlyFS";
+inline constexpr wchar_t kRegistrationOwner[] = L"PlyFS.Shell.v3";
 
 enum class RegistrationAction { Register, Unregister };
 struct RegistrationRequest {

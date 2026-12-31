@@ -162,6 +162,7 @@ foreach(_shell_variant IN ITEMS product test)
     add_executable(fastfs-shell-open${_shell_suffix}
         src/shell/shell_open_main.cpp
         src/shell/settings_dialog.cpp
+        src/shell/quick_mount_dialog.cpp
     )
     target_link_options(fastfs-shell-open${_shell_suffix} PRIVATE -municode)
     target_link_libraries(fastfs-shell-open${_shell_suffix} PRIVATE

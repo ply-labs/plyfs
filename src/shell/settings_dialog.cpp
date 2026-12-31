@@ -1,6 +1,8 @@
 #include "settings_dialog.h"
 #include "unmount_history_model.h"
 
+#include "../runtime/config/adjacent_mount_registry.h"
+#include "../runtime/config/mount_ux_helpers.h"
 #include "../runtime/config/plyfs_config.h"
 #include "../runtime/manifest/plugin_manifest.h"
 #include "../runtime/security/dokany_crash_guard.h"
@@ -517,12 +519,27 @@ enum ControlId : int {
 
     IDC_CHK_UNSIGNED   = 1201,
 
+    // Tab 3: Active Mounts (also reused in Uninstall Check mode)
+    IDC_LBL_UNINST_BANNER = 1270,
+    IDC_LV_MOUNTS         = 1271,
+    IDC_LBL_MNT_STAT      = 1272,
+    IDC_BTN_MNT_REF       = 1273,
+    IDC_BTN_MNT_OPEN      = 1274,
+    IDC_BTN_MNT_UMNT      = 1275,
+    IDC_BTN_MNT_UMNT_ALL  = 1276,
+    IDC_BTN_MNT_QUICK     = 1277,
+
     // Bottom Action Bar
     IDC_BTN_RESET      = 1301,
     IDC_BTN_OPEN_DIR   = 1302,
     IDC_BTN_SAVE_USER  = 1303,
     IDC_BTN_SAVE_SYS   = 1304,
     IDC_BTN_CLOSE      = 1305,
+
+    // Uninstall Mode Bottom Bar
+    IDC_BTN_UNINST_UMNT_CONT = 1311,
+    IDC_BTN_UNINST_CONT      = 1312,
+    IDC_BTN_UNINST_CANCEL    = 1313,
 };
 
 struct AsyncUpdateApplyPayload final {
@@ -537,22 +554,72 @@ struct AsyncDoctorPayload final {
     std::string output;
 };
 
+std::wstring quote_cli_arg_settings(const std::wstring &arg) {
+    std::wstring s = arg;
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+    if (!s.empty() && s.back() == L'\\') s.push_back(L'\\');
+    return L"\"" + s + L"\"";
+}
+
+std::wstring resolve_active_mounts_tsv_path() {
+    PWSTR local_app = nullptr;
+    std::wstring root;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app)) && local_app) {
+        root = local_app;
+        CoTaskMemFree(local_app);
+    }
+    if (root.empty()) {
+        wchar_t buf[MAX_PATH + 1]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) root.assign(buf, n);
+    }
+    if (root.empty()) return {};
+    if (root.back() != L'\\') root.push_back(L'\\');
+    return root + L"PlyFS\\runtime\\active-mounts.v1.tsv";
+}
+
+std::vector<plyfs::ux::ActiveMountEntry> load_active_mounts_live(const std::wstring &product_dir) {
+    if (!product_dir.empty()) {
+        std::string out;
+        DWORD rc = 0;
+        (void)run_process_capture_utf8(product_dir + L"\\plyfs.exe", L"ls", product_dir, 15000, &out, &rc);
+    }
+    const std::wstring tsv = resolve_active_mounts_tsv_path();
+    if (tsv.empty()) return {};
+    HANDLE h = CreateFileW(tsv.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    std::string content;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        if (content.size() < 4 * 1024 * 1024) content.append(buf, got);
+    }
+    CloseHandle(h);
+    return plyfs::ux::parse_active_mounts_tsv(content);
+}
+
 struct SettingsDialogState final {
     std::wstring product_dir;
     bool zh = false;
     bool elevated = false;
+    int initial_tab = 0;
+    bool uninstall_mode = false;
+    int dialog_exit_code = 0;
     int dpi = 96;
     HFONT font = nullptr;
     HFONT font_bold = nullptr;
     bool suppress_profile_sync = false;
     int active_tab = 0;
-    std::vector<HWND> tab_ctrls[3];
+    std::vector<HWND> tab_ctrls[4];
     std::shared_ptr<std::atomic<HWND>> alive_hwnd;
 
     plyfs::config::PlyfsConfig system_cfg;
     plyfs::config::PlyfsConfig working_cfg;
     std::vector<std::string> frontend_values;
     std::vector<UnmountHistoryEntry> history_entries;
+    std::vector<plyfs::ux::ActiveMountEntry> active_mounts;
 
     bool update_busy = false;
     bool update_available = false;
@@ -579,9 +646,9 @@ struct SettingsDialogState final {
     }
 
     void switch_tab(int idx) {
-        if (idx < 0 || idx > 2) return;
+        if (idx < 0 || idx > 3) return;
         active_tab = idx;
-        for (int t = 0; t < 3; ++t) {
+        for (int t = 0; t < 4; ++t) {
             const int show = (t == idx) ? SW_SHOW : SW_HIDE;
             for (HWND c : tab_ctrls[t]) {
                 if (c) ShowWindow(c, show);
@@ -1272,6 +1339,139 @@ struct SettingsDialogState final {
         ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(),
                       product_dir.empty() ? nullptr : product_dir.c_str(), SW_SHOWNORMAL);
     }
+
+    void refresh_active_mounts(HWND hwnd) {
+        active_mounts = load_active_mounts_live(product_dir);
+        HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
+        if (lv) {
+            ListView_DeleteAllItems(lv);
+            for (size_t i = 0; i < active_mounts.size(); ++i) {
+                const auto &e = active_mounts[i];
+                std::wstring mp = utf8_to_wide(e.mount_point);
+                std::wstring src = utf8_to_wide(plyfs::ux::redact_source_credentials_utf8(e.source));
+                std::wstring kind;
+                if (e.persistent) {
+                    kind = zh ? L"\u56fa\u5b9a" : L"Pinned";
+                } else if (plyfs::ux::is_remote_url_utf8(e.source)) {
+                    kind = zh ? L"\u8fdc\u7a0b" : L"Remote";
+                } else {
+                    kind = zh ? L"\u4e34\u65f6" : L"Temp";
+                }
+                std::wstring short_id = utf8_to_wide(e.id.size() > 8 ? e.id.substr(0, 8) : e.id);
+
+                LVITEMW item{};
+                item.mask = LVIF_TEXT;
+                item.iItem = static_cast<int>(i);
+                item.pszText = mp.data();
+                ListView_InsertItem(lv, &item);
+                ListView_SetItemText(lv, static_cast<int>(i), 1, src.data());
+                ListView_SetItemText(lv, static_cast<int>(i), 2, kind.data());
+                ListView_SetItemText(lv, static_cast<int>(i), 3, short_id.data());
+            }
+            if (!active_mounts.empty()) {
+                ListView_SetItemState(lv, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            }
+        }
+        const BOOL has_any = active_mounts.empty() ? FALSE : TRUE;
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_OPEN)) EnableWindow(b, has_any);
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT)) EnableWindow(b, has_any);
+        if (HWND b = ctrl(hwnd, IDC_BTN_MNT_UMNT_ALL)) EnableWindow(b, has_any);
+        if (HWND stat = ctrl(hwnd, IDC_LBL_MNT_STAT)) {
+            std::wstring msg;
+            if (active_mounts.empty()) {
+                msg = zh ? L"\u5f53\u524d\u6ca1\u6709\u6d3b\u8dc3\u6302\u8f7d\u3002"
+                         : L"No active mounts.";
+            } else {
+                msg = zh
+                    ? (L"\u5f53\u524d\u5171 " + std::to_wstring(active_mounts.size()) +
+                       L" \u4e2a\u6d3b\u8dc3\u6302\u8f7d\uff08\u53cc\u51fb\u6253\u5f00\u76ee\u5f55\uff09")
+                    : (std::to_wstring(active_mounts.size()) +
+                       L" active mount(s) (double-click to open folder)");
+            }
+            SetWindowTextW(stat, msg.c_str());
+        }
+    }
+
+    const plyfs::ux::ActiveMountEntry *selected_active_mount(HWND hwnd) const {
+        HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
+        if (!lv) return nullptr;
+        const int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
+        if (sel < 0 || static_cast<size_t>(sel) >= active_mounts.size()) return nullptr;
+        return &active_mounts[static_cast<size_t>(sel)];
+    }
+
+    void on_mount_open(HWND hwnd) {
+        const auto *e = selected_active_mount(hwnd);
+        if (!e || e->mount_point.empty()) return;
+        const std::wstring mp = utf8_to_wide(e->mount_point);
+        ShellExecuteW(hwnd, L"explore", mp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    void on_mount_unmount_selected(HWND hwnd) {
+        const auto *e = selected_active_mount(hwnd);
+        if (!e) {
+            MessageBoxW(hwnd,
+                        zh ? L"\u8bf7\u5148\u9009\u62e9\u4e00\u4e2a\u6d3b\u8dc3\u6302\u8f7d\u3002"
+                           : L"Please select an active mount first.",
+                        L"PlyFS", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const std::wstring mp = utf8_to_wide(e->mount_point);
+        std::string out;
+        DWORD rc = 1;
+        const bool launched = run_process_capture_utf8(
+            product_dir + L"\\plyfs.exe",
+            L"unmount " + quote_cli_arg_settings(mp),
+            product_dir, 30000, &out, &rc);
+        if (!launched || rc != 0) {
+            std::wstring msg = zh ? L"\u5378\u8f7d\u5931\u8d25\u3002" : L"Unmount failed.";
+            if (!out.empty()) {
+                msg += L"\n\n" + utf8_to_wide(out.size() > 500 ? out.substr(0, 500) : out);
+            }
+            MessageBoxW(hwnd, msg.c_str(), L"PlyFS", MB_OK | MB_ICONWARNING);
+        } else {
+            plyfs::adjacent::cleanup_tracked_adjacent_mount(mp);
+        }
+        refresh_active_mounts(hwnd);
+    }
+
+    bool on_mount_unmount_all(HWND hwnd, bool skip_confirm) {
+        if (active_mounts.empty()) return true;
+        if (!skip_confirm) {
+            const std::wstring prompt = zh
+                ? (L"\u786e\u5b9a\u8981\u4e00\u6b21\u6027\u5378\u8f7d\u5168\u90e8 " +
+                   std::to_wstring(active_mounts.size()) + L" \u4e2a\u6d3b\u8dc3\u6302\u8f7d\u5417\uff1f")
+                : (L"Unmount all " + std::to_wstring(active_mounts.size()) + L" active mounts now?");
+            if (MessageBoxW(hwnd, prompt.c_str(), L"PlyFS", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                return false;
+            }
+        }
+        const auto prev = active_mounts;
+        std::string out;
+        DWORD rc = 1;
+        const bool launched = run_process_capture_utf8(
+            product_dir + L"\\plyfs.exe", L"unmount --all", product_dir, 60000, &out, &rc);
+        for (const auto &e : prev) {
+            const std::wstring mp = utf8_to_wide(e.mount_point);
+            if (!mp.empty()) plyfs::adjacent::cleanup_tracked_adjacent_mount(mp);
+        }
+        refresh_active_mounts(hwnd);
+        if (!launched || rc != 0) {
+            std::wstring msg = zh ? L"\u6279\u91cf\u5378\u8f7d\u672a\u5b8c\u5168\u6210\u529f\u3002"
+                                  : L"Unmount all did not complete cleanly.";
+            if (!out.empty()) {
+                msg += L"\n\n" + utf8_to_wide(out.size() > 500 ? out.substr(0, 500) : out);
+            }
+            MessageBoxW(hwnd, msg.c_str(), L"PlyFS", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        return true;
+    }
+
+    void on_mount_quick_mount(HWND hwnd) {
+        (void)run_quick_mount_dialog(product_dir, L"", zh);
+        refresh_active_mounts(hwnd);
+    }
 };
 
 HWND add_child(HWND parent, const wchar_t *cls, const wchar_t *text,
@@ -1292,7 +1492,7 @@ HWND add_tab_child(SettingsDialogState *st, int tab_idx, HWND parent,
                    DWORD style, DWORD ex_style, int x, int y, int w, int h,
                    int id, HFONT font) {
     HWND c = add_child(parent, cls, text, style, ex_style, x, y, w, h, id, font);
-    if (c && tab_idx >= 0 && tab_idx < 3) {
+    if (c && tab_idx >= 0 && tab_idx < 4) {
         st->tab_ctrls[tab_idx].push_back(c);
     }
     return c;
@@ -1333,9 +1533,11 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring t0 = zh ? L"\u5e38\u89c4\u4e0e\u5f15\u64ce" : L"General && Engine";
         std::wstring t1 = zh ? L"\u7f13\u5b58\u4e0e\u5386\u53f2" : L"Cache && History";
         std::wstring t2 = zh ? L"\u66f4\u65b0\u4e0e\u5b89\u5168" : L"Updates && Security";
+        std::wstring t3 = zh ? L"\u6d3b\u8dc3\u6302\u8f7d" : L"Active Mounts";
         tie.pszText = t0.data(); TabCtrl_InsertItem(htab, 0, &tie);
         tie.pszText = t1.data(); TabCtrl_InsertItem(htab, 1, &tie);
         tie.pszText = t2.data(); TabCtrl_InsertItem(htab, 2, &tie);
+        tie.pszText = t3.data(); TabCtrl_InsertItem(htab, 3, &tie);
 
         const int px = pad + S(12);
         const int py = pad + S(34);
@@ -1597,35 +1799,102 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                           0, 0, px + S(14), y + S(58), S(528), S(32), 0, st->font);
         }
 
+        // ============================================================
+        // TAB 3: Active Mounts (also reused in Uninstall Check mode)
+        // ============================================================
+        {
+            int y = py;
+            int list_h = S(302);
+            if (st->uninstall_mode) {
+                add_tab_child(st, 3, hwnd, L"STATIC",
+                              zh ? L"\u5378\u8f7d PlyFS \u524d\u68c0\u6d4b\u5230\u6d3b\u8dc3\u6302\u8f7d\u3002\u5efa\u8bae\u5148\u5168\u90e8\u5378\u8f7d\uff0c\u907f\u514d\u76ee\u5f55\u6b8b\u7559\u5360\u4f4d\u6216\u88ab\u5360\u7528\u3002"
+                                 : L"Active PlyFS mounts detected before uninstalling. Unmount all first to avoid locked or stale folders.",
+                              0, 0, px, y, gw, S(34), IDC_LBL_UNINST_BANNER, st->font_bold);
+                y += S(38);
+                list_h = S(264);
+            }
+            HWND lv = add_tab_child(st, 3, hwnd, WC_LISTVIEWW, L"",
+                                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                                    WS_EX_CLIENTEDGE,
+                                    px, y, gw, list_h, IDC_LV_MOUNTS, st->font);
+            if (lv) {
+                ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+                auto add_col = [&](int idx, const wchar_t *title, int width) {
+                    LVCOLUMNW col{};
+                    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+                    col.pszText = const_cast<LPWSTR>(title);
+                    col.cx = width;
+                    col.iSubItem = idx;
+                    ListView_InsertColumn(lv, idx, &col);
+                };
+                add_col(0, zh ? L"\u6302\u8f7d\u70b9" : L"Mount Point", S(186));
+                add_col(1, zh ? L"\u6765\u6e90" : L"Source", S(220));
+                add_col(2, zh ? L"\u7c7b\u578b" : L"Type", S(66));
+                add_col(3, L"ID", S(68));
+            }
+            y += list_h + S(8);
+            add_tab_child(st, 3, hwnd, L"STATIC", L"", SS_ENDELLIPSIS, 0,
+                          px, y, gw, S(20), IDC_LBL_MNT_STAT, st->font);
+            y += S(26);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5237\u65b0" : L"Refresh",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px, y, S(76), S(28), IDC_BTN_MNT_REF, st->font);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u6253\u5f00\u76ee\u5f55" : L"Open Folder",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(84), y, S(96), S(28), IDC_BTN_MNT_OPEN, st->font);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5378\u8f7d\u9009\u4e2d" : L"Unmount",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(188), y, S(96), S(28), IDC_BTN_MNT_UMNT, st->font);
+            add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5168\u90e8\u5378\u8f7d" : L"Unmount All",
+                          BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(292), y, S(104), S(28), IDC_BTN_MNT_UMNT_ALL, st->font);
+            if (!st->uninstall_mode) {
+                add_tab_child(st, 3, hwnd, L"BUTTON", zh ? L"\u5feb\u901f\u6302\u8f7d..." : L"Quick Mount...",
+                              BS_PUSHBUTTON | WS_TABSTOP, 0, px + S(404), y, S(138), S(28), IDC_BTN_MNT_QUICK, st->font);
+            }
+        }
+
         // Keep tab control behind page children in Z-order
         SetWindowPos(htab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-        // ---- Bottom Action Bar (shared across all tabs) ----
+        // ---- Bottom Action Bar (shared across all tabs, or adapted in Uninstall Mode) ----
         const int by = pad + tab_h + S(12);
-        add_child(hwnd, L"BUTTON", zh ? L"\u6062\u590d\u9ed8\u8ba4" : L"Reset",
-                  BS_PUSHBUTTON | WS_TABSTOP, 0, pad, by, S(84), S(30), IDC_BTN_RESET, st->font);
-        add_child(hwnd, L"BUTTON", zh ? L"\u6253\u5f00\u914d\u7f6e\u76ee\u5f55" : L"Config Folder",
-                  BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(92), by, S(106), S(30), IDC_BTN_OPEN_DIR, st->font);
-        add_child(hwnd, L"BUTTON", zh ? L"\u4fdd\u5b58\u7528\u6237\u914d\u7f6e" : L"Save User",
-                  BS_DEFPUSHBUTTON | WS_TABSTOP, 0, pad + S(234), by, S(112), S(30), IDC_BTN_SAVE_USER, st->font);
-        HWND btn_sys = add_child(hwnd, L"BUTTON",
-                                 zh ? L"\u5e94\u7528\u5230\u7cfb\u7edf\u914d\u7f6e" : L"Apply to System",
-                                 BS_PUSHBUTTON | WS_TABSTOP, 0,
-                                 pad + S(354), by, S(148), S(30), IDC_BTN_SAVE_SYS, st->font);
-        if (!st->elevated && btn_sys) {
-            SendMessageW(btn_sys, BCM_SETSHIELD, 0, TRUE);
+        if (st->uninstall_mode) {
+            add_child(hwnd, L"BUTTON",
+                      zh ? L"\u5168\u90e8\u5378\u8f7d\u5e76\u7ee7\u7eed\u5378\u8f7d\u8f6f\u4ef6"
+                         : L"Unmount All && Continue Uninstall",
+                      BS_DEFPUSHBUTTON | WS_TABSTOP, 0, pad, by, S(248), S(30), IDC_BTN_UNINST_UMNT_CONT, st->font);
+            add_child(hwnd, L"BUTTON",
+                      zh ? L"\u7ee7\u7eed\u5378\u8f7d" : L"Continue Uninstall",
+                      BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(258), by, S(156), S(30), IDC_BTN_UNINST_CONT, st->font);
+            add_child(hwnd, L"BUTTON",
+                      zh ? L"\u53d6\u6d88\u5378\u8f7d" : L"Cancel Uninstall",
+                      BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(424), by, S(156), S(30), IDC_BTN_UNINST_CANCEL, st->font);
+        } else {
+            add_child(hwnd, L"BUTTON", zh ? L"\u6062\u590d\u9ed8\u8ba4" : L"Reset",
+                      BS_PUSHBUTTON | WS_TABSTOP, 0, pad, by, S(84), S(30), IDC_BTN_RESET, st->font);
+            add_child(hwnd, L"BUTTON", zh ? L"\u6253\u5f00\u914d\u7f6e\u76ee\u5f55" : L"Config Folder",
+                      BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(92), by, S(106), S(30), IDC_BTN_OPEN_DIR, st->font);
+            add_child(hwnd, L"BUTTON", zh ? L"\u4fdd\u5b58\u7528\u6237\u914d\u7f6e" : L"Save User",
+                      BS_DEFPUSHBUTTON | WS_TABSTOP, 0, pad + S(234), by, S(112), S(30), IDC_BTN_SAVE_USER, st->font);
+            HWND btn_sys = add_child(hwnd, L"BUTTON",
+                                     zh ? L"\u5e94\u7528\u5230\u7cfb\u7edf\u914d\u7f6e" : L"Apply to System",
+                                     BS_PUSHBUTTON | WS_TABSTOP, 0,
+                                     pad + S(354), by, S(148), S(30), IDC_BTN_SAVE_SYS, st->font);
+            if (!st->elevated && btn_sys) {
+                SendMessageW(btn_sys, BCM_SETSHIELD, 0, TRUE);
+            }
+            add_child(hwnd, L"BUTTON", zh ? L"\u5173\u95ed" : L"Close",
+                      BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(510), by, S(70), S(30), IDC_BTN_CLOSE, st->font);
         }
-        add_child(hwnd, L"BUTTON", zh ? L"\u5173\u95ed" : L"Close",
-                  BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(510), by, S(70), S(30), IDC_BTN_CLOSE, st->font);
 
-        // Load configs, populate, and select Tab 0
+        // Load configs, populate, and select initial tab
         st->system_cfg = plyfs::config::load_effective_config(true).config;
         st->working_cfg = plyfs::config::load_effective_config(false).config;
         st->working_cfg.allow_unsigned_driver_dll = st->system_cfg.allow_unsigned_driver_dll;
         st->populate_controls_from_cfg(hwnd, st->working_cfg);
         st->refresh_driver_and_runtime_labels(hwnd);
         st->refresh_unmount_history(hwnd);
-        st->switch_tab(0);
+        st->refresh_active_mounts(hwnd);
+        const int start_tab = std::clamp(st->initial_tab, 0, 3);
+        TabCtrl_SetCurSel(htab, start_tab);
+        st->switch_tab(start_tab);
         return 0;
     }
     case WM_NOTIFY: {
@@ -1634,6 +1903,11 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (nm && nm->idFrom == IDC_TAB_MAIN && nm->code == TCN_SELCHANGE) {
             const int sel = TabCtrl_GetCurSel(nm->hwndFrom);
             st->switch_tab(sel);
+            if (sel == 3) st->refresh_active_mounts(hwnd);
+            return 0;
+        }
+        if (nm && nm->idFrom == IDC_LV_MOUNTS && nm->code == NM_DBLCLK) {
+            st->on_mount_open(hwnd);
             return 0;
         }
         break;
@@ -1713,8 +1987,38 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_SAVE_SYS:
             st->on_save_system(hwnd);
             return 0;
+        case IDC_BTN_MNT_REF:
+            st->refresh_active_mounts(hwnd);
+            return 0;
+        case IDC_BTN_MNT_OPEN:
+            st->on_mount_open(hwnd);
+            return 0;
+        case IDC_BTN_MNT_UMNT:
+            st->on_mount_unmount_selected(hwnd);
+            return 0;
+        case IDC_BTN_MNT_UMNT_ALL:
+            st->on_mount_unmount_all(hwnd, false);
+            return 0;
+        case IDC_BTN_MNT_QUICK:
+            st->on_mount_quick_mount(hwnd);
+            return 0;
+        case IDC_BTN_UNINST_UMNT_CONT:
+            if (st->on_mount_unmount_all(hwnd, true) || st->active_mounts.empty()) {
+                st->dialog_exit_code = 0;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case IDC_BTN_UNINST_CONT:
+            st->dialog_exit_code = 0;
+            DestroyWindow(hwnd);
+            return 0;
+        case IDC_BTN_UNINST_CANCEL:
+            st->dialog_exit_code = 2;
+            DestroyWindow(hwnd);
+            return 0;
         case IDC_BTN_CLOSE:
         case IDCANCEL:
+            if (st->uninstall_mode) st->dialog_exit_code = 2;
             DestroyWindow(hwnd);
             return 0;
         default:
@@ -1723,6 +2027,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_CLOSE:
+        if (st && st->uninstall_mode) st->dialog_exit_code = 2;
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -1968,18 +2273,27 @@ bool apply_system_config_from_temp_file(const std::wstring &temp_toml_path,
     return ok;
 }
 
-int run_settings_dialog(const std::wstring &product_dir, bool zh) {
+namespace {
+int run_settings_dialog_impl(const std::wstring &product_dir,
+                             bool zh,
+                             int initial_tab,
+                             bool uninstall_mode) {
     if (HWND con = GetConsoleWindow()) {
         ShowWindow(con, SW_HIDE);
     }
 
     HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES | ICC_TAB_CLASSES};
+    INITCOMMONCONTROLSEX icc{
+        sizeof(icc),
+        ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
 
     SettingsDialogState st{};
     st.product_dir = product_dir;
     st.zh = zh;
+    st.initial_tab = std::clamp(initial_tab, 0, 3);
+    st.uninstall_mode = uninstall_mode;
+    st.dialog_exit_code = uninstall_mode ? 2 : 0;
     st.elevated = is_process_elevated();
     HDC hdc = GetDC(nullptr);
     if (hdc) {
@@ -2008,16 +2322,21 @@ int run_settings_dialog(const std::wstring &product_dir, bool zh) {
     const int pos_x = std::max(0, (scr_w - win_w) / 2);
     const int pos_y = std::max(0, (scr_h - win_h) / 2);
 
+    const wchar_t *title = uninstall_mode
+        ? (zh ? L"PlyFS \u5378\u8f7d\u524d\u68c0\u67e5 \u2014 \u6d3b\u8dc3\u6302\u8f7d"
+              : L"PlyFS Uninstall Check - Active Mounts")
+        : (zh ? L"PlyFS \u8bbe\u7f6e" : L"PlyFS Settings");
+
     HWND hwnd = CreateWindowExW(
         WS_EX_CONTROLPARENT,
         kClassName,
-        zh ? L"PlyFS \u8bbe\u7f6e" : L"PlyFS Settings",
+        title,
         style,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, GetModuleHandleW(nullptr), &st);
     if (!hwnd) {
         if (SUCCEEDED(com_hr)) CoUninitialize();
-        return 1;
+        return uninstall_mode ? 0 : 1;
     }
 
     ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -2026,6 +2345,7 @@ int run_settings_dialog(const std::wstring &product_dir, bool zh) {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (st.uninstall_mode) st.dialog_exit_code = 2;
             DestroyWindow(hwnd);
             continue;
         }
@@ -2036,7 +2356,18 @@ int run_settings_dialog(const std::wstring &product_dir, bool zh) {
     }
 
     if (SUCCEEDED(com_hr)) CoUninitialize();
-    return 0;
+    return st.dialog_exit_code;
+}
+} // namespace
+
+int run_settings_dialog(const std::wstring &product_dir, bool zh, int initial_tab) {
+    return run_settings_dialog_impl(product_dir, zh, initial_tab, false);
+}
+
+int run_active_mounts_uninstall_dialog(const std::wstring &product_dir, bool zh) {
+    const auto active = load_active_mounts_live(product_dir);
+    if (active.empty()) return 0;
+    return run_settings_dialog_impl(product_dir, zh, 3, true);
 }
 
 } // namespace fastfs::shell

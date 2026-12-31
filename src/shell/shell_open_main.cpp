@@ -259,7 +259,22 @@ int wmain(int argc, wchar_t **argv) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
     if (argc == 2 && wcscmp(argv[1], L"--settings") == 0) {
         const std::wstring prod = fastfs::shell::module_directory(nullptr);
-        return fastfs::shell::run_settings_dialog(prod, ui_is_zh());
+        return fastfs::shell::run_settings_dialog(prod, ui_is_zh(), 0);
+    }
+    if (argc == 2 && wcscmp(argv[1], L"--mounts") == 0) {
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        return fastfs::shell::run_settings_dialog(prod, ui_is_zh(), 3);
+    }
+    if (argc == 2 && wcscmp(argv[1], L"--uninstall-check") == 0) {
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        return fastfs::shell::run_active_mounts_uninstall_dialog(prod, ui_is_zh());
+    }
+    if (argc >= 2 && argc <= 3 && wcscmp(argv[1], L"--quick-mount") == 0) {
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        const std::wstring default_dir = (argc == 3 && argv[2] && *argv[2])
+            ? fastfs::shell::canonicalize_local_path(argv[2])
+            : std::wstring{};
+        return fastfs::shell::run_quick_mount_dialog(prod, default_dir, ui_is_zh());
     }
     if (argc == 3 && wcscmp(argv[1], L"--apply-system-config") == 0 && argv[2] && *argv[2]) {
         std::string err;
@@ -357,7 +372,7 @@ int wmain(int argc, wchar_t **argv) {
                     return 0;
                 }
                 if (choice == MultiMountChoice::OpenSettings) {
-                    return fastfs::shell::run_settings_dialog(prod, zh);
+                    return fastfs::shell::run_settings_dialog(prod, zh, 3);
                 }
                 std::wstring output;
                 const DWORD rc = run_plyfs_cli_hidden(
