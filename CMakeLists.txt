@@ -8,8 +8,18 @@ if(PLYFS_BUILD_RUNTIME AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.runtime.
     return()
 endif()
 
+set(PLYFS_VERSION_OVERRIDE "" CACHE STRING
+    "Optional release version override (e.g. 0.7.1 or 0.7.1-rc1) injected by CI from Git tag")
+set(_plyfs_project_version "0.7.0")
+if(PLYFS_VERSION_OVERRIDE)
+    string(REGEX MATCH "^[0-9]+\.[0-9]+\.[0-9]+" _plyfs_ver_xyz "${PLYFS_VERSION_OVERRIDE}")
+    if(_plyfs_ver_xyz)
+        set(_plyfs_project_version "${_plyfs_ver_xyz}")
+    endif()
+endif()
+
 project(plyfs
-    VERSION 0.7.0
+    VERSION ${_plyfs_project_version}
     LANGUAGES C CXX
 )
 

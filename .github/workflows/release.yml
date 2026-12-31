@@ -25,10 +25,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: plyfs
+      - id: resolve-backends
+        name: Resolve plyfs-backends ref (tag fallback to main)
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && git ls-remote --exit-code --tags https://github.com/ply-labs/plyfs-backends.git "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ply-labs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
       - run: |
           set -euo pipefail
@@ -79,10 +88,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: plyfs
+      - id: resolve-backends
+        name: Resolve plyfs-backends ref (tag fallback to main)
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && git ls-remote --exit-code --tags https://github.com/ply-labs/plyfs-backends.git "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ply-labs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
       - run: |
           set -euo pipefail
@@ -119,10 +137,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: plyfs
+      - id: resolve-backends
+        name: Resolve plyfs-backends ref (tag fallback to main)
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && git ls-remote --exit-code --tags https://github.com/ply-labs/plyfs-backends.git "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ply-labs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
       - run: |
           set -euo pipefail
@@ -133,6 +160,7 @@ jobs:
           STAGE="$PWD/stage-macos/$PKG_NAME"
           mkdir -p "$STAGE/bin" "$PWD/dist"
           cmake -G "$GEN" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release \
+            -DPLYFS_VERSION_OVERRIDE="$VER" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DPLYFS_BUILD_SHARED=ON \
@@ -203,10 +231,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: plyfs
+      - id: resolve-backends
+        name: Resolve plyfs-backends ref (tag fallback to main)
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && git ls-remote --exit-code --tags https://github.com/ply-labs/plyfs-backends.git "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ply-labs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ steps.resolve-backends.outputs.ref }}
           path: plyfs-backends
       - uses: msys2/setup-msys2@v2
         with:
@@ -215,7 +252,9 @@ jobs:
       - shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          VER="${{ inputs.version || '0.7.0' }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
+          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only "-DPLYFS_VERSION_OVERRIDE=$VER" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -364,3 +403,20 @@ jobs:
             release-assets/*.json
             release-assets/*.json.sig
             assets/demo-qcow2-iso.qcow2
+      - name: Trigger plyfs-plugins-gpl Full-GPL + CCS release (when dispatch token is configured)
+        env:
+          DISPATCH_TOKEN: ${{ secrets.PLYFS_CROSS_REPO_DISPATCH_TOKEN || secrets.PLYFS_PAGES_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DISPATCH_TOKEN:-}" ]]; then
+            echo "Notice: PLYFS_CROSS_REPO_DISPATCH_TOKEN is not set; skipping automatic plyfs-plugins-gpl release dispatch."
+            exit 0
+          fi
+          VER="${GITHUB_REF_NAME#v}"
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/ply-labs/plyfs-plugins-gpl/actions/workflows/full-gpl-release.yml/dispatches" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"version\":\"${VER}\",\"plyfs_ref\":\"${GITHUB_REF_NAME}\",\"publish_release\":\"true\"}}"
+          echo "Dispatched ply-labs/plyfs-plugins-gpl full-gpl-release.yml for v${VER}."

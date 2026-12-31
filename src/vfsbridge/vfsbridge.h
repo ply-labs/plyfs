@@ -71,6 +71,7 @@ enum FrontendCapability : uint32_t {
     FRONTEND_CAP_ZERO_DISK_WRITE          = 1u << 6, // 零盘写入（不向宿主物理目录写占位符）
 };
 
+#define PLYFS_HAS_FRONTEND_DESCRIPTOR 1
 struct FrontendDescriptor {
     uint32_t capabilities = FRONTEND_CAP_NONE;
     int32_t  priority     = 0; // Auto 选择时的相对优先级（数值越大越优先）
