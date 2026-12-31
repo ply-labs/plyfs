@@ -3879,3 +3879,17 @@ target_link_libraries(test_update_manifest PRIVATE
     plyfs-update-core
     plyfs-runtime-config
 )
+
+# TrustBoundaryGuard Windows OverlayFs 5-entrypoint unit test
+add_executable(test_trust_boundary_guard_win
+    tests/test_trust_boundary_guard_win.cpp
+)
+target_include_directories(test_trust_boundary_guard_win PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_trust_boundary_guard_win PRIVATE
+    unionfs_shared
+    vfsbridge
+)
+unionfs_copy_runtime_dlls(test_trust_boundary_guard_win)
+add_test(NAME test_trust_boundary_guard_win COMMAND test_trust_boundary_guard_win)
