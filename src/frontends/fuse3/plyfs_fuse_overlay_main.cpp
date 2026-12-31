@@ -29,6 +29,7 @@
 #endif
 #include "lower_source.h"
 #include "overlay_store.h"
+#include "trust_guard_ctl.h"
 #include "plyidx02_index.h"
 #include "readonly_lower.h"
 #include "stacked_lower.h"
@@ -100,6 +101,8 @@ void print_usage(const char *prog) {
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
+        "[--trust-guard off|agent-strict|agent-no-ckpt|agent-allow-exec] "
+        "[--trust-guard-audit-stderr] [--trust-guard-deny <pat>] [--trust-guard-write-ask <pat>] "
         "[--ready-file <path>] [--control-sock <path>] "
         "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--ws-manifest <path>] [--ws-id <id>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
@@ -288,6 +291,8 @@ private:
             resp.fields["sidecar_saved"] = lower_->sidecar_saved() ? "1" : "0";
             resp.fields["recovered_temps"] =
                 std::to_string(store_->recovered_temp_files_cleaned());
+            resp.fields["trust_guard"] = store_->trust_boundary_guard_enabled() ? "1" : "0";
+            resp.fields["trust_guard_denied"] = std::to_string(store_->trust_guard_deny_count());
             const std::string hc = lower_->head_commit();
             if (!hc.empty()) resp.fields["head_commit"] = hc;
         } else if (req.cmd == "SNAP_CREATE") {
@@ -527,6 +532,8 @@ private:
             for (const auto &kv : dynamic_submounts_) {
                 resp.fields["sm." + std::to_string(idx++)] = kv.first + "=" + kv.second.first;
             }
+        } else if (plyfs_fuse::try_handle_trust_guard_control_cmd(store_, req, &resp)) {
+            // handled by TrustBoundaryGuard control plane
         } else {
             resp.ok = false;
             resp.error_code = "EINVAL";
@@ -636,6 +643,10 @@ struct OverlayMountArgs {
     std::string ws_id;
     std::string daemon_sock;
     bool exit_when_empty = false;
+    std::string trust_guard_preset = "off";
+    bool trust_guard_audit_stderr = false;
+    std::vector<std::string> trust_guard_extra_deny;
+    std::vector<std::string> trust_guard_extra_write_ask;
     bool debug = false;
 };
 
@@ -761,6 +772,22 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.ws_manifest_path = args[++i];
         } else if (arg == "--ws-id" && need_val()) {
             cfg.ws_id = args[++i];
+        } else if (arg == "--trust-guard" && need_val()) {
+            const std::string &v = args[++i];
+            bool en = false;
+            plyfs::security::GuardPolicyConfig tmp_cfg;
+            std::string preset_err;
+            if (!plyfs_fuse::parse_trust_guard_preset(v, &en, &tmp_cfg, &preset_err)) {
+                if (err_out) *err_out = preset_err;
+                return false;
+            }
+            cfg.trust_guard_preset = v;
+        } else if (arg == "--trust-guard-audit-stderr") {
+            cfg.trust_guard_audit_stderr = true;
+        } else if (arg == "--trust-guard-deny" && need_val()) {
+            cfg.trust_guard_extra_deny.emplace_back(args[++i]);
+        } else if (arg == "--trust-guard-write-ask" && need_val()) {
+            cfg.trust_guard_extra_write_ask.emplace_back(args[++i]);
         } else if (arg == "--debug") {
             cfg.debug = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -1076,6 +1103,24 @@ struct MountedOverlayInstance {
             if (err_out) *err_out = "open OverlayStore failed: " + store_err;
             store.reset();
             return false;
+        }
+        {
+            bool tg_enabled = false;
+            plyfs::security::GuardPolicyConfig tg_cfg;
+            std::string tg_err;
+            if (!plyfs_fuse::parse_trust_guard_preset(
+                    cfg.trust_guard_preset, &tg_enabled, &tg_cfg, &tg_err)) {
+                if (err_out) *err_out = tg_err;
+                store->close();
+                store.reset();
+                return false;
+            }
+            if (tg_enabled) {
+                tg_cfg.extra_deny_patterns = cfg.trust_guard_extra_deny;
+                tg_cfg.extra_write_ask_patterns = cfg.trust_guard_extra_write_ask;
+                store->set_trust_boundary_guard(tg_cfg);
+                store->set_trust_guard_audit_stderr(cfg.trust_guard_audit_stderr);
+            }
         }
         for (const auto &spec : cfg.scratch_specs) {
             const std::size_t eq = spec.find('=');
