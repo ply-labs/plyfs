@@ -236,6 +236,15 @@ if(PLYFS_BUILD_TESTS)
     )
     add_test(NAME test_plyfs_c11 COMMAND test_plyfs_c11)
 
+    add_executable(test_trust_boundary_guard
+        tests/test_trust_boundary_guard.cpp
+        src/runtime/security/trust_boundary_guard.cpp
+    )
+    target_include_directories(test_trust_boundary_guard PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    add_test(NAME test_trust_boundary_guard COMMAND test_trust_boundary_guard)
+
     if(PLYFS_BUILD_SHARED AND EXISTS "${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake")
         add_test(
             NAME test_plyfs_vfs_manifest_gen
