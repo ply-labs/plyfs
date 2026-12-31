@@ -351,6 +351,43 @@ void ShmAccelServer::invalidate_all() {
 
 bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::string &path1) {
     const uint32_t op = slot.op;
+    auto do_rollback = [&](const std::string &snap_name) -> int {
+        if (ws_cfg_.before_snapshot_or_rollback) {
+            ws_cfg_.before_snapshot_or_rollback();
+        }
+        std::vector<OverlayStore::UpperDirtyEntry> before_dirty;
+        if (invalidate_fn_) {
+            store_->list_upper_dirty(&before_dirty, 65536);
+        }
+        const int r = store_->rollback_snapshot(ws_cfg_.snapshots_dir, snap_name);
+        if (r != 0) {
+            return r;
+        }
+        invalidate_all();
+        if (invalidate_fn_) {
+            std::vector<OverlayStore::UpperDirtyEntry> after_dirty;
+            store_->list_upper_dirty(&after_dirty, 65536);
+            std::vector<std::string> inv_vec;
+            inv_vec.reserve(1 + before_dirty.size() + after_dirty.size());
+            inv_vec.push_back("/");
+            auto append_dirty = [&](const std::vector<OverlayStore::UpperDirtyEntry> &entries) {
+                for (const auto &e : entries) {
+                    if (e.path.empty()) continue;
+                    std::string p = (e.path[0] == '/') ? e.path : ("/" + e.path);
+                    inv_vec.push_back(p);
+                    if (e.kind == 'W' && p.size() > 3 &&
+                        p.compare(p.size() - 3, 3, ".wh") == 0) {
+                        inv_vec.push_back(p.substr(0, p.size() - 3));
+                    }
+                }
+            };
+            append_dirty(before_dirty);
+            append_dirty(after_dirty);
+            invalidate_fn_(inv_vec);
+        }
+        return 0;
+    };
+
     if (op == plyfs_shm::kL2OpWsFork) {
         if (ws_cfg_.snapshots_dir.empty()) {
             slot.err = ENOSYS;
@@ -360,6 +397,9 @@ bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::strin
         if (!is_safe_snapshot_name(name)) {
             slot.err = EINVAL;
             return true;
+        }
+        if (ws_cfg_.before_snapshot_or_rollback) {
+            ws_cfg_.before_snapshot_or_rollback();
         }
         const int r = store_->create_snapshot(ws_cfg_.snapshots_dir, name);
         if (r != 0) {
@@ -379,6 +419,9 @@ bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::strin
             slot.err = EINVAL;
             return true;
         }
+        if (ws_cfg_.before_snapshot_or_rollback) {
+            ws_cfg_.before_snapshot_or_rollback();
+        }
         const int r = store_->create_snapshot(ws_cfg_.snapshots_dir, path1);
         if (r != 0) {
             slot.err = -r;
@@ -397,11 +440,10 @@ bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::strin
             slot.err = EINVAL;
             return true;
         }
-        const int r = store_->rollback_snapshot(ws_cfg_.snapshots_dir, path1);
+        const int r = do_rollback(path1);
         if (r != 0) {
             slot.err = -r;
         } else {
-            invalidate_all();
             slot.st_size = static_cast<int64_t>(hdr_->epoch.load(std::memory_order_acquire));
         }
         return true;
@@ -488,11 +530,10 @@ bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::strin
             const int r = store_->delete_snapshot(ws_cfg_.snapshots_dir, path1);
             if (r != 0) slot.err = -r;
         } else {
-            const int r = store_->rollback_snapshot(ws_cfg_.snapshots_dir, "__ws_base__");
+            const int r = do_rollback("__ws_base__");
             if (r != 0) {
                 slot.err = -r;
             } else {
-                invalidate_all();
                 slot.st_size = static_cast<int64_t>(hdr_->epoch.load(std::memory_order_acquire));
             }
         }
