@@ -12,6 +12,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef PLYFS_CAS_API
+#  ifdef _WIN32
+#    ifdef PLYFS_CAS_BUILD_SHARED
+#      define PLYFS_CAS_API __declspec(dllexport)
+#    else
+#      define PLYFS_CAS_API
+#    endif
+#  else
+#    define PLYFS_CAS_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,22 +47,22 @@ typedef int (*plyidx02_readdir_cb)(const char *name,
  * Verifies header magic, version, layout bounds, and full CRC32 before returning.
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyidx02_open(const char *index_or_dir, plyidx02_handle_t **out_handle);
+PLYFS_CAS_API int plyidx02_open(const char *index_or_dir, plyidx02_handle_t **out_handle);
 
 /** Close and free a PLYIDX02 handle. Safe to call with NULL. */
-void plyidx02_close(plyidx02_handle_t *handle);
+PLYFS_CAS_API void plyidx02_close(plyidx02_handle_t *handle);
 
 /** Return total indexed entry count (0 if handle is NULL). */
-uint32_t plyidx02_entry_count(const plyidx02_handle_t *handle);
+PLYFS_CAS_API uint32_t plyidx02_entry_count(const plyidx02_handle_t *handle);
 
 /** Return monotonic generation number of the opened index (0 if handle is NULL). */
-uint64_t plyidx02_generation(const plyidx02_handle_t *handle);
+PLYFS_CAS_API uint64_t plyidx02_generation(const plyidx02_handle_t *handle);
 
 /**
  * Stat a relative POSIX path (e.g. "node_modules/chalk/index.js") in O(log N).
  * @return 0 if found, -2 (ENOENT) if not found, -22 (EINVAL) on invalid args.
  */
-int plyidx02_stat(const plyidx02_handle_t *handle,
+PLYFS_CAS_API int plyidx02_stat(const plyidx02_handle_t *handle,
                   const char *rel_path,
                   plyidx02_stat_t *out_stat);
 
@@ -59,7 +71,7 @@ int plyidx02_stat(const plyidx02_handle_t *handle,
  * Stops early if `cb` returns a non-zero value.
  * @return number of yielded entries (>= 0), or negative error code.
  */
-int plyidx02_readdir(const plyidx02_handle_t *handle,
+PLYFS_CAS_API int plyidx02_readdir(const plyidx02_handle_t *handle,
                      const char *dir_rel_path,
                      plyidx02_readdir_cb cb,
                      void *user_ctx);
@@ -68,7 +80,7 @@ int plyidx02_readdir(const plyidx02_handle_t *handle,
  * Look up the content digest hex string for a regular file entry.
  * @return 0 on success, -2 if not found or has no digest, -34 if buffer too small.
  */
-int plyidx02_lookup_blob(const plyidx02_handle_t *handle,
+PLYFS_CAS_API int plyidx02_lookup_blob(const plyidx02_handle_t *handle,
                          const char *rel_path,
                          char *out_hex,
                          size_t out_cap);

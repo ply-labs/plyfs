@@ -16,6 +16,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef PLYFS_CAS_API
+#  ifdef _WIN32
+#    ifdef PLYFS_CAS_BUILD_SHARED
+#      define PLYFS_CAS_API __declspec(dllexport)
+#    else
+#      define PLYFS_CAS_API
+#    endif
+#  else
+#    define PLYFS_CAS_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -65,7 +77,7 @@ typedef struct plyfs_slab_stats {
  *
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_snapshot_create_from_bytes(const char *store_root,
+PLYFS_CAS_API int plyfs_snapshot_create_from_bytes(const char *store_root,
                                      const uint8_t *data,
                                      size_t len,
                                      uint8_t out_root_cid[32]);
@@ -76,7 +88,7 @@ int plyfs_snapshot_create_from_bytes(const char *store_root,
  *
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_snapshot_create_from_cids(const char *store_root,
+PLYFS_CAS_API int plyfs_snapshot_create_from_cids(const char *store_root,
                                     const uint8_t (*chunk_cids)[32],
                                     uint64_t chunk_count,
                                     uint64_t logical_bytes,
@@ -90,7 +102,7 @@ int plyfs_snapshot_create_from_cids(const char *store_root,
  *
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_snapshot_open_aligned_64k(const char *store_root,
+PLYFS_CAS_API int plyfs_snapshot_open_aligned_64k(const char *store_root,
                                     const uint8_t root_cid[32],
                                     plyfs_slab_view_t **out_view);
 
@@ -101,26 +113,26 @@ int plyfs_snapshot_open_aligned_64k(const char *store_root,
  *
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_snapshot_open_merkle_index(const char *store_root,
+PLYFS_CAS_API int plyfs_snapshot_open_merkle_index(const char *store_root,
                                      const uint8_t root_cid[32],
                                      plyfs_slab_view_t **out_view);
 
 /** Close and free a slab snapshot view. Safe to call with NULL. */
-void plyfs_snapshot_close(plyfs_slab_view_t *view);
+PLYFS_CAS_API void plyfs_snapshot_close(plyfs_slab_view_t *view);
 
 /** Return 64 KiB-aligned read-only slab buffer, or NULL for index-only/empty views. */
-const uint8_t *plyfs_slab_data(const plyfs_slab_view_t *view);
+PLYFS_CAS_API const uint8_t *plyfs_slab_data(const plyfs_slab_view_t *view);
 
 /** Query snapshot statistics and root CID. */
-int plyfs_slab_get_stats(const plyfs_slab_view_t *view, plyfs_slab_stats_t *out_stats);
+PLYFS_CAS_API int plyfs_slab_get_stats(const plyfs_slab_view_t *view, plyfs_slab_stats_t *out_stats);
 
 /** Retrieve the 32-byte SHA-256 CID of `chunk_index` in O(1). */
-int plyfs_slab_get_chunk_cid(const plyfs_slab_view_t *view,
+PLYFS_CAS_API int plyfs_slab_get_chunk_cid(const plyfs_slab_view_t *view,
                              uint64_t chunk_index,
                              uint8_t out_cid[32]);
 
 /** Generate a deterministic O(log N) Merkle inclusion proof for `chunk_index`. */
-int plyfs_slab_generate_proof(const plyfs_slab_view_t *view,
+PLYFS_CAS_API int plyfs_slab_generate_proof(const plyfs_slab_view_t *view,
                               uint64_t chunk_index,
                               plyfs_merkle_proof_t *out_proof);
 
@@ -128,7 +140,7 @@ int plyfs_slab_generate_proof(const plyfs_slab_view_t *view,
  * Verify a Merkle inclusion proof for `(chunk_index, chunk_cid)` against `root_cid`.
  * @return 0 if valid, -74 (-EBADMSG) if invalid, -22 (-EINVAL) on bad arguments.
  */
-int plyfs_slab_verify_proof(const uint8_t root_cid[32],
+PLYFS_CAS_API int plyfs_slab_verify_proof(const uint8_t root_cid[32],
                             uint64_t chunk_index,
                             const uint8_t chunk_cid[32],
                             const plyfs_merkle_proof_t *proof);
@@ -146,7 +158,7 @@ int plyfs_slab_verify_proof(const uint8_t root_cid[32],
  * @return 0 on successful verification (check `out_mask->conflict_count`),
  *         negative errno-like code on invalid arguments or insufficient mask capacity.
  */
-int plyfs_verify_readset_merkle(const uint8_t base_root[32],
+PLYFS_CAS_API int plyfs_verify_readset_merkle(const uint8_t base_root[32],
                                 const plyfs_readset_entry_t *entries,
                                 size_t entry_count,
                                 const plyfs_slab_view_t *current_view,
