@@ -1,6 +1,18 @@
 name: plyfs-ci
 on: [push, pull_request]
 jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zero-leak hygiene scan
+        run: |
+          if git grep -niE 'plyfs-elf-runner|plyx-pro-gpu|plyx-pro-commercial|\.plaza/|JIANG-HOME|/home/spark|D:\\TOOLS' -- ':!.github/workflows/*'; then
+            echo "ERROR: Private reference or host path detected!"
+            exit 1
+          fi
+          echo "LEAK_SCAN_ZERO_HITS"
+
   posix:
     strategy:
       fail-fast: false
