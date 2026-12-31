@@ -24,6 +24,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -192,8 +194,30 @@ int main(int argc, char **argv) {
     const fs::path shm_path = tmp / "plyfs.shm";
     const fs::path manifest_path = tmp / "mount" / ".plyfs-ws.bin";
 
-    plyfs_fuse::ShmAccelServer server(&store, shm_path.string());
+    std::mutex inv_mu;
+    std::vector<std::string> invalidated_paths;
+    std::atomic<int> before_hook_calls{0};
+    auto inv_fn = [&](const std::vector<std::string> &paths) {
+        std::lock_guard<std::mutex> lk(inv_mu);
+        invalidated_paths.insert(invalidated_paths.end(), paths.begin(), paths.end());
+    };
+    auto has_invalidated = [&](const std::string &needle) -> bool {
+        std::lock_guard<std::mutex> lk(inv_mu);
+        for (const auto &p : invalidated_paths) {
+            if (p == needle) return true;
+        }
+        return false;
+    };
+    auto clear_invalidated = [&]() {
+        std::lock_guard<std::mutex> lk(inv_mu);
+        invalidated_paths.clear();
+    };
+
+    plyfs_fuse::ShmAccelServer server(&store, shm_path.string(), inv_fn);
     plyfs_fuse::ShmAccelServer::WorkspaceConfig ws_cfg;
+    ws_cfg.before_snapshot_or_rollback = [&]() {
+        before_hook_calls.fetch_add(1, std::memory_order_relaxed);
+    };
     ws_cfg.snapshots_dir = (tmp / "snapshots").string();
     ws_cfg.manifest_path = manifest_path.string();
     ws_cfg.manifest.workspace_id = "sbx-live-e2e";
@@ -286,14 +310,26 @@ int main(int argc, char **argv) {
     CHECK(client.call_l2(plyfs_shm::kL2OpWsApply, "", nullptr, 0) == EOPNOTSUPP);
 
     // 6. WS_ROLLBACK to "cp1" -> added.txt gone, remove.txt restored, only edit.txt dirty
+    //    Also verify FUSE cache invalidation callback & pre-rollback flush hook fire.
+    CHECK(before_hook_calls.load() == 2); // WS_FORK + WS_CHECKPOINT
+    clear_invalidated();
     CHECK(client.call_l2(plyfs_shm::kL2OpWsRollback, "cp1", nullptr, 0) == 0);
+    CHECK(before_hook_calls.load() == 3);
+    CHECK(has_invalidated("/"));
+    CHECK(has_invalidated("/added.txt"));
+    CHECK(has_invalidated("/remove.txt"));
+    CHECK(has_invalidated("/edit.txt"));
     pwsd.clear();
     CHECK(client.call_l2(plyfs_shm::kL2OpWsDiff, "", nullptr, 0, &pwsd, &delta_count) == 0);
     CHECK(delta_count == 1);
 
     // 7. WS_DISCARD deletes snapshot "cp1" and empty path rolls back to __ws_base__
     CHECK(client.call_l2(plyfs_shm::kL2OpWsDiscard, "cp1", nullptr, 0) == 0);
+    clear_invalidated();
     CHECK(client.call_l2(plyfs_shm::kL2OpWsDiscard, "", nullptr, 0) == 0);
+    CHECK(before_hook_calls.load() == 4);
+    CHECK(has_invalidated("/"));
+    CHECK(has_invalidated("/edit.txt"));
     CHECK(client.call_l2(plyfs_shm::kL2OpWsDiff, "", nullptr, 0, &pwsd, &delta_count) == 0);
     CHECK(delta_count == 0);
 

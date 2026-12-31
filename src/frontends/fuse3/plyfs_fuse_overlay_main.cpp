@@ -1206,6 +1206,12 @@ struct MountedOverlayInstance {
                         ws_cfg.manifest.scratch_dirs.push_back(std::move(norm));
                     }
                 }
+                if (ll_fuse) {
+                    auto *ll_ptr = ll_fuse.get();
+                    ws_cfg.before_snapshot_or_rollback = [ll_ptr]() {
+                        ll_ptr->flush_and_release_all_handles();
+                    };
+                }
                 shm_server->set_workspace_config(std::move(ws_cfg));
             }
             std::string shm_err;

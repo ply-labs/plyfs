@@ -29,6 +29,9 @@ public:
         std::string snapshots_dir;
         std::string manifest_path;
         plyfs_ws::WorkspaceShmManifestData manifest;
+        /// Optional hook invoked before snapshot creation or rollback (e.g.
+        /// flushing/releasing open FUSE handles before mutating the upper layer).
+        std::function<void()> before_snapshot_or_rollback;
     };
 
     ShmAccelServer(OverlayStore *store, std::string shm_path, InvalidateFn invalidate_fn = {});
