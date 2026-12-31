@@ -288,3 +288,74 @@ if(PLYFS_BUILD_BROKER)
         endif()
     endif()
 endif()
+
+option(PLYFS_BUILD_VSTREAM "Build VirtualStream recompression & virtual synthesis library" ON)
+option(PLYFS_ENABLE_PREFLATE "Enable optional L2 preflate C-ABI codec bridge" OFF)
+option(PLYFS_BUILD_VSTREAM_FUSE3_TEST "Build optional Linux FUSE3 live-mount E2E harness (links LGPL-2.1 libfuse3)" OFF)
+set(PLYFS_PREFLATE_LIB "" CACHE FILEPATH "Optional path to preflate C-ABI library when PLYFS_ENABLE_PREFLATE=ON")
+
+if(PLYFS_BUILD_VSTREAM)
+    find_package(ZLIB QUIET)
+    find_package(BZip2 QUIET)
+
+    add_library(plyfs-vstream STATIC
+        "${UNIONFS_ROOT}/src/vstream/vstream_recipe.cpp"
+        "${UNIONFS_ROOT}/src/vstream/vstream_view.cpp"
+        "${UNIONFS_ROOT}/src/vstream/zip_scanner.cpp"
+        "${UNIONFS_ROOT}/src/vstream/stream_scanners.cpp"
+        "${UNIONFS_ROOT}/src/vstream/vstream_backend.cpp"
+    )
+    target_include_directories(plyfs-vstream PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vstream>
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vfsbridge>
+    )
+    if(ZLIB_FOUND)
+        target_link_libraries(plyfs-vstream PUBLIC ZLIB::ZLIB)
+        target_compile_definitions(plyfs-vstream PUBLIC PLYFS_VSTREAM_HAS_ZLIB=1)
+    endif()
+    if(BZIP2_FOUND)
+        target_link_libraries(plyfs-vstream PUBLIC BZip2::BZip2)
+        target_compile_definitions(plyfs-vstream PUBLIC PLYFS_VSTREAM_HAS_BZIP2=1)
+    elseif(UNIX)
+        target_link_libraries(plyfs-vstream PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    if(PLYFS_ENABLE_PREFLATE AND PLYFS_PREFLATE_LIB)
+        target_link_libraries(plyfs-vstream PUBLIC "${PLYFS_PREFLATE_LIB}")
+        target_compile_definitions(plyfs-vstream PUBLIC PLYFS_VSTREAM_HAS_PREFLATE=1)
+    endif()
+    if(MSVC)
+        target_compile_options(plyfs-vstream PRIVATE /W4 /WX)
+    else()
+        target_compile_options(plyfs-vstream PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_library(plyfs::vstream ALIAS plyfs-vstream)
+
+    if(PLYFS_BUILD_TESTS)
+        add_executable(test_plyfs_vstream
+            "${UNIONFS_ROOT}/tests/test_plyfs_vstream.cpp"
+        )
+        target_link_libraries(test_plyfs_vstream PRIVATE plyfs::vstream)
+        if(MSVC)
+            target_compile_options(test_plyfs_vstream PRIVATE /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_vstream PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME test_plyfs_vstream COMMAND test_plyfs_vstream)
+
+        if(PLYFS_BUILD_VSTREAM_FUSE3_TEST AND UNIX AND NOT APPLE)
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(FUSE3 QUIET fuse3)
+            endif()
+            if(FUSE3_FOUND)
+                add_executable(test_plyfs_vstream_fuse3
+                    "${UNIONFS_ROOT}/tests/test_plyfs_vstream_fuse3.cpp"
+                )
+                target_include_directories(test_plyfs_vstream_fuse3 PRIVATE ${FUSE3_INCLUDE_DIRS})
+                target_link_libraries(test_plyfs_vstream_fuse3 PRIVATE plyfs::vstream ${FUSE3_LIBRARIES})
+                target_compile_options(test_plyfs_vstream_fuse3 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            endif()
+        endif()
+    endif()
+endif()
