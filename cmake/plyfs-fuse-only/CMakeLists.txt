@@ -343,6 +343,13 @@ if(PLYFS_FUSE_BUILD_TESTS)
     target_link_libraries(test_plyfs_fuse_overlay PRIVATE plyfs_fuse_overlay_core)
     add_test(NAME test_plyfs_fuse_overlay COMMAND test_plyfs_fuse_overlay)
 
+    add_executable(test_plyfs_shm_ws_v1
+        "${UNIONFS_ROOT}/tests/test_plyfs_shm_ws_v1.cpp"
+    )
+    target_compile_options(test_plyfs_shm_ws_v1 PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_plyfs_shm_ws_v1 PRIVATE plyfs_fuse_overlay_core)
+    add_test(NAME test_plyfs_shm_ws_v1 COMMAND test_plyfs_shm_ws_v1)
+
     add_test(NAME test_plyfs_shm_accel
         COMMAND bash "${UNIONFS_ROOT}/tests/test_plyfs_shm_accel.sh"
             $<TARGET_FILE:plyfs-fuse-overlay>

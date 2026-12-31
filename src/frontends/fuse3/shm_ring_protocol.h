@@ -46,7 +46,7 @@ namespace plyfs_shm {
 #define PLYFS_SHM_L2_STATE_SUBMITTED  2u
 #define PLYFS_SHM_L2_STATE_DONE       3u
 
-/* L2Slot::op */
+/* L2Slot::op (file ops 1..=7) */
 #define PLYFS_SHM_L2_OP_STAT          1u
 #define PLYFS_SHM_L2_OP_READ_FILE     2u
 #define PLYFS_SHM_L2_OP_WRITE_FILE    3u
@@ -54,6 +54,14 @@ namespace plyfs_shm {
 #define PLYFS_SHM_L2_OP_RENAME        5u
 #define PLYFS_SHM_L2_OP_MKDIR         6u
 #define PLYFS_SHM_L2_OP_RMDIR         7u
+
+/* L2Slot::op (PLYSHM_WS_V1 workspace ops 0x10..=0x15, matching plyrun-abi-fs) */
+#define PLYFS_SHM_L2_OP_WS_FORK       0x10u
+#define PLYFS_SHM_L2_OP_WS_CHECKPOINT 0x11u
+#define PLYFS_SHM_L2_OP_WS_ROLLBACK   0x12u
+#define PLYFS_SHM_L2_OP_WS_DIFF       0x13u
+#define PLYFS_SHM_L2_OP_WS_APPLY      0x14u
+#define PLYFS_SHM_L2_OP_WS_DISCARD    0x15u
 
 static inline uint64_t plyfs_shm_fnv1a64(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -151,13 +159,20 @@ static constexpr uint32_t kL2StateClaimed   = PLYFS_SHM_L2_STATE_CLAIMED;
 static constexpr uint32_t kL2StateSubmitted = PLYFS_SHM_L2_STATE_SUBMITTED;
 static constexpr uint32_t kL2StateDone      = PLYFS_SHM_L2_STATE_DONE;
 
-static constexpr uint32_t kL2OpStat      = PLYFS_SHM_L2_OP_STAT;
-static constexpr uint32_t kL2OpReadFile  = PLYFS_SHM_L2_OP_READ_FILE;
-static constexpr uint32_t kL2OpWriteFile = PLYFS_SHM_L2_OP_WRITE_FILE;
-static constexpr uint32_t kL2OpUnlink    = PLYFS_SHM_L2_OP_UNLINK;
-static constexpr uint32_t kL2OpRename    = PLYFS_SHM_L2_OP_RENAME;
-static constexpr uint32_t kL2OpMkdir     = PLYFS_SHM_L2_OP_MKDIR;
-static constexpr uint32_t kL2OpRmdir     = PLYFS_SHM_L2_OP_RMDIR;
+static constexpr uint32_t kL2OpStat         = PLYFS_SHM_L2_OP_STAT;
+static constexpr uint32_t kL2OpReadFile     = PLYFS_SHM_L2_OP_READ_FILE;
+static constexpr uint32_t kL2OpWriteFile    = PLYFS_SHM_L2_OP_WRITE_FILE;
+static constexpr uint32_t kL2OpUnlink       = PLYFS_SHM_L2_OP_UNLINK;
+static constexpr uint32_t kL2OpRename       = PLYFS_SHM_L2_OP_RENAME;
+static constexpr uint32_t kL2OpMkdir        = PLYFS_SHM_L2_OP_MKDIR;
+static constexpr uint32_t kL2OpRmdir        = PLYFS_SHM_L2_OP_RMDIR;
+
+static constexpr uint32_t kL2OpWsFork       = PLYFS_SHM_L2_OP_WS_FORK;
+static constexpr uint32_t kL2OpWsCheckpoint = PLYFS_SHM_L2_OP_WS_CHECKPOINT;
+static constexpr uint32_t kL2OpWsRollback   = PLYFS_SHM_L2_OP_WS_ROLLBACK;
+static constexpr uint32_t kL2OpWsDiff       = PLYFS_SHM_L2_OP_WS_DIFF;
+static constexpr uint32_t kL2OpWsApply      = PLYFS_SHM_L2_OP_WS_APPLY;
+static constexpr uint32_t kL2OpWsDiscard    = PLYFS_SHM_L2_OP_WS_DISCARD;
 
 using ShmHeader = PlyfsShmHeader;
 using L1Slot = PlyfsL1Slot;
