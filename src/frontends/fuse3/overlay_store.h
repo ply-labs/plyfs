@@ -14,7 +14,7 @@
 #pragma once
 
 #include "lower_source.h"
-#include "runtime/security/trust_boundary_guard.h"
+#include "trust_boundary_guard.h"
 #ifdef PLYFS_HAVE_SLAB_BACKEND
 #include "unionfs/slab_backend.h"
 #endif

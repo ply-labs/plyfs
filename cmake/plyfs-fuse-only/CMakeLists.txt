@@ -248,8 +248,11 @@ add_library(plyfs_trust_guard STATIC
     "${UNIONFS_ROOT}/src/runtime/security/trust_boundary_guard.cpp"
 )
 set_target_properties(plyfs_trust_guard PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(plyfs_trust_guard PUBLIC
-    $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+target_include_directories(plyfs_trust_guard
+    PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/runtime/security>
+    PRIVATE
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
 )
 target_compile_options(plyfs_trust_guard PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
