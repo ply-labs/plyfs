@@ -637,7 +637,7 @@ int run_quick_mount_dialog(const std::wstring &product_dir,
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = QuickMountWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);

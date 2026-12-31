@@ -1344,32 +1344,41 @@ struct SettingsDialogState final {
         active_mounts = load_active_mounts_live(product_dir);
         HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
         if (lv) {
-            ListView_DeleteAllItems(lv);
+            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+            auto set_sub = [lv](int row, int col, std::wstring &val) {
+                LVITEMW sub{};
+                sub.iSubItem = col;
+                sub.pszText = val.data();
+                SendMessageW(lv, LVM_SETITEMTEXTW, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&sub));
+            };
             for (size_t i = 0; i < active_mounts.size(); ++i) {
                 const auto &e = active_mounts[i];
                 std::wstring mp = utf8_to_wide(e.mount_point);
                 std::wstring src = utf8_to_wide(plyfs::ux::redact_source_credentials_utf8(e.source));
                 std::wstring kind;
-                if (e.persistent) {
+                if (e.lifetime == "persistent") {
                     kind = zh ? L"\u56fa\u5b9a" : L"Pinned";
                 } else if (plyfs::ux::is_remote_url_utf8(e.source)) {
                     kind = zh ? L"\u8fdc\u7a0b" : L"Remote";
                 } else {
                     kind = zh ? L"\u4e34\u65f6" : L"Temp";
                 }
-                std::wstring short_id = utf8_to_wide(e.id.size() > 8 ? e.id.substr(0, 8) : e.id);
+                std::wstring short_id = utf8_to_wide(e.mount_id.size() > 8 ? e.mount_id.substr(0, 8) : e.mount_id);
 
                 LVITEMW item{};
                 item.mask = LVIF_TEXT;
                 item.iItem = static_cast<int>(i);
                 item.pszText = mp.data();
-                ListView_InsertItem(lv, &item);
-                ListView_SetItemText(lv, static_cast<int>(i), 1, src.data());
-                ListView_SetItemText(lv, static_cast<int>(i), 2, kind.data());
-                ListView_SetItemText(lv, static_cast<int>(i), 3, short_id.data());
+                SendMessageW(lv, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+                set_sub(static_cast<int>(i), 1, src);
+                set_sub(static_cast<int>(i), 2, kind);
+                set_sub(static_cast<int>(i), 3, short_id);
             }
             if (!active_mounts.empty()) {
-                ListView_SetItemState(lv, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                LVITEMW sel{};
+                sel.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+                sel.state = LVIS_SELECTED | LVIS_FOCUSED;
+                SendMessageW(lv, LVM_SETITEMSTATE, 0, reinterpret_cast<LPARAM>(&sel));
             }
         }
         const BOOL has_any = active_mounts.empty() ? FALSE : TRUE;
@@ -1395,7 +1404,7 @@ struct SettingsDialogState final {
     const plyfs::ux::ActiveMountEntry *selected_active_mount(HWND hwnd) const {
         HWND lv = ctrl(hwnd, IDC_LV_MOUNTS);
         if (!lv) return nullptr;
-        const int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
+        const int sel = static_cast<int>(SendMessageW(lv, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), MAKELPARAM(LVNI_SELECTED, 0)));
         if (sel < 0 || static_cast<size_t>(sel) >= active_mounts.size()) return nullptr;
         return &active_mounts[static_cast<size_t>(sel)];
     }
@@ -1818,14 +1827,14 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     WS_EX_CLIENTEDGE,
                                     px, y, gw, list_h, IDC_LV_MOUNTS, st->font);
             if (lv) {
-                ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+                SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
                 auto add_col = [&](int idx, const wchar_t *title, int width) {
                     LVCOLUMNW col{};
                     col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
                     col.pszText = const_cast<LPWSTR>(title);
                     col.cx = width;
                     col.iSubItem = idx;
-                    ListView_InsertColumn(lv, idx, &col);
+                    SendMessageW(lv, LVM_INSERTCOLUMNW, static_cast<WPARAM>(idx), reinterpret_cast<LPARAM>(&col));
                 };
                 add_col(0, zh ? L"\u6302\u8f7d\u70b9" : L"Mount Point", S(186));
                 add_col(1, zh ? L"\u6765\u6e90" : L"Source", S(220));
