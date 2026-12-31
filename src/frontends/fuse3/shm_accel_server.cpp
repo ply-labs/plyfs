@@ -1,7 +1,7 @@
 /**
  * @file shm_accel_server.cpp
  *
- * Tier 3 SHM-L1/L2 Shared-Memory Acceleration Server.
+ * Tier 3 SHM-L1/L2 Shared-Memory Acceleration Server + Tier 0 PLYSHM_WS_V1 handler.
  */
 
 #include "shm_accel_server.h"
@@ -43,6 +43,18 @@ inline void fill_slot_stat(plyfs_shm::L2Slot &slot, const struct stat &st) noexc
     slot.st_nlink = static_cast<uint32_t>(st.st_nlink);
     slot.st_uid = st.st_uid;
     slot.st_gid = st.st_gid;
+}
+
+inline bool is_safe_snapshot_name(const std::string &name) noexcept {
+    if (name.empty() || name.size() > 128 || name == "." || name == "..") {
+        return false;
+    }
+    for (char c : name) {
+        if (c == '/' || c == '\\' || c == '\0') {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -122,6 +134,24 @@ bool ShmAccelServer::start(std::string *err_out) {
     running_.store(true, std::memory_order_release);
     hdr_->ready.store(1, std::memory_order_release);
 
+    if (!ws_cfg_.manifest_path.empty()) {
+        ws_cfg_.manifest.version = plyfs_ws::kWsManifestVersion;
+        ws_cfg_.manifest.shm_ring_path = shm_path_;
+        ws_cfg_.manifest.generation = hdr_->epoch.load(std::memory_order_relaxed);
+        if (store_->is_slab_upper()) {
+            ws_cfg_.manifest.flags |= plyfs_ws::kWsFlagSlabJournalDiff;
+        }
+        if (!ws_cfg_.manifest.scratch_dirs.empty()) {
+            ws_cfg_.manifest.flags |= plyfs_ws::kWsFlagScratchExcluded;
+        }
+        if (!plyfs_ws::write_workspace_shm_manifest_atomic(
+                ws_cfg_.manifest_path, ws_cfg_.manifest, err_out)) {
+            stop();
+            return false;
+        }
+        manifest_written_ = true;
+    }
+
     worker_ = std::thread([this]() { worker_loop(); });
     return true;
 }
@@ -140,6 +170,10 @@ void ShmAccelServer::stop() {
     }
     if (worker_.joinable()) {
         worker_.join();
+    }
+    if (manifest_written_ && !ws_cfg_.manifest_path.empty()) {
+        ::unlink(ws_cfg_.manifest_path.c_str());
+        manifest_written_ = false;
     }
     if (base_) {
         ::munmap(base_, static_cast<size_t>(total_size_));
@@ -315,6 +349,158 @@ void ShmAccelServer::invalidate_all() {
     l1_reset_locked();
 }
 
+bool ShmAccelServer::handle_ws_l2_slot(plyfs_shm::L2Slot &slot, const std::string &path1) {
+    const uint32_t op = slot.op;
+    if (op == plyfs_shm::kL2OpWsFork) {
+        if (ws_cfg_.snapshots_dir.empty()) {
+            slot.err = ENOSYS;
+            return true;
+        }
+        const std::string name = path1.empty() ? std::string("__ws_base__") : path1;
+        if (!is_safe_snapshot_name(name)) {
+            slot.err = EINVAL;
+            return true;
+        }
+        const int r = store_->create_snapshot(ws_cfg_.snapshots_dir, name);
+        if (r != 0) {
+            slot.err = -r;
+        } else {
+            const uint64_t ep = hdr_->epoch.fetch_add(1, std::memory_order_release) + 1;
+            slot.st_size = static_cast<int64_t>(ep);
+        }
+        return true;
+    }
+    if (op == plyfs_shm::kL2OpWsCheckpoint) {
+        if (ws_cfg_.snapshots_dir.empty()) {
+            slot.err = ENOSYS;
+            return true;
+        }
+        if (!is_safe_snapshot_name(path1)) {
+            slot.err = EINVAL;
+            return true;
+        }
+        const int r = store_->create_snapshot(ws_cfg_.snapshots_dir, path1);
+        if (r != 0) {
+            slot.err = -r;
+        } else {
+            const uint64_t ep = hdr_->epoch.fetch_add(1, std::memory_order_release) + 1;
+            slot.st_size = static_cast<int64_t>(ep);
+        }
+        return true;
+    }
+    if (op == plyfs_shm::kL2OpWsRollback) {
+        if (ws_cfg_.snapshots_dir.empty()) {
+            slot.err = ENOSYS;
+            return true;
+        }
+        if (!is_safe_snapshot_name(path1)) {
+            slot.err = EINVAL;
+            return true;
+        }
+        const int r = store_->rollback_snapshot(ws_cfg_.snapshots_dir, path1);
+        if (r != 0) {
+            slot.err = -r;
+        } else {
+            invalidate_all();
+            slot.st_size = static_cast<int64_t>(hdr_->epoch.load(std::memory_order_acquire));
+        }
+        return true;
+    }
+    if (op == plyfs_shm::kL2OpWsDiff) {
+        std::vector<OverlayStore::UpperDirtyEntry> dirty;
+        const int r = store_->list_upper_dirty(&dirty, 4096);
+        if (r != 0) {
+            slot.err = -r;
+            return true;
+        }
+        auto lower = store_->current_lower();
+        std::vector<plyfs_ws::WorkspaceDeltaEntryData> entries;
+        entries.reserve(dirty.size());
+        for (const auto &d : dirty) {
+            if (d.kind == 'D' || d.kind == 'O') {
+                continue;
+            }
+            std::string rel;
+            if (!plyfs_ws::normalize_fuse_rel_path(d.path, &rel)) {
+                continue;
+            }
+            plyfs_ws::WorkspaceDeltaEntryData e;
+            e.rel_path = std::move(rel);
+            if (d.kind == 'W') {
+                if (e.rel_path.size() > 3 &&
+                    e.rel_path.compare(e.rel_path.size() - 3, 3, ".wh") == 0) {
+                    e.rel_path.resize(e.rel_path.size() - 3);
+                }
+                if (!plyfs_ws::is_safe_rel_path(e.rel_path)) {
+                    continue;
+                }
+                e.kind = plyfs_ws::kWsDeltaDeleted;
+                e.size = 0;
+                e.mtime_secs = 0;
+                e.mtime_nanos = 0;
+            } else {
+                const std::string fuse_p = "/" + e.rel_path;
+                struct stat lower_st{};
+                const bool in_lower = (lower != nullptr && lower->stat_path(fuse_p.c_str(), &lower_st) == 0);
+                e.kind = in_lower ? plyfs_ws::kWsDeltaModified : plyfs_ws::kWsDeltaAdded;
+                e.size = d.bytes;
+                struct stat cur_st{};
+                if (store_->stat_path(fuse_p.c_str(), &cur_st) == 0) {
+                    e.size = static_cast<uint64_t>(cur_st.st_size);
+                    e.mtime_secs = static_cast<uint64_t>(cur_st.st_mtim.tv_sec);
+                    e.mtime_nanos = static_cast<uint32_t>(cur_st.st_mtim.tv_nsec);
+                }
+            }
+            entries.push_back(std::move(e));
+        }
+
+        std::vector<uint8_t> encoded;
+        if (!plyfs_ws::encode_pwsd_delta_batch(entries, &encoded)) {
+            slot.err = EIO;
+            return true;
+        }
+        if (encoded.size() > plyfs_shm::kMaxInlineDataBytes) {
+            slot.err = EFBIG;
+            slot.st_size = static_cast<int64_t>(entries.size());
+            return true;
+        }
+        std::memcpy(slot.data, encoded.data(), encoded.size());
+        slot.data_len = static_cast<uint32_t>(encoded.size());
+        slot.st_size = static_cast<int64_t>(entries.size());
+        return true;
+    }
+    if (op == plyfs_shm::kL2OpWsApply) {
+        // Lower source is strictly read-only inside OverlayStore; host apply is
+        // orchestrated by the caller after reading PWSD deltas via WS_DIFF.
+        slot.err = EOPNOTSUPP;
+        return true;
+    }
+    if (op == plyfs_shm::kL2OpWsDiscard) {
+        if (ws_cfg_.snapshots_dir.empty()) {
+            slot.err = ENOSYS;
+            return true;
+        }
+        if (!path1.empty()) {
+            if (!is_safe_snapshot_name(path1)) {
+                slot.err = EINVAL;
+                return true;
+            }
+            const int r = store_->delete_snapshot(ws_cfg_.snapshots_dir, path1);
+            if (r != 0) slot.err = -r;
+        } else {
+            const int r = store_->rollback_snapshot(ws_cfg_.snapshots_dir, "__ws_base__");
+            if (r != 0) {
+                slot.err = -r;
+            } else {
+                invalidate_all();
+                slot.st_size = static_cast<int64_t>(hdr_->epoch.load(std::memory_order_acquire));
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 void ShmAccelServer::handle_l2_slot(plyfs_shm::L2Slot &slot) {
     const uint32_t op = slot.op;
     const size_t p1_len = (slot.path1_len <= plyfs_shm::kMaxPathBytes) ? slot.path1_len : plyfs_shm::kMaxPathBytes;
@@ -448,7 +634,7 @@ void ShmAccelServer::handle_l2_slot(plyfs_shm::L2Slot &slot) {
                 invalidate_fn_({path1});
             }
         }
-    } else {
+    } else if (!handle_ws_l2_slot(slot, path1)) {
         slot.err = ENOSYS;
     }
 

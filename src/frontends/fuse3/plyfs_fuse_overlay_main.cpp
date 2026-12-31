@@ -101,7 +101,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--ws-manifest <path>] [--ws-id <id>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -632,6 +632,8 @@ struct OverlayMountArgs {
     bool writeback_cache_explicit = false;
     bool no_open_support = true;
     std::string shm_accel_path;
+    std::string ws_manifest_path;
+    std::string ws_id;
     std::string daemon_sock;
     bool exit_when_empty = false;
     bool debug = false;
@@ -755,6 +757,10 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.no_open_support = true;
         } else if (arg == "--shm-accel" && need_val()) {
             cfg.shm_accel_path = args[++i];
+        } else if (arg == "--ws-manifest" && need_val()) {
+            cfg.ws_manifest_path = args[++i];
+        } else if (arg == "--ws-id" && need_val()) {
+            cfg.ws_id = args[++i];
         } else if (arg == "--debug") {
             cfg.debug = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -1139,6 +1145,24 @@ struct MountedOverlayInstance {
                 };
             }
             shm_server = std::make_unique<plyfs_fuse::ShmAccelServer>(store.get(), sp, std::move(inv_fn));
+            {
+                plyfs_fuse::ShmAccelServer::WorkspaceConfig ws_cfg;
+                ws_cfg.snapshots_dir = cfg.snapshots_dir;
+                ws_cfg.manifest_path = cfg.ws_manifest_path;
+                ws_cfg.manifest.workspace_id = cfg.ws_id.empty() ? cfg.mount_dir : cfg.ws_id;
+                ws_cfg.manifest.source_root = cfg.lower_path;
+                ws_cfg.manifest.mount_dir = cfg.mount_dir;
+                ws_cfg.manifest.upper_slab_path = cfg.upper_dir;
+                for (const auto &spec : cfg.scratch_specs) {
+                    const size_t eq = spec.find('=');
+                    const std::string pfx = (eq == std::string::npos) ? spec : spec.substr(0, eq);
+                    std::string norm;
+                    if (plyfs_ws::normalize_fuse_rel_path(pfx, &norm)) {
+                        ws_cfg.manifest.scratch_dirs.push_back(std::move(norm));
+                    }
+                }
+                shm_server->set_workspace_config(std::move(ws_cfg));
+            }
             std::string shm_err;
             if (!shm_server->start(&shm_err)) {
                 if (err_out) *err_out = "shm_accel start failed: " + shm_err;
@@ -1208,6 +1232,24 @@ struct MountedOverlayInstance {
                 };
             }
             shm_server = std::make_unique<plyfs_fuse::ShmAccelServer>(store.get(), sp, std::move(inv_fn));
+            {
+                plyfs_fuse::ShmAccelServer::WorkspaceConfig ws_cfg;
+                ws_cfg.snapshots_dir = cfg.snapshots_dir;
+                ws_cfg.manifest_path = cfg.ws_manifest_path;
+                ws_cfg.manifest.workspace_id = cfg.ws_id.empty() ? cfg.mount_dir : cfg.ws_id;
+                ws_cfg.manifest.source_root = cfg.lower_path;
+                ws_cfg.manifest.mount_dir = cfg.mount_dir;
+                ws_cfg.manifest.upper_slab_path = cfg.upper_dir;
+                for (const auto &spec : cfg.scratch_specs) {
+                    const size_t eq = spec.find('=');
+                    const std::string pfx = (eq == std::string::npos) ? spec : spec.substr(0, eq);
+                    std::string norm;
+                    if (plyfs_ws::normalize_fuse_rel_path(pfx, &norm)) {
+                        ws_cfg.manifest.scratch_dirs.push_back(std::move(norm));
+                    }
+                }
+                shm_server->set_workspace_config(std::move(ws_cfg));
+            }
             std::string shm_err;
             if (!shm_server->start(&shm_err)) {
                 if (err_out) *err_out = "shm_accel start failed: " + shm_err;
