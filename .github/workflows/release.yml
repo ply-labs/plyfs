@@ -417,20 +417,3 @@ jobs:
             release-assets/*.json
             release-assets/*.json.sig
             assets/demo-qcow2-iso.qcow2
-      - name: Trigger plyfs-plugins-gpl Full-GPL + CCS release (when dispatch token is configured)
-        env:
-          DISPATCH_TOKEN: ${{ secrets.PLYFS_CROSS_REPO_DISPATCH_TOKEN || secrets.PLYFS_PAGES_DEPLOY_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${DISPATCH_TOKEN:-}" ]]; then
-            echo "Notice: PLYFS_CROSS_REPO_DISPATCH_TOKEN is not set; skipping automatic plyfs-plugins-gpl release dispatch."
-            exit 0
-          fi
-          VER="${GITHUB_REF_NAME#v}"
-          curl -fsSL -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/ply-labs/plyfs-plugins-gpl/actions/workflows/full-gpl-release.yml/dispatches" \
-            -d "{\"ref\":\"main\",\"inputs\":{\"version\":\"${VER}\",\"plyfs_ref\":\"${GITHUB_REF_NAME}\",\"publish_release\":\"true\"}}"
-          echo "Dispatched ply-labs/plyfs-plugins-gpl full-gpl-release.yml for v${VER}."
