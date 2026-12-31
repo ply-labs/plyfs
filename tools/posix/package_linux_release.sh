@@ -330,7 +330,10 @@ if [ "$MIT_ONLY" -eq 1 ] && [ -e "$STAGE/bin/plyfs-fastgit" ]; then
 fi
 
 test -x "$STAGE/bin/plyfs" || { echo "Missing installed dispatcher: $STAGE/bin/plyfs" >&2; exit 1; }
-echo "  script OK: plyfs"
+sed "s/^PLYFS_VERSION=.*/PLYFS_VERSION=\"${PKG_BASE_VER}\"/" "$STAGE/bin/plyfs" > "$STAGE/bin/plyfs.tmp"
+mv "$STAGE/bin/plyfs.tmp" "$STAGE/bin/plyfs"
+chmod 0755 "$STAGE/bin/plyfs"
+echo "  script OK: plyfs (version=$PKG_BASE_VER)"
 
 test -f "$STAGE/LICENSE"
 test -f "$STAGE/THIRD_PARTY_NOTICES.txt"
