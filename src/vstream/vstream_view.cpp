@@ -3,6 +3,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifdef PLYFS_VSTREAM_HAS_ZLIB
 #include <zlib.h>
@@ -126,6 +132,107 @@ int reencode_bzip2_l1(const StreamDescriptor &desc,
 #endif
 }
 
+
+struct Lz4fViewFrameInfo {
+    unsigned int blockSizeID;
+    unsigned int blockMode;
+    unsigned int contentChecksumFlag;
+    unsigned int frameType;
+    unsigned long long contentSize;
+    unsigned int dictID;
+    unsigned int blockChecksumFlag;
+};
+
+struct Lz4fViewPreferences {
+    Lz4fViewFrameInfo frameInfo;
+    int compressionLevel;
+    unsigned int autoFlush;
+    unsigned int favorDecSpeed;
+    unsigned int reserved[3];
+};
+
+struct Lz4fViewApi {
+    unsigned (*is_error)(size_t code) = nullptr;
+    size_t (*compress_frame_bound)(size_t src_size, const Lz4fViewPreferences *prefs) = nullptr;
+    size_t (*compress_frame)(void *dst, size_t dst_cap, const void *src, size_t src_size,
+                             const Lz4fViewPreferences *prefs) = nullptr;
+    bool loaded() const { return is_error && compress_frame_bound && compress_frame; }
+};
+
+const Lz4fViewApi &resolve_lz4f_view_api() {
+    static Lz4fViewApi api = []() {
+        Lz4fViewApi out{};
+#ifdef _WIN32
+        const char *candidates[] = {"liblz4.dll", "lz4.dll"};
+        for (const char *lib : candidates) {
+            HMODULE h = ::LoadLibraryA(lib);
+            if (!h) continue;
+            auto load_sym = [h](const char *name, auto &fn_out) -> bool {
+                FARPROC p = ::GetProcAddress(h, name);
+                if (!p) return false;
+                std::memcpy(&fn_out, &p, sizeof(fn_out));
+                return true;
+            };
+            if (load_sym("LZ4F_isError", out.is_error) &&
+                load_sym("LZ4F_compressFrameBound", out.compress_frame_bound) &&
+                load_sym("LZ4F_compressFrame", out.compress_frame)) {
+                return out;
+            }
+            out = Lz4fViewApi{};
+        }
+#else
+        const char *candidates[] = {"liblz4.so.1", "liblz4.so", "liblz4.1.dylib", "liblz4.dylib"};
+        for (const char *lib : candidates) {
+            void *h = ::dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+            if (!h) continue;
+            auto load_sym = [h](const char *name, auto &fn_out) -> bool {
+                void *p = ::dlsym(h, name);
+                if (!p) return false;
+                std::memcpy(&fn_out, &p, sizeof(fn_out));
+                return true;
+            };
+            if (load_sym("LZ4F_isError", out.is_error) &&
+                load_sym("LZ4F_compressFrameBound", out.compress_frame_bound) &&
+                load_sym("LZ4F_compressFrame", out.compress_frame)) {
+                return out;
+            }
+            out = Lz4fViewApi{};
+        }
+#endif
+        return out;
+    }();
+    return api;
+}
+
+int reencode_lz4_l1(const StreamDescriptor &desc,
+                    const uint8_t *plain,
+                    size_t plain_len,
+                    std::vector<uint8_t> &out) {
+    const auto &api = resolve_lz4f_view_api();
+    if (!api.loaded()) return ENOTSUP;
+
+    const uint8_t block_size_id = (desc.zlib_mem_level >= 4u && desc.zlib_mem_level <= 7u)
+                                      ? desc.zlib_mem_level
+                                      : 4u;
+    const uint8_t flags_mask = desc.zlib_strategy;
+
+    Lz4fViewPreferences prefs{};
+    prefs.frameInfo.blockSizeID = block_size_id;
+    prefs.frameInfo.blockMode = (flags_mask & 1u) ? 1u : 0u;
+    prefs.frameInfo.contentChecksumFlag = (flags_mask & 2u) ? 1u : 0u;
+    prefs.frameInfo.blockChecksumFlag = (flags_mask & 4u) ? 1u : 0u;
+    prefs.frameInfo.contentSize = (flags_mask & 8u) ? static_cast<unsigned long long>(plain_len) : 0ull;
+    prefs.compressionLevel = static_cast<int>(desc.zlib_level);
+
+    const size_t bound = api.compress_frame_bound(plain_len, &prefs);
+    if (bound == 0 || bound > 256u * 1024u * 1024u) return EFBIG;
+    out.resize(bound);
+    const size_t written = api.compress_frame(out.data(), out.size(), plain, plain_len, &prefs);
+    if (api.is_error(written)) return EIO;
+    out.resize(written);
+    return 0;
+}
+
 } // namespace
 
 bool VirtualStreamView::is_bzip2_runtime_available() {
@@ -136,6 +243,10 @@ bool VirtualStreamView::is_bzip2_runtime_available() {
 #else
     return false;
 #endif
+}
+
+bool VirtualStreamView::is_lz4_runtime_available() {
+    return resolve_lz4f_view_api().loaded();
 }
 
 VirtualStreamView::VirtualStreamView(VirtualStreamRecipe recipe,
@@ -231,6 +342,19 @@ int VirtualStreamView::materialize_stream(uint32_t stream_id, std::vector<uint8_
                 return 0;
             }
             return rc;
+        }
+        case CodecKind::Lz4L1: {
+            if (external_codec_) {
+                const int erc = external_codec_(desc, plain.data(), plain.size(),
+                                                patch_ptr, desc.patch_length, out);
+                if (erc != 0) return erc;
+                if (out.size() != desc.compressed_size) return EIO;
+                return 0;
+            }
+            const int rc = reencode_lz4_l1(desc, plain.data(), plain.size(), out);
+            if (rc != 0) return rc;
+            if (out.size() != desc.compressed_size) return EIO;
+            return 0;
         }
         case CodecKind::PreflateRawL2:
         case CodecKind::PreflateZlibL2: {
