@@ -192,6 +192,22 @@ lib_block=""
 if [ "$HAS_SHARED_LIB" -eq 1 ]; then
     lib_block=$(printf '  - src: "%s/lib/libplyfs.so*"\n    dst: "/usr/lib/"' "$STAGE_DIR")
 fi
+if [ -e "$STAGE_DIR/lib/libplyfs_vstream.so" ]; then
+    vstream_lib_entry=$(printf '  - src: "%s/lib/libplyfs_vstream.so*"\n    dst: "/usr/lib/"' "$STAGE_DIR")
+    if [ -n "$lib_block" ]; then
+        lib_block=$(printf '%s\n%s' "$lib_block" "$vstream_lib_entry")
+    else
+        lib_block="$vstream_lib_entry"
+    fi
+fi
+if [ -f "$STAGE_DIR/plugins.d/plyfs-vstream.toml" ]; then
+    vstream_manifest_entry=$(printf '  - src: "%s/plugins.d/plyfs-vstream.toml"\n    dst: "/usr/share/plyfs/plugins.d/plyfs-vstream.toml"' "$STAGE_DIR")
+    if [ -n "$lib_block" ]; then
+        lib_block=$(printf '%s\n%s' "$lib_block" "$vstream_manifest_entry")
+    else
+        lib_block="$vstream_manifest_entry"
+    fi
+fi
 
 NEEDS_ZSTD_SO=0
 if [ "$HAS_SHARED_LIB" -eq 1 ] && command -v readelf >/dev/null 2>&1; then
