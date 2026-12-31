@@ -165,6 +165,37 @@ int main() {
     const int stale_rc = store.open_file("/Makefile", O_WRONLY, &h);
     CHECK(stale_rc == -ELOOP || stale_rc == -EACCES);
 
+    // ------------------------------------------------------------------
+    // Layer 3: Auto WS_CHECKPOINT before approved WRITE_ASK + Rollback
+    // ------------------------------------------------------------------
+    const fs::path snaps_dir = base / "snapshots";
+    fs::create_directories(snaps_dir);
+    struct stat mk_up_st{};
+    CHECK(store.stat_path("/Makefile", &mk_up_st) == 0);
+    ApprovalToken tok2;
+    tok2.parent_ino = static_cast<uint64_t>(root_st.st_ino);
+    tok2.target_ino = static_cast<uint64_t>(mk_up_st.st_ino);
+    tok2.canonical_path = "Makefile";
+    tok2.nonce = 2002;
+    store.grant_trust_approval(tok2);
+
+    std::string ckpt_name;
+    CHECK(store.maybe_auto_checkpoint_for_write_ask(
+              MutationOp::Create, "/Makefile", snaps_dir.string(), &ckpt_name) == 0);
+    CHECK(ckpt_name == "__ws_guard_ckpt_1");
+    CHECK(store.last_trust_guard_checkpoint() == "__ws_guard_ckpt_1");
+
+    // Mutate Makefile after auto-checkpoint, then rollback to restore exact prior content.
+    CHECK(store.open_file("/Makefile", O_WRONLY | O_TRUNC, &h) == 0);
+    const char *bad_mk = "all:\n\techo post_audit_failed\n";
+    CHECK(store.pwrite_handle(h, bad_mk, std::strlen(bad_mk), 0) ==
+          static_cast<ssize_t>(std::strlen(bad_mk)));
+    CHECK(store.release_handle(h) == 0);
+    CHECK(read_text_file(upper_dir / "Makefile") == bad_mk);
+
+    CHECK(store.rollback_snapshot(snaps_dir.string(), ckpt_name) == 0);
+    CHECK(read_text_file(upper_dir / "Makefile") == new_mk);
+
     store.close();
     fs::remove_all(base, ec);
     std::printf("test_plyfs_trust_guard_overlay: ALL PASS (%d checks)\n", g_checks);

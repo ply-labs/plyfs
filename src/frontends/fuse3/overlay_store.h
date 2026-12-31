@@ -129,6 +129,17 @@ public:
     uint64_t trust_guard_checkpoint_signals() const noexcept {
         return trust_guard_checkpoint_signals_.load(std::memory_order_relaxed);
     }
+    /// Layer 3 (SHM L2): if `fuse_path` is an approved WRITE_ASK mutation that
+    /// requests a pre-write checkpoint, atomically create a snapshot in
+    /// `snapshots_dir` (callable outside `mu_` to avoid lock recursion).
+    /// Returns 0 on success (with `*checkpoint_name_out` populated if created),
+    /// or negative errno if snapshot creation fails.
+    int maybe_auto_checkpoint_for_write_ask(
+        plyfs::security::MutationOp op,
+        const char *fuse_path,
+        const std::string &snapshots_dir,
+        std::string *checkpoint_name_out = nullptr);
+    std::string last_trust_guard_checkpoint() const;
 
     // ---- Snapshot / Rollback & Upper Inspection ----
     struct UpperDirtyEntry {
@@ -273,6 +284,9 @@ private:
     mutable std::atomic<uint64_t> trust_guard_eval_count_{0};
     mutable std::atomic<uint64_t> trust_guard_deny_count_{0};
     mutable std::atomic<uint64_t> trust_guard_checkpoint_signals_{0};
+    std::atomic<uint64_t> trust_guard_ckpt_seq_{0};
+    mutable std::mutex trust_guard_ckpt_mu_;
+    std::string last_trust_guard_ckpt_;
 };
 
 /// Read-only LowerSource adapter over an existing OverlayStore (lower + COW upper dir).
