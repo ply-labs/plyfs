@@ -40,6 +40,15 @@ HRESULT text(const wchar_t *value, PWSTR *out) {
     return S_OK;
 }
 
+HRESULT icon_plyfs(PWSTR *out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    const std::wstring dir = fastfs::shell::module_directory(g_module);
+    if (dir.empty()) return E_NOTIMPL;
+    const std::wstring spec = dir + L"\\plyfs-shell-command.dll,-1";
+    return text(spec.c_str(), out);
+}
+
 HRESULT invoke_open_as_folder(IShellItemArray *items) {
     const ULONGLONG start = GetTickCount64();
     try {
@@ -115,6 +124,13 @@ public:
         return E_UNEXPECTED;
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
+        switch (action_) {
+        case SubAction::OpenAsFolder: return text(L"imageres.dll,-3", out);
+        case SubAction::MountAdjacent: return text(L"shell32.dll,-4", out);
+        case SubAction::PinMount: return text(L"imageres.dll,-5101", out);
+        case SubAction::UnmountSource: return text(L"imageres.dll,-5315", out);
+        case SubAction::Settings: return text(L"shell32.dll,-316", out);
+        }
         if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
@@ -286,7 +302,7 @@ public:
         return text(L"PlyFS", out);
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
-        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+        return icon_plyfs(out);
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
         return text(fastfs::shell::is_zh_ui()
@@ -346,7 +362,7 @@ public:
                     out);
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
-        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+        return text(L"imageres.dll,-5315", out);
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
         return text(fastfs::shell::is_zh_ui()
@@ -421,6 +437,11 @@ public:
         return E_UNEXPECTED;
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
+        switch (action_) {
+        case BgSubAction::QuickMount: return icon_plyfs(out);
+        case BgSubAction::ManageMounts: return text(L"imageres.dll,-109", out);
+        case BgSubAction::Settings: return text(L"shell32.dll,-316", out);
+        }
         if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
@@ -565,7 +586,7 @@ public:
         return text(L"PlyFS", out);
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
-        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+        return icon_plyfs(out);
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
         return text(fastfs::shell::is_zh_ui()

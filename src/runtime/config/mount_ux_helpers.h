@@ -468,4 +468,164 @@ inline std::string build_quick_mount_cli_args_utf8(const QuickMountOptions &opts
     return args;
 }
 
+
+enum class MountFilterKind : int {
+    All = 0,
+    Temporary = 1,
+    Persistent = 2,
+    Remote = 3,
+};
+
+inline std::vector<ActiveMountEntry> filter_active_mounts(
+    const std::vector<ActiveMountEntry> &entries,
+    MountFilterKind filter) {
+    if (filter == MountFilterKind::All) return entries;
+    std::vector<ActiveMountEntry> out;
+    out.reserve(entries.size());
+    for (const auto &e : entries) {
+        if (filter == MountFilterKind::Persistent) {
+            if (e.lifetime == "persistent") out.push_back(e);
+        } else if (filter == MountFilterKind::Temporary) {
+            if (e.lifetime != "persistent") out.push_back(e);
+        } else if (filter == MountFilterKind::Remote) {
+            if (is_remote_url_utf8(e.source)) out.push_back(e);
+        }
+    }
+    return out;
+}
+
+inline bool has_embedded_credentials_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    return redact_source_credentials_utf8(s) != s;
+}
+
+inline std::vector<std::string> record_mru_history_entry(
+    const std::vector<std::string> &existing,
+    const std::string &raw_entry,
+    size_t max_items = 15) {
+    std::vector<std::string> out;
+    if (max_items == 0) return out;
+    const std::string entry = trim_ascii_and_quotes(raw_entry);
+    if (entry.empty() ||
+        entry.find('\n') != std::string::npos ||
+        entry.find('\r') != std::string::npos ||
+        has_embedded_credentials_utf8(entry)) {
+        out = existing;
+        if (out.size() > max_items) out.resize(max_items);
+        return out;
+    }
+
+    auto same_key = [](const std::string &a, const std::string &b) {
+        if (is_remote_url_utf8(a) || is_remote_url_utf8(b)) {
+            return a == b;
+        }
+        return normalize_win_path_lower_utf8(a) == normalize_win_path_lower_utf8(b);
+    };
+
+    out.push_back(entry);
+    for (const auto &item : existing) {
+        if (out.size() >= max_items) break;
+        const std::string clean = trim_ascii_and_quotes(item);
+        if (clean.empty() || has_embedded_credentials_utf8(clean)) continue;
+        bool dup = false;
+        for (const auto &kept : out) {
+            if (same_key(kept, clean)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(clean);
+    }
+    return out;
+}
+
+inline std::vector<std::string> parse_mru_history_lines(
+    const std::string &content,
+    size_t max_items = 15) {
+    std::vector<std::string> out;
+    if (max_items == 0) return out;
+    auto same_key = [](const std::string &a, const std::string &b) {
+        if (is_remote_url_utf8(a) || is_remote_url_utf8(b)) {
+            return a == b;
+        }
+        return normalize_win_path_lower_utf8(a) == normalize_win_path_lower_utf8(b);
+    };
+    size_t pos = 0;
+    while (pos < content.size() && out.size() < max_items) {
+        size_t eol = content.find('\n', pos);
+        if (eol == std::string::npos) eol = content.size();
+        std::string line = trim_ascii_and_quotes(content.substr(pos, eol - pos));
+        pos = (eol < content.size()) ? eol + 1 : content.size();
+        if (line.empty() || line[0] == '#' || has_embedded_credentials_utf8(line)) continue;
+        bool dup = false;
+        for (const auto &kept : out) {
+            if (same_key(kept, line)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(std::move(line));
+    }
+    return out;
+}
+
+inline std::string serialize_mru_history_lines(const std::vector<std::string> &entries) {
+    std::string out;
+    for (const auto &e : entries) {
+        const std::string clean = trim_ascii_and_quotes(e);
+        if (clean.empty() || has_embedded_credentials_utf8(clean)) continue;
+        out += clean;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+inline std::string detect_source_protocol_hint_utf8(const std::string &raw, bool zh) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    if (s.empty()) {
+        return zh
+            ? "支持 https://, s3://, sftp://, webdav://, ftp://, fusewire:// 以及本地归档/镜像路径"
+            : "Supports https://, s3://, sftp://, webdav://, ftp://, fusewire:// and local paths";
+    }
+    if (is_http_url_utf8(s)) {
+        return zh
+            ? "已识别：HTTP/HTTPS 远程源（自动启用 --allow-remote 与按需 Range 稀疏缓存）"
+            : "Detected: HTTP/HTTPS remote source (auto --allow-remote + sparse Range cache)";
+    }
+    if (starts_with_ci(s, "s3://")) {
+        return zh
+            ? "已识别：S3 对象存储源（自动启用 --allow-remote）"
+            : "Detected: S3 object storage source (auto --allow-remote)";
+    }
+    if (starts_with_ci(s, "sftp://")) {
+        return zh
+            ? "已识别：SFTP 远程目录/归档"
+            : "Detected: SFTP remote directory / archive";
+    }
+    if (starts_with_ci(s, "dav://") || starts_with_ci(s, "davs://") ||
+        starts_with_ci(s, "webdav://") || starts_with_ci(s, "webdavs://")) {
+        return zh
+            ? "已识别：WebDAV 远程目录（自动启用 --allow-remote）"
+            : "Detected: WebDAV remote directory (auto --allow-remote)";
+    }
+    if (starts_with_ci(s, "ftp://")) {
+        return zh
+            ? "已识别：FTP 远程目录（自动启用 --allow-remote）"
+            : "Detected: FTP remote directory (auto --allow-remote)";
+    }
+    if (starts_with_ci(s, "fusewire://")) {
+        return zh
+            ? "已识别：FuseWire 远程文件系统"
+            : "Detected: FuseWire remote filesystem";
+    }
+    if (looks_like_local_path_utf8(s)) {
+        return zh
+            ? "已识别：本地压缩包 / 镜像 / 目录（支持 #slot / #partition 片段）"
+            : "Detected: Local archive / disk image / folder (supports #slot / #partition)";
+    }
+    return zh
+        ? "提示：请输入完整协议前缀（如 https://）或本地绝对路径（如 D:\\data.zip）"
+        : "Hint: Enter a full URL scheme (e.g. https://) or local absolute path (e.g. D:\\data.zip)";
+}
+
 }  // namespace plyfs::ux

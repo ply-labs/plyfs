@@ -163,10 +163,70 @@ void test_quick_mount_url_and_path_helpers() {
 
 }  // namespace
 
+void test_p2_filter_mru_and_protocol_hints() {
+    const std::vector<plyfs::ux::ActiveMountEntry> entries = {
+        {"11111111000000000000000000000001", "r1", 3, "temporary",
+         "D:\\Data\\a.zip", "D:\\Data\\a"},
+        {"22222222000000000000000000000002", "r2", 3, "persistent",
+         "D:\\Data\\b.iso", "E:\\Pinned\\b"},
+        {"33333333000000000000000000000003", "r3", 3, "temporary",
+         "https://example.com/pkg.tar.zst", "D:\\Work\\pkg"},
+    };
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::All).size() == 3);
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::Temporary).size() == 2);
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::Persistent).size() == 1);
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::Persistent)[0].mount_point == "E:\\Pinned\\b");
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::Remote).size() == 1);
+    assert(plyfs::ux::filter_active_mounts(entries, plyfs::ux::MountFilterKind::Remote)[0].mount_point == "D:\\Work\\pkg");
+
+    // Credential detection & MRU history safety
+    assert(plyfs::ux::has_embedded_credentials_utf8("https://alice:secret@example.com/a.zip"));
+    assert(!plyfs::ux::has_embedded_credentials_utf8("https://example.com/a.zip"));
+    assert(!plyfs::ux::has_embedded_credentials_utf8("sftp://alice@devbox/srv"));
+
+    std::vector<std::string> mru;
+    mru = plyfs::ux::record_mru_history_entry(mru, "D:\\Data\\a.zip", 3);
+    mru = plyfs::ux::record_mru_history_entry(mru, "https://example.com/x.zip", 3);
+    mru = plyfs::ux::record_mru_history_entry(mru, "https://u:p@example.com/secret.zip", 3);
+    assert(mru.size() == 2);
+    assert(mru[0] == "https://example.com/x.zip");
+    // Re-inserting local path with different case/slashes deduplicates and moves to front
+    mru = plyfs::ux::record_mru_history_entry(mru, "d:/data/A.ZIP", 3);
+    assert(mru.size() == 2);
+    assert(mru[0] == "d:/data/A.ZIP");
+    // Round-trip serialize + parse skips secrets and caps at max_items
+    const std::string raw_file =
+        "# comment\n"
+        "https://example.com/1.zip\n"
+        "https://user:pw@example.com/leak.zip\n"
+        "s3://bucket/2.tar.zst\n"
+        "D:\\3.iso\n"
+        "D:\\4.wim\n";
+    const auto parsed = plyfs::ux::parse_mru_history_lines(raw_file, 3);
+    assert(parsed.size() == 3);
+    assert(parsed[0] == "https://example.com/1.zip");
+    assert(parsed[1] == "s3://bucket/2.tar.zst");
+    assert(parsed[2] == "D:\\3.iso");
+    const std::string ser = plyfs::ux::serialize_mru_history_lines(parsed);
+    assert(ser.find("leak.zip") == std::string::npos);
+    assert(plyfs::ux::parse_mru_history_lines(ser, 15) == parsed);
+
+    // Live protocol detection hints
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("https://a.com/x.zip", false).find("HTTP/HTTPS") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("s3://b/x.tar", false).find("S3") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("sftp://u@h/p", false).find("SFTP") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("webdav://h/p", false).find("WebDAV") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("ftp://h/p", false).find("FTP") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("fusewire://127.0.0.1:9000", false).find("FuseWire") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("D:\\disk.qcow2#slot=0", false).find("Local") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("not-a-url", true).find("提示") != std::string::npos);
+}
+
 int main() {
     test_parse_and_idempotent_adjacent();
     test_multi_mount_matching_and_formatting();
     test_quick_mount_url_and_path_helpers();
+    test_p2_filter_mru_and_protocol_hints();
     std::cout << "test_win_ux_helpers: ALL PASS\n";
     return 0;
 }

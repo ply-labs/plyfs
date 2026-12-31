@@ -35,6 +35,7 @@ enum QuickMountCtrlId : int {
     IDC_QM_LBL_STATUS    = 2110,
     IDC_QM_BTN_MOUNT     = 2111,
     IDC_QM_BTN_CANCEL    = 2112,
+    IDC_QM_LBL_HINT      = 2113,
 };
 
 std::wstring qm_utf8_to_wide(const std::string &s) {
@@ -116,7 +117,7 @@ DWORD qm_run_cli(const std::wstring &product_dir,
     return exit_code;
 }
 
-std::wstring qm_active_mounts_tsv_path() {
+std::wstring qm_local_appdata_plyfs_dir() {
     PWSTR local_app = nullptr;
     std::wstring root;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app)) && local_app) {
@@ -130,7 +131,48 @@ std::wstring qm_active_mounts_tsv_path() {
     }
     if (root.empty()) return {};
     if (root.back() != L'\\') root.push_back(L'\\');
-    return root + L"PlyFS\\runtime\\active-mounts.v1.tsv";
+    return root + L"PlyFS";
+}
+
+std::wstring qm_active_mounts_tsv_path() {
+    const std::wstring dir = qm_local_appdata_plyfs_dir();
+    return dir.empty() ? std::wstring{} : (dir + L"\\runtime\\active-mounts.v1.tsv");
+}
+
+std::vector<std::string> qm_load_mru_history() {
+    const std::wstring dir = qm_local_appdata_plyfs_dir();
+    if (dir.empty()) return {};
+    const std::wstring path = dir + L"\\quick-mount-history.v1.txt";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    std::string content;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        if (content.size() < 65536) content.append(buf, got);
+    }
+    CloseHandle(h);
+    return plyfs::ux::parse_mru_history_lines(content, 15);
+}
+
+void qm_save_mru_history_entry(const std::string &source_utf8) {
+    if (source_utf8.empty() || plyfs::ux::has_embedded_credentials_utf8(source_utf8)) return;
+    const std::wstring dir = qm_local_appdata_plyfs_dir();
+    if (dir.empty()) return;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const auto updated = plyfs::ux::record_mru_history_entry(qm_load_mru_history(), source_utf8, 15);
+    const std::string data = plyfs::ux::serialize_mru_history_lines(updated);
+    const std::wstring path = dir + L"\\quick-mount-history.v1.txt";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    if (!data.empty()) {
+        (void)WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    }
+    CloseHandle(h);
 }
 
 std::vector<plyfs::ux::ActiveMountEntry> qm_load_active_mounts(const std::wstring &product_dir) {
@@ -399,12 +441,21 @@ struct QuickMountState {
         }).detach();
     }
 
+    void update_protocol_hint(HWND hwnd, const std::wstring &override_src = {}) {
+        const std::wstring src_w = override_src.empty() ? get_text(hwnd, IDC_QM_EDT_SRC) : override_src;
+        const std::string hint = plyfs::ux::detect_source_protocol_hint_utf8(qm_wide_to_utf8(src_w), zh);
+        if (HWND lbl = GetDlgItem(hwnd, IDC_QM_LBL_HINT)) {
+            SetWindowTextW(lbl, qm_utf8_to_wide(hint).c_str());
+        }
+    }
+
     void on_mount_done(HWND hwnd, AsyncQuickMountResult *res) {
         std::unique_ptr<AsyncQuickMountResult> guard(res);
         busy = false;
         sync_enable_states(hwnd);
         if (!res) return;
         if (res->exit_code == 0) {
+            qm_save_mru_history_entry(qm_wide_to_utf8(res->source_w));
             if (res->reused_existing && !res->existing_dir.empty()) {
                 qm_open_explorer(res->existing_dir);
             }
@@ -471,17 +522,23 @@ LRESULT CALLBACK QuickMountWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     0, 0, pad, y, cw, S(20), 0, st->font_bold);
         y += S(24);
 
-        HWND edt_src = qm_add_ctrl(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE,
-                                   pad, y, S(416), S(26), IDC_QM_EDT_SRC, st->font);
+        HWND edt_src = qm_add_ctrl(hwnd, L"COMBOBOX", L"",
+                                   CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP, 0,
+                                   pad, y, S(416), S(180), IDC_QM_EDT_SRC, st->font);
+        if (edt_src) {
+            for (const auto &item : qm_load_mru_history()) {
+                const std::wstring w = qm_utf8_to_wide(item);
+                SendMessageW(edt_src, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
+            }
+        }
         qm_add_ctrl(hwnd, L"BUTTON", zh ? L"\u6d4f\u89c8\u6587\u4ef6..." : L"Browse...",
                     BS_PUSHBUTTON | WS_TABSTOP, 0, pad + S(424), y, S(88), S(26),
                     IDC_QM_BTN_BROWSE_F, st->font);
         y += S(30);
 
         qm_add_ctrl(hwnd, L"STATIC",
-                    zh ? L"\u652f\u6301 https://, s3://, sftp://, webdav://, ftp://, fusewire:// \u4ee5\u53ca ZIP/ISO/QCOW2/VHDX/WIM/DMG \u7b49\u672c\u5730\u8def\u5f84"
-                       : L"Supports https://, s3://, sftp://, webdav://, ftp://, fusewire:// and local ZIP/ISO/QCOW2/VHDX/WIM/DMG paths",
-                    0, 0, pad, y, cw, S(18), 0, st->font);
+                    qm_utf8_to_wide(plyfs::ux::detect_source_protocol_hint_utf8("", zh)).c_str(),
+                    SS_ENDELLIPSIS, 0, pad, y, cw, S(18), IDC_QM_LBL_HINT, st->font);
         y += S(28);
 
         qm_add_ctrl(hwnd, L"BUTTON", zh ? L"\u6302\u8f7d\u4f4d\u7f6e" : L"Mount Destination",
@@ -544,8 +601,9 @@ LRESULT CALLBACK QuickMountWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const std::wstring clip = qm_read_clipboard_candidate();
         if (!clip.empty() && edt_src) {
             SetWindowTextW(edt_src, clip.c_str());
-            SendMessageW(edt_src, EM_SETSEL, 0, -1);
+            SendMessageW(edt_src, CB_SETEDITSEL, 0, MAKELPARAM(0, -1));
         }
+        st->update_protocol_hint(hwnd, clip);
         st->sync_enable_states(hwnd);
         if (edt_src) SetFocus(edt_src);
         return 0;
@@ -557,6 +615,24 @@ LRESULT CALLBACK QuickMountWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!st) break;
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
+        if (id == IDC_QM_EDT_SRC && code == CBN_EDITCHANGE) {
+            st->update_protocol_hint(hwnd);
+            return 0;
+        }
+        if (id == IDC_QM_EDT_SRC && code == CBN_SELCHANGE) {
+            HWND cmb = GetDlgItem(hwnd, IDC_QM_EDT_SRC);
+            const LRESULT sel = cmb ? SendMessageW(cmb, CB_GETCURSEL, 0, 0) : CB_ERR;
+            if (sel != CB_ERR) {
+                const LRESULT len = SendMessageW(cmb, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+                if (len > 0 && len < 4096) {
+                    std::wstring picked(static_cast<size_t>(len) + 1, L'\0');
+                    SendMessageW(cmb, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(picked.data()));
+                    picked.resize(static_cast<size_t>(len));
+                    st->update_protocol_hint(hwnd, picked);
+                }
+            }
+            return 0;
+        }
         if (code != BN_CLICKED) break;
         switch (id) {
         case IDC_QM_RAD_SUBDIR:
@@ -568,6 +644,7 @@ LRESULT CALLBACK QuickMountWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring picked;
             if (qm_pick_path_dialog(hwnd, false, st->zh, &picked)) {
                 SetWindowTextW(GetDlgItem(hwnd, IDC_QM_EDT_SRC), picked.c_str());
+                st->update_protocol_hint(hwnd, picked);
             }
             return 0;
         }
@@ -637,6 +714,10 @@ int run_quick_mount_dialog(const std::wstring &product_dir,
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = QuickMountWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kClass;
