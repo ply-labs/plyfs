@@ -91,6 +91,23 @@ PLYFS_API uint32_t plyfs_abi_version(void) {
     return PLYFS_ABI_VERSION_CURRENT;
 }
 
+PLYFS_API plyfs_error_t plyfs_query_abi_layout(plyfs_vfs_abi_layout_t *out) {
+    static_assert(sizeof(plyfs_vfs_abi_layout_t) == 40, "plyfs_vfs_abi_layout_t size drift");
+    if (!out) {
+        return PLYFS_ERR_INVALID_ARGUMENT;
+    }
+    out->abi_version = PLYFS_ABI_VERSION_CURRENT;
+    out->struct_size = static_cast<uint32_t>(sizeof(plyfs_vfs_abi_layout_t));
+    out->ext_header_size = static_cast<uint32_t>(sizeof(plyfs_extension_header_t));
+    out->impl_ops_size = static_cast<uint32_t>(sizeof(plyfs_impl_ops_t));
+    out->impl_desc_size = static_cast<uint32_t>(sizeof(plyfs_implementation_desc_t));
+    out->impl_info_size = static_cast<uint32_t>(sizeof(plyfs_implementation_info_t));
+    out->open_req_size = static_cast<uint32_t>(sizeof(plyfs_open_request_t));
+    out->pointer_size = static_cast<uint32_t>(sizeof(void *));
+    out->layer_capabilities = PLYFS_LAYER_CAP_KNOWN_MASK;
+    return PLYFS_OK;
+}
+
 PLYFS_API uint64_t plyfs_layer_capabilities(void) {
     return PLYFS_LAYER_CAP_KNOWN_MASK;
 }

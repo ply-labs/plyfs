@@ -247,8 +247,10 @@ jobs:
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
+          test -f "$STAGE/plugins.d/plyfs.toml"
           test -f "$STAGE/plugins.d/plyfs-vstream.toml"
-          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/lib/libplyfs_vstream.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit" "$STAGE/bin/plyfs-env"; do
+          test -f "$STAGE/plugins.d/plyfs-cas.toml"
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/lib/libplyfs_vstream.dylib" "$STAGE/lib/libplyfs_cas.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit" "$STAGE/bin/plyfs-env"; do
             info=$(lipo -info "$f")
             echo "$info"
             echo "$info" | grep -q 'arm64'
@@ -322,6 +324,9 @@ jobs:
           cmake -S plyfs/cmake/plyfs-vstream-only -B bld-vstream-mit -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPLYFS_VERSION_OVERRIDE=$VER" -DPLYFS_VSTREAM_INSTALL_MANIFEST=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-vstream-mit --parallel
           cmake --install bld-vstream-mit --prefix stage-mit
+          cmake -S plyfs/cmake/plyfs-cas-only -B bld-cas-mit -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPLYFS_VERSION_OVERRIDE=$VER" -DPLYFS_CAS_INSTALL_MANIFEST=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake --build bld-cas-mit --parallel
+          cmake --install bld-cas-mit --prefix stage-mit
       - shell: pwsh
         env:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
@@ -336,6 +341,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $vstreamDll)) { throw "Missing signed plyfs_vstream.dll at $vstreamDll" }
           $vstreamOut = Join-Path (Resolve-Path 'stage-mit').Path 'plugins.d\plyfs-vstream.toml'
           cmake "-DLIB_PATH=$vstreamDll" "-DVERSION=$ver" "-DOUT_PATH=$vstreamOut" -P plyfs/cmake/generate_vstream_manifest.cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vfsDll = Join-Path (Resolve-Path 'stage-mit').Path 'bin\plyfs.dll'
+          if (Test-Path -LiteralPath $vfsDll) {
+            $vfsOut = Join-Path (Resolve-Path 'stage-mit').Path 'plugins.d\plyfs.toml'
+            cmake "-DLIB_PATH=$vfsDll" "-DVERSION=$ver" "-DOUT_PATH=$vfsOut" -P plyfs/cmake/generate_vfs_manifest.cmake
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $casDll = Join-Path (Resolve-Path 'stage-mit').Path 'bin\plyfs_cas.dll'
+          if (-not (Test-Path -LiteralPath $casDll)) { throw "Missing signed plyfs_cas.dll at $casDll" }
+          $casOut = Join-Path (Resolve-Path 'stage-mit').Path 'plugins.d\plyfs-cas.toml'
+          cmake "-DLIB_PATH=$casDll" "-DVERSION=$ver" "-DOUT_PATH=$casOut" -P plyfs/cmake/generate_cas_manifest.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source

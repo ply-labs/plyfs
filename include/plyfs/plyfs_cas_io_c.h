@@ -19,6 +19,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef PLYFS_CAS_API
+#  ifdef _WIN32
+#    ifdef PLYFS_CAS_BUILD_SHARED
+#      define PLYFS_CAS_API __declspec(dllexport)
+#    else
+#      define PLYFS_CAS_API
+#    endif
+#  else
+#    define PLYFS_CAS_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,7 +82,7 @@ typedef struct plyfs_cas_prefetch_ring plyfs_cas_prefetch_ring_t;
  * Probe whether raw Linux io_uring syscalls are available on this host.
  * @return 1 if io_uring is available, 0 otherwise.
  */
-int plyfs_cas_prefetch_probe_uring(void);
+PLYFS_CAS_API int plyfs_cas_prefetch_probe_uring(void);
 
 /**
  * Open a reusable async prefetch ring bound to `store_root` (CAS root parent).
@@ -81,7 +93,7 @@ int plyfs_cas_prefetch_probe_uring(void);
  * @param out_ring    Receives allocated ring handle on success.
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_cas_prefetch_ring_open(const char *store_root,
+PLYFS_CAS_API int plyfs_cas_prefetch_ring_open(const char *store_root,
                                  uint32_t qd,
                                  uint32_t mode,
                                  plyfs_cas_prefetch_ring_t **out_ring);
@@ -102,7 +114,7 @@ int plyfs_cas_prefetch_ring_open(const char *store_root,
  * @param out_batch_id   Receives batch identifier to pass to wait_batch.
  * @return 0 on success, negative errno-like code on failure.
  */
-int plyfs_cas_prefetch_submit_batch(plyfs_cas_prefetch_ring_t *ring,
+PLYFS_CAS_API int plyfs_cas_prefetch_submit_batch(plyfs_cas_prefetch_ring_t *ring,
                                     const plyfs_cas_prefetch_item_t *items,
                                     size_t count,
                                     uint8_t *dst_aligned_4k,
@@ -118,20 +130,20 @@ int plyfs_cas_prefetch_submit_batch(plyfs_cas_prefetch_ring_t *ring,
  * @param out_receipt   Optional receipt struct populated on completion.
  * @return 0 if all items succeeded (and passed verification), negative errno otherwise.
  */
-int plyfs_cas_prefetch_wait_batch(plyfs_cas_prefetch_ring_t *ring,
+PLYFS_CAS_API int plyfs_cas_prefetch_wait_batch(plyfs_cas_prefetch_ring_t *ring,
                                   uint64_t batch_id,
                                   int verify_sha256,
                                   plyfs_cas_prefetch_receipt_t *out_receipt);
 
 /** Close and release a prefetch ring handle. Safe to call with NULL. */
-void plyfs_cas_prefetch_ring_close(plyfs_cas_prefetch_ring_t *ring);
+PLYFS_CAS_API void plyfs_cas_prefetch_ring_close(plyfs_cas_prefetch_ring_t *ring);
 
 /**
  * One-shot convenience wrapper: open (or reuse), submit, wait, and return receipt.
  *
  * @return 0 if all items completed without error/mismatch, negative errno otherwise.
  */
-int plyfs_cas_prefetch_batch(const char *store_root,
+PLYFS_CAS_API int plyfs_cas_prefetch_batch(const char *store_root,
                              const plyfs_cas_prefetch_item_t *items,
                              size_t count,
                              uint8_t *dst_aligned_4k,
