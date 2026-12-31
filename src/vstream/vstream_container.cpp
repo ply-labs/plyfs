@@ -1,12 +1,14 @@
 #include "vstream/vstream_container.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace plyfs {
 namespace vstream {
@@ -188,14 +190,128 @@ bool write_blob_striped(Backend *dst,
     return true;
 }
 
+
+inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+std::array<uint8_t, 32> sha256_bytes(const uint8_t *data, size_t len) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+
+    auto process_block = [&h](const uint8_t blk[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4 + 0]) << 24) |
+                   (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(blk[i * 4 + 2]) << 8) |
+                   (static_cast<uint32_t>(blk[i * 4 + 3]));
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = sha256_rotr(w[i - 15], 7u) ^ sha256_rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = sha256_rotr(w[i - 2], 17u) ^ sha256_rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = hh + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+
+    size_t pos = 0;
+    while (len - pos >= 64u) {
+        process_block(data + pos);
+        pos += 64u;
+    }
+
+    uint8_t tail[128]{};
+    const size_t rem = len - pos;
+    if (rem > 0 && data) {
+        std::memcpy(tail, data + pos, rem);
+    }
+    tail[rem] = 0x80u;
+    const size_t pad_blocks = (rem < 56u) ? 1u : 2u;
+    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ull;
+    const size_t len_off = pad_blocks * 64u - 8u;
+    for (int i = 0; i < 8; ++i) {
+        tail[len_off + static_cast<size_t>(i)] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
+    }
+    process_block(tail);
+    if (pad_blocks == 2u) {
+        process_block(tail + 64u);
+    }
+
+    std::array<uint8_t, 32> digest{};
+    for (int i = 0; i < 8; ++i) {
+        digest[static_cast<size_t>(i * 4 + 0)] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+        digest[static_cast<size_t>(i * 4 + 1)] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+        digest[static_cast<size_t>(i * 4 + 2)] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
+        digest[static_cast<size_t>(i * 4 + 3)] = static_cast<uint8_t>(h[i] & 0xFFu);
+    }
+    return digest;
+}
+
+struct BlobDedupKey {
+    std::array<uint8_t, 32> sha256{};
+    uint64_t length = 0;
+
+    bool operator==(const BlobDedupKey &other) const {
+        return length == other.length && sha256 == other.sha256;
+    }
+};
+
+struct BlobDedupKeyHash {
+    size_t operator()(const BlobDedupKey &k) const noexcept {
+        uint64_t v0 = 0;
+        uint64_t v1 = 0;
+        std::memcpy(&v0, k.sha256.data(), sizeof(v0));
+        std::memcpy(&v1, k.sha256.data() + 8, sizeof(v1));
+        const uint64_t mixed = v0 ^ (v1 * 0x9e3779b97f4a7c15ull) ^ (k.length * 0xbf58476d1ce4e5b9ull);
+        return static_cast<size_t>(mixed ^ (mixed >> 32));
+    }
+};
+
 struct SolidPackWriter {
     Backend *dst = nullptr;
     size_t stripe_bytes = kDefaultContainerStripeBytes;
+    bool dedup_enabled = true;
     std::set<std::wstring> *created_cache = nullptr;
     uint32_t next_stripe_idx = 0;
     uint64_t total_pack_bytes = 0;
     std::vector<uint8_t> cur_stripe;
     std::vector<uint8_t> index_bytes; // 16 bytes per blob: {pack_offset_u64, length_u64}
+    std::unordered_map<BlobDedupKey, uint64_t, BlobDedupKeyHash> dedup_map;
 
     bool append_blob(const uint8_t *data,
                      size_t len,
@@ -368,27 +484,55 @@ bool pack_file_impl(const std::filesystem::path &src_file,
     }
 
     if (use_recipe) {
+        const size_t eff_stripe = resolve_container_stripe_bytes(opts);
         std::vector<uint64_t> global_ids(staged_blobs.size() + 1u, 0);
         for (size_t i = 0; i < staged_blobs.size(); ++i) {
+            const auto &blob = staged_blobs[i];
+            if (solid_pack && solid_pack->dedup_enabled) {
+                BlobDedupKey key{sha256_bytes(blob.data(), blob.size()),
+                                 static_cast<uint64_t>(blob.size())};
+                auto it = solid_pack->dedup_map.find(key);
+                if (it != solid_pack->dedup_map.end()) {
+                    global_ids[i + 1u] = it->second;
+                    if (stats) {
+                        stats->blobs_deduped++;
+                        stats->dedup_saved_bytes += blob.size();
+                    }
+                    continue;
+                }
+                const uint64_t gid = (*next_blob_id)++;
+                global_ids[i + 1u] = gid;
+                uint64_t stripes = 0;
+                if (!solid_pack->append_blob(blob.data(), blob.size(), &stripes, err_out)) {
+                    return false;
+                }
+                solid_pack->dedup_map.emplace(std::move(key), gid);
+                if (stats) {
+                    stats->blobs_written++;
+                    stats->stripes_written += stripes;
+                    stats->blob_payload_bytes += blob.size();
+                }
+                continue;
+            }
+
             const uint64_t gid = (*next_blob_id)++;
             global_ids[i + 1u] = gid;
             uint64_t stripes = 0;
             if (solid_pack) {
-                if (!solid_pack->append_blob(staged_blobs[i].data(), staged_blobs[i].size(),
-                                             &stripes, err_out)) {
+                if (!solid_pack->append_blob(blob.data(), blob.size(), &stripes, err_out)) {
                     return false;
                 }
             } else {
                 if (!write_blob_striped(dst_backend, gid,
-                                        staged_blobs[i].data(), staged_blobs[i].size(),
-                                        opts.stripe_bytes, created_cache, &stripes, err_out)) {
+                                        blob.data(), blob.size(),
+                                        eff_stripe, created_cache, &stripes, err_out)) {
                     return false;
                 }
             }
             if (stats) {
                 stats->blobs_written++;
                 stats->stripes_written += stripes;
-                stats->blob_payload_bytes += staged_blobs[i].size();
+                stats->blob_payload_bytes += blob.size();
             }
         }
         for (auto &sd : recipe.streams) {
@@ -434,6 +578,23 @@ bool pack_file_impl(const std::filesystem::path &src_file,
 }
 
 } // namespace
+
+size_t resolve_container_stripe_bytes(const ContainerPackOptions &opts) {
+    size_t raw = opts.stripe_bytes;
+    if (raw == 0) {
+        switch (opts.zip_ctx.profile) {
+            case PackProfile::ArchiveMax:
+                raw = kArchiveMaxContainerStripeBytes;
+                break;
+            case PackProfile::MountFast:
+            case PackProfile::MountBalanced:
+            default:
+                raw = kDefaultContainerStripeBytes;
+                break;
+        }
+    }
+    return std::max(raw, kMinStripeBytes);
+}
 
 bool pack_file_to_backend(const std::filesystem::path &src_file,
                           const std::wstring &rel_path,
@@ -488,7 +649,7 @@ bool pack_directory_to_backend(const std::filesystem::path &src_dir,
     std::sort(files.begin(), files.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
 
-    const size_t eff_stripe = std::max(opts.stripe_bytes, kMinStripeBytes);
+    const size_t eff_stripe = resolve_container_stripe_bytes(opts);
     ContainerPackStats local_stats{};
     std::set<std::wstring> created_cache;
     for (const auto &d : dirs) {
@@ -500,6 +661,7 @@ bool pack_directory_to_backend(const std::filesystem::path &src_dir,
     SolidPackWriter solid_pack;
     solid_pack.dst = dst_backend;
     solid_pack.stripe_bytes = eff_stripe;
+    solid_pack.dedup_enabled = opts.enable_blob_dedup;
     solid_pack.created_cache = &created_cache;
 
     uint64_t next_blob_id = 1u;
@@ -524,10 +686,12 @@ bool pack_directory_to_backend(const std::filesystem::path &src_dir,
         << "files_virtualized=" << local_stats.files_virtualized << "\n"
         << "files_passthrough=" << local_stats.files_passthrough << "\n"
         << "blobs_written=" << local_stats.blobs_written << "\n"
+        << "blobs_deduped=" << local_stats.blobs_deduped << "\n"
         << "stripes_written=" << local_stats.stripes_written << "\n"
         << "original_bytes=" << local_stats.original_bytes << "\n"
         << "recipe_bytes=" << local_stats.recipe_bytes << "\n"
         << "blob_payload_bytes=" << local_stats.blob_payload_bytes << "\n"
+        << "dedup_saved_bytes=" << local_stats.dedup_saved_bytes << "\n"
         << "passthrough_bytes=" << local_stats.passthrough_bytes << "\n";
     const std::string manifest = oss.str();
     if (!write_file_to_backend(dst_backend, L".plyvstr\\manifest.v1",

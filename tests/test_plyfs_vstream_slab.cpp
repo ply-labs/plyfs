@@ -352,6 +352,117 @@ int main() {
                   << " page(s) and preserved 100% bit-exact VirtualStream synthesis\n";
     }
 
+    // Verify PackProfile stripe sizing resolution
+    {
+        ContainerPackOptions po{};
+        po.stripe_bytes = 0;
+        po.zip_ctx.profile = PackProfile::MountFast;
+        check(resolve_container_stripe_bytes(po) == kDefaultContainerStripeBytes,
+              "MountFast resolves to 4 MiB stripe");
+        po.zip_ctx.profile = PackProfile::MountBalanced;
+        check(resolve_container_stripe_bytes(po) == kDefaultContainerStripeBytes,
+              "MountBalanced resolves to 4 MiB stripe");
+        po.zip_ctx.profile = PackProfile::ArchiveMax;
+        check(resolve_container_stripe_bytes(po) == kArchiveMaxContainerStripeBytes,
+              "ArchiveMax resolves to 16 MiB stripe");
+        po.stripe_bytes = 256u * 1024u;
+        check(resolve_container_stripe_bytes(po) == 256u * 1024u,
+              "explicit stripe_bytes overrides PackProfile");
+    }
+
+#if defined(PLYFS_VSTREAM_HAS_ZLIB)
+    // Verify cross-file & cross-zlib-level content-addressed blob deduplication
+    {
+        const fs::path dedup_src = work / "dedup_src";
+        const fs::path dedup_slab_on = work / "dedup_on.slab";
+        const fs::path dedup_slab_off = work / "dedup_off.slab";
+
+        std::vector<uint8_t> shared_payload(32u * 1024u);
+        for (size_t i = 0; i < shared_payload.size(); ++i) {
+            shared_payload[i] = static_cast<uint8_t>((i * 37u + (i / 13u)) & 0xFFu);
+        }
+        std::vector<uint8_t> unique_payload(12u * 1024u);
+        for (size_t i = 0; i < unique_payload.size(); ++i) {
+            unique_payload[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+        }
+
+        // Same plaintext compressed at DIFFERENT zlib levels (L1 vs L9) + intra-ZIP duplicate
+        const auto zip_v1 = build_synthetic_zip({
+            {"res/shared_a.bin", shared_payload, true, 1},
+            {"res/shared_dup.bin", shared_payload, true, 6},
+            {"res/unique_v1.bin", unique_payload, true, 6},
+        });
+        const auto zip_v2 = build_synthetic_zip({
+            {"res/shared_a.bin", shared_payload, true, 9},
+            {"res/unique_v1.bin", unique_payload, true, 3},
+        });
+        const auto gz_l1 = gzip_bytes(shared_payload, 1);
+        const auto gz_l9 = gzip_bytes(shared_payload, 9);
+
+        write_file_bytes(dedup_src / "v1" / "app.jar", zip_v1);
+        write_file_bytes(dedup_src / "v2" / "app.jar", zip_v2);
+        write_file_bytes(dedup_src / "logs" / "a.gz", gz_l1);
+        write_file_bytes(dedup_src / "logs" / "b.gz", gz_l9);
+
+        ContainerPackStats st_on{};
+        ContainerPackStats st_off{};
+        std::string derr;
+
+        {
+            auto slab_on = plyfs::make_slab_backend(dedup_slab_on.wstring());
+            check(slab_on != nullptr, "create dedup_on slab");
+            ContainerPackOptions opts_on{};
+            opts_on.stripe_bytes = 64u * 1024u;
+            opts_on.enable_blob_dedup = true;
+            opts_on.zip_ctx.requested_mode = RoutingMode::Exact;
+            check(pack_directory_to_backend(dedup_src, slab_on.get(), opts_on, &st_on, &derr),
+                  "pack_directory_to_backend (dedup ON)");
+            check(plyfs::slab_backend_write_footer(slab_on.get()), "write footer dedup_on slab");
+            check(plyfs::slab_backend_sync(slab_on.get()), "sync dedup_on slab");
+        }
+        {
+            auto slab_off = plyfs::make_slab_backend(dedup_slab_off.wstring());
+            check(slab_off != nullptr, "create dedup_off slab");
+            ContainerPackOptions opts_off{};
+            opts_off.stripe_bytes = 64u * 1024u;
+            opts_off.enable_blob_dedup = false;
+            opts_off.zip_ctx.requested_mode = RoutingMode::Exact;
+            check(pack_directory_to_backend(dedup_src, slab_off.get(), opts_off, &st_off, &derr),
+                  "pack_directory_to_backend (dedup OFF)");
+            check(plyfs::slab_backend_write_footer(slab_off.get()), "write footer dedup_off slab");
+            check(plyfs::slab_backend_sync(slab_off.get()), "sync dedup_off slab");
+        }
+
+        // 7 total streams across 4 files, only 2 unique plaintexts -> 2 blobs written, 5 deduped!
+        check(st_off.blobs_deduped == 0u && st_off.dedup_saved_bytes == 0u,
+              "dedup OFF records zero deduped blobs");
+        check(st_on.blobs_deduped >= 5u, "dedup ON deduplicated >= 5 cross-file/cross-level blobs");
+        check(st_on.blobs_written + st_on.blobs_deduped == st_off.blobs_written,
+              "written + deduped equals undeduplicated blob count");
+        check(st_on.blob_payload_bytes + st_on.dedup_saved_bytes == st_off.blob_payload_bytes,
+              "payload + saved equals undeduplicated payload bytes");
+        check(st_on.dedup_saved_bytes >= 4u * shared_payload.size(),
+              "dedup saved >= 4x shared_payload bytes");
+        check(fs::file_size(dedup_slab_on) < fs::file_size(dedup_slab_off),
+              "deduplicated .slab container is strictly smaller on disk");
+
+        // Mount deduplicated .slab read-only and verify 100% bit-exact synthesis across all levels
+        std::shared_ptr<Backend> slab_ro(plyfs::make_slab_backend_readonly(dedup_slab_on.wstring()));
+        check(slab_ro != nullptr, "open dedup_on slab read-only");
+        VirtualStreamContainerBackend vcb(slab_ro);
+        check(read_all_backend(vcb, L"v1\\app.jar") == zip_v1, "dedup v1/app.jar (L1+L6) 100% bit-exact");
+        check(read_all_backend(vcb, L"v2\\app.jar") == zip_v2, "dedup v2/app.jar (L9+L3) 100% bit-exact");
+        check(read_all_backend(vcb, L"logs\\a.gz") == gz_l1, "dedup logs/a.gz (L1) 100% bit-exact");
+        check(read_all_backend(vcb, L"logs\\b.gz") == gz_l9, "dedup logs/b.gz (L9) 100% bit-exact");
+
+        std::cout << "[PASS] Cross-file content dedup verified (blobs=" << st_on.blobs_written
+                  << ", deduped=" << st_on.blobs_deduped
+                  << ", saved_bytes=" << st_on.dedup_saved_bytes
+                  << ", slab_on=" << fs::file_size(dedup_slab_on)
+                  << " B vs slab_off=" << fs::file_size(dedup_slab_off) << " B)\n";
+    }
+#endif
+
     fs::remove_all(work, ec);
     std::cout << "[PASS] test_plyfs_vstream_slab ALL CHECKS PASSED (files=" << pstats.files_total
               << ", virtualized=" << pstats.files_virtualized

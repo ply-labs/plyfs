@@ -19,14 +19,19 @@ namespace plyfs {
 namespace vstream {
 
 inline constexpr size_t kDefaultContainerStripeBytes = 4u * 1024u * 1024u; // 4 MiB (keeps PLYSLAB3 strictly single-file)
+inline constexpr size_t kArchiveMaxContainerStripeBytes = 16u * 1024u * 1024u; // 16 MiB for PackProfile::ArchiveMax
 inline constexpr uint64_t kMaxRecipeFileBytes = 64u * 1024u * 1024u;
 
 struct ContainerPackOptions {
-    size_t stripe_bytes = kDefaultContainerStripeBytes;
+    size_t stripe_bytes = 0; // 0 => profile-selected (4 MiB MountFast/MountBalanced, 16 MiB ArchiveMax)
     uint64_t min_virtualize_bytes = 512u;
+    bool enable_blob_dedup = true; // cross-file & intra-file content-addressed blob deduplication
     ZipRoutingContext zip_ctx{};
     PreflateDecodeFn preflate_decode = nullptr;
 };
+
+/** Resolve effective solid-pack stripe size from explicit stripe_bytes or zip_ctx.profile. */
+size_t resolve_container_stripe_bytes(const ContainerPackOptions &opts);
 
 struct ContainerPackStats {
     uint64_t dirs_created = 0;
@@ -34,10 +39,12 @@ struct ContainerPackStats {
     uint64_t files_virtualized = 0;
     uint64_t files_passthrough = 0;
     uint64_t blobs_written = 0;
+    uint64_t blobs_deduped = 0;
     uint64_t stripes_written = 0;
     uint64_t original_bytes = 0;
     uint64_t recipe_bytes = 0;
     uint64_t blob_payload_bytes = 0;
+    uint64_t dedup_saved_bytes = 0;
     uint64_t passthrough_bytes = 0;
 };
 
