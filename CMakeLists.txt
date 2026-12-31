@@ -305,8 +305,10 @@ if(PLYFS_BUILD_VSTREAM)
         "${UNIONFS_ROOT}/src/vstream/stream_scanners.cpp"
         "${UNIONFS_ROOT}/src/vstream/vstream_backend.cpp"
         "${UNIONFS_ROOT}/src/vstream/vstream_container.cpp"
+        "${UNIONFS_ROOT}/src/vstream/vstream_c.cpp"
     )
     target_include_directories(plyfs-vstream PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/include>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vstream>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vfsbridge>
@@ -332,6 +334,44 @@ if(PLYFS_BUILD_VSTREAM)
     endif()
     add_library(plyfs::vstream ALIAS plyfs-vstream)
 
+    if(PLYFS_BUILD_SHARED)
+        add_library(plyfs-vstream-shared SHARED
+            "${UNIONFS_ROOT}/src/vstream/vstream_recipe.cpp"
+            "${UNIONFS_ROOT}/src/vstream/vstream_view.cpp"
+            "${UNIONFS_ROOT}/src/vstream/zip_scanner.cpp"
+            "${UNIONFS_ROOT}/src/vstream/stream_scanners.cpp"
+            "${UNIONFS_ROOT}/src/vstream/vstream_backend.cpp"
+            "${UNIONFS_ROOT}/src/vstream/vstream_container.cpp"
+            "${UNIONFS_ROOT}/src/vstream/vstream_c.cpp"
+        )
+        target_compile_definitions(plyfs-vstream-shared PRIVATE PLYFS_VSTREAM_BUILD_SHARED=1)
+        set_target_properties(plyfs-vstream-shared PROPERTIES OUTPUT_NAME "plyfs_vstream")
+        if(WIN32)
+            set_target_properties(plyfs-vstream-shared PROPERTIES PREFIX "")
+        endif()
+        target_include_directories(plyfs-vstream-shared PUBLIC
+            $<BUILD_INTERFACE:${UNIONFS_ROOT}/include>
+            $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+            $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vstream>
+            $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vfsbridge>
+        )
+        if(ZLIB_FOUND)
+            target_link_libraries(plyfs-vstream-shared PUBLIC ZLIB::ZLIB)
+            target_compile_definitions(plyfs-vstream-shared PUBLIC PLYFS_VSTREAM_HAS_ZLIB=1)
+        endif()
+        if(BZIP2_FOUND)
+            target_link_libraries(plyfs-vstream-shared PUBLIC BZip2::BZip2)
+            target_compile_definitions(plyfs-vstream-shared PUBLIC PLYFS_VSTREAM_HAS_BZIP2=1)
+        elseif(UNIX)
+            target_link_libraries(plyfs-vstream-shared PUBLIC ${CMAKE_DL_LIBS})
+        endif()
+        if(MSVC)
+            target_compile_options(plyfs-vstream-shared PRIVATE /W4 /WX)
+        else()
+            target_compile_options(plyfs-vstream-shared PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endif()
+
     if(PLYFS_BUILD_TESTS)
         add_executable(test_plyfs_vstream
             "${UNIONFS_ROOT}/tests/test_plyfs_vstream.cpp"
@@ -343,6 +383,22 @@ if(PLYFS_BUILD_VSTREAM)
             target_compile_options(test_plyfs_vstream PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
         add_test(NAME test_plyfs_vstream COMMAND test_plyfs_vstream)
+
+        add_executable(test_plyfs_vstream_c11
+            "${UNIONFS_ROOT}/tests/test_plyfs_vstream_c11.c"
+        )
+        target_link_libraries(test_plyfs_vstream_c11 PRIVATE plyfs::vstream)
+        if(MSVC)
+            target_compile_options(test_plyfs_vstream_c11 PRIVATE /TC /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_vstream_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        set_target_properties(test_plyfs_vstream_c11 PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+        )
+        add_test(NAME test_plyfs_vstream_c11 COMMAND test_plyfs_vstream_c11)
 
         add_executable(test_plyfs_vstream_slab
             "${UNIONFS_ROOT}/tests/test_plyfs_vstream_slab.cpp"
