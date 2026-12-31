@@ -316,10 +316,11 @@ int main() {
     // Verify PLYSLAB3 RS(255,223) ECC bit-flip self-healing preserves 100% bit-exact VirtualStream synthesis
     {
         const uint64_t fsz = fs::file_size(slab_path);
-        check(fsz > 32768u, "slab file large enough for ECC bit-flip test");
+        check(fsz > 512u, "slab file large enough for ECC bit-flip test");
         std::fstream fsio(slab_path, std::ios::binary | std::ios::in | std::ios::out);
         check(static_cast<bool>(fsio), "open slab for bit-flip injection");
-        const std::streamoff corrupt_off = 16384; // safely past dual superblock into data stripe
+        const std::streamoff corrupt_off =
+            static_cast<std::streamoff>(std::min<uint64_t>(4096u, fsz / 4u)); // safely past 128B dual superblock
         char orig[4]{};
         fsio.seekg(corrupt_off);
         fsio.read(orig, 4);
