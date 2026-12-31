@@ -307,6 +307,16 @@ if (Test-Path -LiteralPath (Join-Path $bin 'libz-1.dll') -PathType Leaf) {
 if (Test-Path -LiteralPath (Join-Path $bin 'libcrypto-4-x64.dll') -PathType Leaf) {
     [void]$allowedBinDlls.Add('libcrypto-4-x64.dll')
 }
+foreach ($adr005Dll in @('plyfs_vstream.dll', 'plyfs_cas.dll')) {
+    $adr005Path = Join-Path $bin $adr005Dll
+    if (Test-Path -LiteralPath $adr005Path -PathType Leaf) {
+        Assert-RegularFile $adr005Path
+        if ($RequireSigned) {
+            Assert-Signed $adr005Path
+        }
+        [void]$allowedBinDlls.Add($adr005Dll)
+    }
+}
 if ($ExpectDwarfsSectionReader) {
     [void]$allowedBinDlls.Add('dwarfs.dll')
     foreach ($extraReaderDll in @($AllowedReaderRuntimeDlls)) {

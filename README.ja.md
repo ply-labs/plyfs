@@ -4,16 +4,16 @@
 
 [English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-[Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[Website](https://ply-labs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
-> **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
-> - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + WinFsp 2.2 優先エンジン & GPL プラグイン + 設定 UI / 右クリック「同階層マウント」): `irm https://plyfs.github.io/install-full.ps1 | iex`
-> - Windows 10 1809+ / 11 (純 MIT CLI・UAC 不要): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (`glibc >= 2.28` / 汎用 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
-> - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (または `brew install plyfs/tap/cowgit`)
-> - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.7.0-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.7.0_amd64.deb` / `sudo dnf install ./plyfs-0.7.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.7.0-x86_64.apk`
+> **10 秒インストール**（[**Releases**](https://github.com/ply-labs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
+> - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + WinFsp 2.2 優先エンジン & GPL プラグイン + 設定 UI / 右クリック「同階層マウント」): `irm https://ply-labs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (純 MIT CLI・UAC 不要): `irm https://ply-labs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 汎用 `static`) & macOS `13.0+` Universal: `curl -fsSL https://ply-labs.github.io/install.sh | sh`
+> - macOS / Linuxbrew (Homebrew): `brew install ply-labs/tap/plyfs` (または `brew install ply-labs/tap/cowgit`)
+> - Windows (Scoop): `scoop bucket add plyfs https://github.com/ply-labs/scoop-bucket && scoop install plyfs`
+> - Windows (インストーラ): [**Releases**](https://github.com/ply-labs/plyfs/releases) から `plyfs-setup-0.7.2-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.7.2_amd64.deb` / `sudo dnf install ./plyfs-0.7.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.7.2-x86_64.apk`
 > - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応、`WinFsp 2.2 > Dokany 2 > ProjFS` + ネイティブ設定 UI `plyfs settings`)、Linux `glibc >= 2.28` & ゼロ依存 `static` (`x86_64`/`arm64`, 旧 glibc 環境では `install.sh` が自動で `static` にフォールバック; 非 root FUSE3 マウント・`mount -t plyfs`/`/etc/fstab` (`mount.plyfs`)・実験的 `--rw` 直接書込・動的 `.so` プラグインロードおよび `cowgit` 検証済み)、macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは Wave-2 予定)
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)
@@ -48,9 +48,9 @@ flowchart LR
 
 ## 主な対応フォーマット（28 種類以上）
 
-- **純 MIT コンテナ・アーカイブ**（[`plyfs-backends`](https://github.com/plyfs/plyfs-backends)）：`APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS (v4.0: gzip/xz/lz4/zstd)`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP, --rw)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `SFTP / SSHFS (sftp://)`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (実験的)`。
+- **純 MIT コンテナ・アーカイブ**（[`plyfs-backends`](https://github.com/ply-labs/plyfs-backends)）：`APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS (v4.0: gzip/xz/lz4/zstd)`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP, --rw)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `SFTP / SSHFS (sftp://)`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (実験的)`。
 - **セキュリティ検証**：20 個のコアパーサ・パスサニタイザが Clang 19 **`libFuzzer + ASan/UBSan` 各 100 万回（合計 2,000 万回）** でクラッシュ・UB ゼロを達成しています。
-- **任意 GPL/LGPL プラグイン**（[`plyfs-plugins-gpl`](https://github.com/plyfs/plyfs-plugins-gpl)）：`DwarFS (.dwarfs)`, `NTFS (ntfs-3g)`, `Ext4 (fuse2fs)`, `WinFsp` / `Dokany 2` フロントエンド。
+- **任意 GPL/LGPL プラグイン**（[`plyfs-plugins-gpl`](https://github.com/ply-labs/plyfs-plugins-gpl)）：`DwarFS (.dwarfs)`, `NTFS (ntfs-3g)`, `Ext4 (fuse2fs)`, `WinFsp` / `Dokany 2` フロントエンド。
 
 ### 書庫のランダムアクセス性能と変換ガイド
 
@@ -90,4 +90,4 @@ mount -t plyfs assets/demo-qcow2-iso.qcow2 /tmp/mnt # Linux 標準 mount(8) / /e
 
 ## CowGit & Wave-2 ロードマップ投票
 
-**CowGit（ゼロコピー APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW サンドボックス＆ワークツリー + 11 ツール MCP：[ガイド](https://plyfs.github.io/agents/)）**、**ネイティブ設定 UI（`plyfs settings`）**、**Seekable Zstd**、および **AI エージェント向け統合プラグイン（[`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md)）** は `v0.7.0` で利用可能です。次期 Wave-2 で優先すべき機能（**PlyFS Desktop GUI**、**macOS `FSKit` ネイティブマウント**、**ソリッド書庫の高速ランダムアクセス**、**さらなる書き込み対応 FS**）について、GitHub Discussions の投票にぜひご参加ください！
+**CowGit（ゼロコピー APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW サンドボックス＆ワークツリー + 11 ツール MCP：[ガイド](https://ply-labs.github.io/agents/)）**、**ネイティブ設定 UI（`plyfs settings`）**、**Seekable Zstd**、および **AI エージェント向け統合プラグイン（[`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md)）** は `v0.7.2` で利用可能です。次期 Wave-2 で優先すべき機能（**PlyFS Desktop GUI**、**macOS `FSKit` ネイティブマウント**、**ソリッド書庫の高速ランダムアクセス**、**さらなる書き込み対応 FS**）について、GitHub Discussions の投票にぜひご参加ください！

@@ -354,6 +354,11 @@ jobs:
           cmake "-DLIB_PATH=$casDll" "-DVERSION=$ver" "-DOUT_PATH=$casOut" -P plyfs/cmake/generate_cas_manifest.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mitZip = "dist\plyfs-windows-x64-mit-$ver.zip"
+          $mitZipSha = "$mitZip.sha256"
+          if (-not (Test-Path -LiteralPath $mitZip -PathType Leaf)) { throw "Missing MIT portable zip: $mitZip" }
+          if (-not (Test-Path -LiteralPath $mitZipSha -PathType Leaf)) { throw "Missing MIT portable zip sha256: $mitZipSha" }
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
             foreach ($p in @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe')) {

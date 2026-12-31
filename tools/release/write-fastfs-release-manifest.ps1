@@ -172,6 +172,12 @@ function Add-FileEntry(
 foreach ($ownName in @($licManifest.own_bin_files)) {
     $null = Add-FileEntry ("bin/$ownName") 'first_party_bin' $true 'sign' $true
 }
+foreach ($adr005Dll in @('plyfs_vstream.dll', 'plyfs_cas.dll')) {
+    if ((Test-Path -LiteralPath (Join-Path $binDir $adr005Dll) -PathType Leaf) -and
+        (-not $registeredRelPaths.Contains("bin/$adr005Dll"))) {
+        $null = Add-FileEntry ("bin/$adr005Dll") 'first_party_bin' $true 'sign' $false
+    }
+}
 
 foreach ($pluginName in $expectedPlugins) {
     Assert-Condition ($pmRecords.ContainsKey($pluginName)) "plugins.manifest 缺少插件: $pluginName"
