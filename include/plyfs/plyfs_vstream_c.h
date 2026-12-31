@@ -18,6 +18,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_WIN32)
+#if defined(PLYFS_VSTREAM_BUILD_SHARED)
+#define PLYFS_VSTREAM_API __declspec(dllexport)
+#elif defined(PLYFS_VSTREAM_USE_SHARED)
+#define PLYFS_VSTREAM_API __declspec(dllimport)
+#else
+#define PLYFS_VSTREAM_API
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define PLYFS_VSTREAM_API __attribute__((visibility("default")))
+#else
+#define PLYFS_VSTREAM_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -112,16 +126,16 @@ typedef int (*plyfs_vstream_blob_read_fn)(void *user_ctx,
                                           size_t *out_bytes_read);
 
 /** Populate `out_layout` with compiled struct sizes and field offsets for fail-closed ABI checks. */
-int plyfs_vstream_query_abi_layout(plyfs_vstream_abi_layout_t *out_layout);
+PLYFS_VSTREAM_API int plyfs_vstream_query_abi_layout(plyfs_vstream_abi_layout_t *out_layout);
 
 /** Initialize `opts` with library defaults and `struct_size`. */
-void plyfs_vstream_pack_opts_init(plyfs_vstream_pack_opts_t *opts);
+PLYFS_VSTREAM_API void plyfs_vstream_pack_opts_init(plyfs_vstream_pack_opts_t *opts);
 
 /**
  * Validate a complete `PLYVSTR1` recipe buffer (40-byte header + exact wire size).
  * @return 0 on success, -EINVAL / -EBADMSG / -ENOTSUP on malformed or unsupported input.
  */
-int plyfs_vstream_probe_recipe_bytes(const uint8_t *data,
+PLYFS_VSTREAM_API int plyfs_vstream_probe_recipe_bytes(const uint8_t *data,
                                      size_t len,
                                      plyfs_vstream_recipe_info_t *out_info);
 
@@ -133,7 +147,7 @@ int plyfs_vstream_probe_recipe_bytes(const uint8_t *data,
  * @param out_stats Optional statistics output (may be NULL).
  * @return 0 on success, negative POSIX errno on failure.
  */
-int plyfs_vstream_pack_dir(const char *src_dir_utf8,
+PLYFS_VSTREAM_API int plyfs_vstream_pack_dir(const char *src_dir_utf8,
                            const char *dst_dir_utf8,
                            const plyfs_vstream_pack_opts_t *opts,
                            plyfs_vstream_pack_stats_t *out_stats);
@@ -145,25 +159,25 @@ int plyfs_vstream_pack_dir(const char *src_dir_utf8,
  * @param per_file_cache_bytes Bounded LRU stream cache per virtual file (0 => 16 MiB default).
  * @return 0 on success, negative POSIX errno on failure.
  */
-int plyfs_vstream_open_dir(const char *root_dir_utf8,
+PLYFS_VSTREAM_API int plyfs_vstream_open_dir(const char *root_dir_utf8,
                            size_t per_file_cache_bytes,
                            plyfs_vstream_mount_t **out_mount);
 
 /** Close and release a mounted container handle. Safe to call with NULL. */
-void plyfs_vstream_close_mount(plyfs_vstream_mount_t *mount);
+PLYFS_VSTREAM_API void plyfs_vstream_close_mount(plyfs_vstream_mount_t *mount);
 
 /** Stat a UTF-8 relative path inside a mounted container (`.plyvstr/` returns -ENOENT). */
-int plyfs_vstream_stat(plyfs_vstream_mount_t *mount,
+PLYFS_VSTREAM_API int plyfs_vstream_stat(plyfs_vstream_mount_t *mount,
                        const char *rel_path_utf8,
                        plyfs_vstream_stat_t *out_stat);
 
 /** Open a file inside a mounted container for read-only `pread`. */
-int plyfs_vstream_open_file(plyfs_vstream_mount_t *mount,
+PLYFS_VSTREAM_API int plyfs_vstream_open_file(plyfs_vstream_mount_t *mount,
                             const char *rel_path_utf8,
                             plyfs_vstream_file_t **out_file);
 
 /** Read up to `size` bytes at `offset` into caller-allocated `buf`. */
-int plyfs_vstream_pread(plyfs_vstream_mount_t *mount,
+PLYFS_VSTREAM_API int plyfs_vstream_pread(plyfs_vstream_mount_t *mount,
                         plyfs_vstream_file_t *file,
                         void *buf,
                         size_t size,
@@ -171,14 +185,14 @@ int plyfs_vstream_pread(plyfs_vstream_mount_t *mount,
                         size_t *out_bytes_read);
 
 /** Close a file handle opened from `mount`. Safe to call with NULL. */
-void plyfs_vstream_close_file(plyfs_vstream_mount_t *mount,
+PLYFS_VSTREAM_API void plyfs_vstream_close_file(plyfs_vstream_mount_t *mount,
                               plyfs_vstream_file_t *file);
 
 /**
  * Open a standalone single-file `VirtualStreamView` from an in-memory `PLYVSTR1` recipe
  * and a caller-supplied blob reader callback (e.g. backed by `PLYSLAB3` or CAS).
  */
-int plyfs_vstream_open_recipe_view(const uint8_t *recipe_bytes,
+PLYFS_VSTREAM_API int plyfs_vstream_open_recipe_view(const uint8_t *recipe_bytes,
                                    size_t recipe_len,
                                    plyfs_vstream_blob_read_fn blob_reader,
                                    void *user_ctx,
@@ -186,18 +200,18 @@ int plyfs_vstream_open_recipe_view(const uint8_t *recipe_bytes,
                                    plyfs_vstream_view_t **out_view);
 
 /** Query the synthesized virtual file size of a `plyfs_vstream_view_t`. */
-int plyfs_vstream_view_size(const plyfs_vstream_view_t *view,
+PLYFS_VSTREAM_API int plyfs_vstream_view_size(const plyfs_vstream_view_t *view,
                             uint64_t *out_virtual_size);
 
 /** Random-access read from a `plyfs_vstream_view_t` into caller-allocated `buf`. */
-int plyfs_vstream_view_pread(plyfs_vstream_view_t *view,
+PLYFS_VSTREAM_API int plyfs_vstream_view_pread(plyfs_vstream_view_t *view,
                              void *buf,
                              size_t size,
                              uint64_t offset,
                              size_t *out_bytes_read);
 
 /** Close and release a `plyfs_vstream_view_t`. Safe to call with NULL. */
-void plyfs_vstream_view_close(plyfs_vstream_view_t *view);
+PLYFS_VSTREAM_API void plyfs_vstream_view_close(plyfs_vstream_view_t *view);
 
 #ifdef __cplusplus
 }
