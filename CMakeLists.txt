@@ -181,15 +181,16 @@ if(PLYFS_BUILD_TESTS)
         "int main(void) {\n"
         "    uint32_t ver = plyfs_abi_version();\n"
         "    uint64_t caps = plyfs_layer_capabilities();\n"
+        "    plyfs_vfs_abi_layout_t layout;\n"
+        "    plyfs_error_t lrc = plyfs_query_abi_layout(&layout);\n"
         "    plyfs_vfs_open_opts_t vopts;\n"
         "    plyfs_mount_opts_t mopts;\n"
         "    plyfs_fuse_mount_opts_t fopts;\n"
         "    plyfs_vfs_open_opts_init(&vopts);\n"
         "    plyfs_mount_opts_init(&mopts);\n"
         "    plyfs_fuse_mount_opts_init(&fopts);\n"
-        "    (void)caps;\n"
-        "    printf(\"plyfs c11 abi=0x%08x\\n\", (unsigned)ver);\n"
-        "    return (ver == PLYFS_ABI_VERSION_CURRENT && vopts.version == PLYFS_VFS_ABI_VERSION) ? 0 : 1;\n"
+        "    printf(\"plyfs c11 abi=0x%08x layout=%uB caps=0x%llx\\n\", (unsigned)ver, (unsigned)layout.struct_size, (unsigned long long)layout.layer_capabilities);\n"
+        "    return (lrc == PLYFS_OK && ver == PLYFS_ABI_VERSION_CURRENT && layout.abi_version == ver && layout.struct_size == sizeof(plyfs_vfs_abi_layout_t) && layout.layer_capabilities == caps && vopts.version == PLYFS_VFS_ABI_VERSION) ? 0 : 1;\n"
         "}\n"
     )
     add_executable(test_plyfs_c11
@@ -207,6 +208,17 @@ if(PLYFS_BUILD_TESTS)
         C_EXTENSIONS OFF
     )
     add_test(NAME test_plyfs_c11 COMMAND test_plyfs_c11)
+
+    if(PLYFS_BUILD_SHARED AND EXISTS "${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake")
+        add_test(
+            NAME test_plyfs_vfs_manifest_gen
+            COMMAND "${CMAKE_COMMAND}"
+                "-DLIB_PATH=$<TARGET_FILE:plyfs>"
+                "-DVERSION=${PROJECT_VERSION}"
+                "-DOUT_PATH=${CMAKE_CURRENT_BINARY_DIR}/plugins.d/plyfs.toml"
+                "-P" "${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake"
+        )
+    endif()
 endif()
 
 if(PLYFS_BUILD_BROKER)

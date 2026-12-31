@@ -162,6 +162,18 @@ typedef struct plyfs_open_request_t {
     const plyfs_extension_header_t *extensions;
 } plyfs_open_request_t;
 
+typedef struct plyfs_vfs_abi_layout_t {
+    uint32_t abi_version;        /* PLYFS_ABI_VERSION_CURRENT (0x00010000) */
+    uint32_t struct_size;        /* sizeof(plyfs_vfs_abi_layout_t) == 40 */
+    uint32_t ext_header_size;    /* sizeof(plyfs_extension_header_t) */
+    uint32_t impl_ops_size;      /* sizeof(plyfs_impl_ops_t) */
+    uint32_t impl_desc_size;     /* sizeof(plyfs_implementation_desc_t) */
+    uint32_t impl_info_size;     /* sizeof(plyfs_implementation_info_t) */
+    uint32_t open_req_size;      /* sizeof(plyfs_open_request_t) */
+    uint32_t pointer_size;       /* sizeof(void *) */
+    uint64_t layer_capabilities; /* PLYFS_LAYER_CAP_KNOWN_MASK */
+} plyfs_vfs_abi_layout_t;
+
 typedef struct plyfs_instance_t plyfs_instance_t;
 
 /* ------------------------------------------------------------------ */
@@ -169,6 +181,7 @@ typedef struct plyfs_instance_t plyfs_instance_t;
 /* ------------------------------------------------------------------ */
 
 PLYFS_API uint32_t plyfs_abi_version(void);
+PLYFS_API plyfs_error_t plyfs_query_abi_layout(plyfs_vfs_abi_layout_t *out);
 PLYFS_API uint64_t plyfs_layer_capabilities(void);
 PLYFS_API const char *plyfs_error_name(plyfs_error_t err);
 
