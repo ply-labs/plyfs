@@ -1,7 +1,10 @@
 #include "shell_runtime.h"
 #include "settings_dialog.h"
 #include "../runtime/config/adjacent_mount_registry.h"
+#include "../runtime/config/mount_ux_helpers.h"
+#include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <cerrno>
 #include <iterator>
@@ -44,6 +47,22 @@ std::wstring utf8_to_wide_lossy(const std::string &s) {
     std::wstring out(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
+}
+
+bool open_folder_in_explorer(const std::wstring &path) {
+    if (path.empty()) return false;
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool need_uninit = SUCCEEDED(hr);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
+    SHELLEXECUTEINFOW open{};
+    open.cbSize = sizeof(open);
+    open.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    open.lpVerb = L"explore";
+    open.lpFile = path.c_str();
+    open.nShow = SW_SHOWNORMAL;
+    const bool ok = ShellExecuteExW(&open) != FALSE;
+    if (need_uninit) CoUninitialize();
+    return ok;
 }
 
 DWORD run_plyfs_cli_hidden(const std::wstring &product_dir,
@@ -97,6 +116,111 @@ DWORD run_plyfs_cli_hidden(const std::wstring &product_dir,
     return exit_code;
 }
 
+std::wstring active_mounts_tsv_path() {
+    PWSTR local_app = nullptr;
+    std::wstring root;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app)) && local_app) {
+        root = local_app;
+        CoTaskMemFree(local_app);
+    }
+    if (root.empty()) {
+        wchar_t buf[MAX_PATH + 1]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) root.assign(buf, n);
+    }
+    if (root.empty()) return {};
+    if (root.back() != L'\\') root.push_back(L'\\');
+    return root + L"PlyFS\\runtime\\active-mounts.v1.tsv";
+}
+
+std::vector<plyfs::ux::ActiveMountEntry> load_active_mounts_snapshot(
+    const std::wstring &product_dir) {
+    // Trigger a quick live list to synchronize active-mounts.v1.tsv with the service.
+    (void)run_plyfs_cli_hidden(product_dir, L"ls", nullptr);
+    const std::wstring path = active_mounts_tsv_path();
+    if (path.empty()) return {};
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    std::string content;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        if (content.size() < 4 * 1024 * 1024) {
+            content.append(buf, got);
+        }
+    }
+    CloseHandle(h);
+    return plyfs::ux::parse_active_mounts_tsv(content);
+}
+
+enum class MultiMountChoice { Cancel, UnmountAll, OpenSettings };
+
+MultiMountChoice show_multi_mount_unmount_dialog(
+    bool zh,
+    const std::vector<plyfs::ux::ActiveMountEntry> &matches) {
+    const std::wstring count_w = std::to_wstring(matches.size());
+    const std::wstring main_inst = zh
+        ? (L"\u8be5\u6587\u4ef6\u5f53\u524d\u5df2\u6302\u8f7d\u5230 " + count_w + L" \u4e2a\u76ee\u5f55\uff1a")
+        : (L"This file is currently mounted in " + count_w + L" locations:");
+    const std::wstring body = utf8_to_wide_lossy(
+        plyfs::ux::format_multi_mount_dialog_body(matches, zh));
+
+    using TaskDialogIndirectFn = HRESULT (WINAPI *)(
+        const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    HMODULE comctl = LoadLibraryW(L"comctl32.dll");
+    auto fn = comctl
+        ? reinterpret_cast<TaskDialogIndirectFn>(
+              GetProcAddress(comctl, "TaskDialogIndirect"))
+        : nullptr;
+    if (fn != nullptr) {
+        constexpr int kBtnUnmountAll = 1001;
+        constexpr int kBtnSettings = 1002;
+        const std::wstring btn_unmount = zh
+            ? (L"\u5168\u90e8\u5378\u8f7d (" + count_w + L")")
+            : (L"Unmount All (" + count_w + L")");
+        const std::wstring btn_settings = zh
+            ? L"\u6253\u5f00 PlyFS \u8bbe\u7f6e..."
+            : L"Open PlyFS Settings...";
+        TASKDIALOG_BUTTON buttons[2] = {
+            {kBtnUnmountAll, btn_unmount.c_str()},
+            {kBtnSettings, btn_settings.c_str()},
+        };
+        TASKDIALOGCONFIG cfg{};
+        cfg.cbSize = sizeof(cfg);
+        cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        cfg.pszWindowTitle = L"PlyFS";
+        cfg.pszMainIcon = TD_INFORMATION_ICON;
+        cfg.pszMainInstruction = main_inst.c_str();
+        cfg.pszContent = body.c_str();
+        cfg.cButtons = 2;
+        cfg.pButtons = buttons;
+        cfg.nDefaultButton = kBtnUnmountAll;
+        int pressed = IDCANCEL;
+        const HRESULT hr = fn(&cfg, &pressed, nullptr, nullptr);
+        if (comctl) FreeLibrary(comctl);
+        if (SUCCEEDED(hr)) {
+            if (pressed == kBtnUnmountAll) return MultiMountChoice::UnmountAll;
+            if (pressed == kBtnSettings) return MultiMountChoice::OpenSettings;
+            return MultiMountChoice::Cancel;
+        }
+    } else if (comctl) {
+        FreeLibrary(comctl);
+    }
+
+    // Fallback when Common Controls v6 TaskDialogIndirect is unavailable.
+    std::wstring fallback = main_inst + L"\n\n" + body + L"\n";
+    fallback += zh
+        ? L"\u662f\u5426\u4e00\u6b21\u6027\u5378\u8f7d\u4e0a\u8ff0\u5168\u90e8\u6302\u8f7d\uff1f"
+        : L"Unmount all of the above mounts now?";
+    const int res = MessageBoxW(
+        nullptr, fallback.c_str(), L"PlyFS",
+        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST);
+    return res == IDYES ? MultiMountChoice::UnmountAll : MultiMountChoice::Cancel;
+}
+
 bool pick_folder_dialog(bool zh, std::wstring *selected_folder) {
     if (selected_folder) selected_folder->clear();
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -145,6 +269,21 @@ int wmain(int argc, wchar_t **argv) {
         const bool zh = ui_is_zh();
         const std::wstring prod = fastfs::shell::module_directory(nullptr);
         const std::wstring source = fastfs::shell::canonicalize_local_path(argv[2]);
+
+        // Idempotent reuse: if this source already has an active sibling mount in the
+        // same parent directory, focus/open it instead of creating a duplicate folder.
+        const auto active = load_active_mounts_snapshot(prod);
+        const std::string existing_u8 = plyfs::ux::find_existing_adjacent_mount(
+            active, plyfs::adjacent::wide_to_utf8(source));
+        if (!existing_u8.empty()) {
+            const std::wstring existing_dir = utf8_to_wide_lossy(existing_u8);
+            const DWORD attrs = GetFileAttributesW(existing_dir.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return open_folder_in_explorer(existing_dir) ? 0 : 1;
+            }
+        }
+
         const std::wstring target_dir = fastfs::shell::compute_adjacent_mount_path(source);
         if (target_dir.empty() || !CreateDirectoryW(target_dir.c_str(), nullptr)) {
             const wchar_t *msg = zh
@@ -204,8 +343,47 @@ int wmain(int argc, wchar_t **argv) {
         (wcscmp(argv[1], L"--unmount-source") == 0 || wcscmp(argv[1], L"--unmount-dir") == 0) &&
         argv[2] && *argv[2]) {
         const bool zh = ui_is_zh();
+        const bool is_unmount_source = (wcscmp(argv[1], L"--unmount-source") == 0);
         const std::wstring prod = fastfs::shell::module_directory(nullptr);
         const std::wstring target = fastfs::shell::canonicalize_local_path(argv[2]);
+
+        if (is_unmount_source) {
+            const auto active = load_active_mounts_snapshot(prod);
+            const auto matches = plyfs::ux::find_active_mounts_for_source(
+                active, plyfs::adjacent::wide_to_utf8(target));
+            if (matches.size() > 1) {
+                const auto choice = show_multi_mount_unmount_dialog(zh, matches);
+                if (choice == MultiMountChoice::Cancel) {
+                    return 0;
+                }
+                if (choice == MultiMountChoice::OpenSettings) {
+                    return fastfs::shell::run_settings_dialog(prod, zh);
+                }
+                std::wstring output;
+                const DWORD rc = run_plyfs_cli_hidden(
+                    prod, L"unmount --all " + quote_cli_arg(target), &output);
+                if (rc != 0) {
+                    std::wstring msg = zh
+                        ? L"PlyFS \u6279\u91cf\u5378\u8f7d\u5931\u8d25\u3002\n\n"
+                        : L"PlyFS bulk unmount failed.\n\n";
+                    if (!output.empty()) {
+                        msg += output.size() > 600 ? output.substr(0, 600) : output;
+                    }
+                    MessageBoxW(nullptr, msg.c_str(), L"PlyFS",
+                                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+                    return static_cast<int>(rc);
+                }
+                for (const auto &m : matches) {
+                    const std::wstring mp_w = utf8_to_wide_lossy(m.mount_point);
+                    if (!mp_w.empty()) {
+                        plyfs::adjacent::cleanup_tracked_adjacent_mount(mp_w);
+                    }
+                }
+                plyfs::adjacent::cleanup_tracked_adjacent_mount(target);
+                return 0;
+            }
+        }
+
         std::wstring output;
         const DWORD rc = run_plyfs_cli_hidden(
             prod, L"unmount " + quote_cli_arg(target), &output);
@@ -312,16 +490,5 @@ int wmain(int argc, wchar_t **argv) {
     std::wstring path(n, L'\0');
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mount.mount_point.data(),
                          static_cast<int>(mount.mount_point.size()), path.data(), n);
-    HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(initialized)) return 5;
-    SHELLEXECUTEINFOW open{};
-    open.cbSize = sizeof(open);
-    // helper 没有消息循环且调用后即退出，先完成 Shell 的打开交接。
-    open.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-    open.lpVerb = L"explore";
-    open.lpFile = path.c_str();
-    open.nShow = SW_SHOWNORMAL;
-    bool ok = ShellExecuteExW(&open) != FALSE;
-    CoUninitialize();
-    return ok ? 0 : 5;
+    return open_folder_in_explorer(path) ? 0 : 5;
 }
