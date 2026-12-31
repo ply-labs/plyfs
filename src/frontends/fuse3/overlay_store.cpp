@@ -7,6 +7,7 @@
 #include "overlay_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <cerrno>
 #include <cstdio>
@@ -1696,6 +1697,11 @@ int OverlayStore::open_file(const char *fuse_path,
         std::vector<std::string> rel;
         if (match_scratch_locked(segs, &sm, &rel)) {
             if (rel.empty()) return -EISDIR;
+            if (wants_write) {
+                const int grc = check_trust_guard_locked(
+                    plyfs::security::MutationOp::OpenWrite, segs);
+                if (grc != 0) return grc;
+            }
             int pfd = -1;
             std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
             const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
@@ -1785,6 +1791,11 @@ int OverlayStore::open_file(const char *fuse_path,
 
     // 写打开：必须独占锁触发 copy-up
     std::unique_lock<std::shared_mutex> lk(mu_);
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::OpenWrite, segs);
+        if (grc != 0) return grc;
+    }
     LookupResult res;
     const int lr = lookup_locked(segs, &res, false);
     if (lr != 0) return lr;
@@ -1865,6 +1876,16 @@ int OverlayStore::create_file(const char *fuse_path,
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
 
+    plyfs::security::GuardVerdict guard_verdict;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Create, segs, &guard_verdict);
+        if (grc != 0) return grc;
+    }
+    const mode_t guarded_mode = static_cast<mode_t>(
+        plyfs::security::TrustBoundaryGuard::sanitize_mode_bits(
+            static_cast<uint32_t>(mode & 0777), guard_verdict.strip_exec_bits));
+
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
     if (match_scratch_locked(segs, &sm, &rel)) {
@@ -1878,7 +1899,7 @@ int OverlayStore::create_file(const char *fuse_path,
         if (flags & O_TRUNC) oflags |= O_TRUNC;
         if (flags & O_EXCL) oflags |= O_EXCL;
         if (flags & O_APPEND) oflags |= O_APPEND;
-        const int fd = ::openat(pguard.get(), rel.back().c_str(), oflags, mode & 0777);
+        const int fd = ::openat(pguard.get(), rel.back().c_str(), oflags, guarded_mode);
         if (fd < 0) return -errno;
         auto oh = std::make_shared<OpenHandle>();
         oh->is_upper = true;
@@ -1906,7 +1927,7 @@ int OverlayStore::create_file(const char *fuse_path,
 
     LookupResult res;
     const int lr = lookup_locked(segs, &res);
-    mode_t create_mode = mode & 0777;
+    mode_t create_mode = guarded_mode;
     if (lr == 0) {
         if ((flags & O_EXCL) != 0) return -EEXIST;
         if (S_ISDIR(res.st.st_mode)) return -EISDIR;
@@ -2120,6 +2141,11 @@ int OverlayStore::truncate_path(const char *fuse_path, off_t size) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Truncate, segs);
+        if (grc != 0) return grc;
+    }
 
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
@@ -2174,6 +2200,13 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
 
+    plyfs::security::GuardVerdict guard_verdict;
+    if (!segs.empty()) {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Chmod, segs, &guard_verdict);
+        if (grc != 0) return grc;
+    }
+
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
     if (match_scratch_locked(segs, &sm, &rel)) {
@@ -2183,7 +2216,15 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
         const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
         if (rc != 0) return rc;
         ScopedFd pguard(pfd);
-        return ::fchmodat(pguard.get(), rel.back().c_str(), mode & 07777, 0) == 0 ? 0 : -errno;
+        struct stat sst{};
+        mode_t smode = mode & 07777;
+        if (::fstatat(pguard.get(), rel.back().c_str(), &sst, AT_SYMLINK_NOFOLLOW) == 0 &&
+            !S_ISDIR(sst.st_mode)) {
+            smode = static_cast<mode_t>(
+                plyfs::security::TrustBoundaryGuard::sanitize_mode_bits(
+                    static_cast<uint32_t>(smode), guard_verdict.strip_exec_bits));
+        }
+        return ::fchmodat(pguard.get(), rel.back().c_str(), smode, 0) == 0 ? 0 : -errno;
     }
     if (!segs.empty() && lower_ &&
         lower_->is_protected_path(join_fuse_path(segs).c_str())) {
@@ -2193,6 +2234,11 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
     LookupResult res;
     const int lr = lookup_locked(segs, &res);
     if (lr != 0) return lr;
+    if (!segs.empty() && !S_ISDIR(res.st.st_mode) && guard_verdict.strip_exec_bits) {
+        mode = static_cast<mode_t>(
+            plyfs::security::TrustBoundaryGuard::sanitize_mode_bits(
+                static_cast<uint32_t>(mode), true));
+    }
 
     if (segs.empty()) {
 #ifdef PLYFS_HAVE_SLAB_BACKEND
@@ -2325,6 +2371,11 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EEXIST;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Mkdir, segs);
+        if (grc != 0) return grc;
+    }
 
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
@@ -2430,6 +2481,11 @@ int OverlayStore::unlink_path(const char *fuse_path) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Unlink, segs);
+        if (grc != 0) return grc;
+    }
 
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
@@ -2543,6 +2599,11 @@ int OverlayStore::rmdir_path(const char *fuse_path) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EBUSY;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Rmdir, segs);
+        if (grc != 0) return grc;
+    }
 
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
@@ -2649,6 +2710,11 @@ int OverlayStore::symlink_path(const char *target, const char *linkpath) {
     const int pr = parse_segments(linkpath, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EEXIST;
+    {
+        const int grc = check_trust_guard_locked(
+            plyfs::security::MutationOp::Symlink, segs);
+        if (grc != 0) return grc;
+    }
 
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
@@ -2739,6 +2805,10 @@ int OverlayStore::rename_path(const char *from_path,
     const int tp = parse_segments(to_path, &to_segs);
     if (tp != 0) return tp;
     if (from_segs.empty() || to_segs.empty()) return -EBUSY;
+    {
+        const int grc = check_trust_guard_rename_locked(from_segs, to_segs);
+        if (grc != 0) return grc;
+    }
     {
         const ScratchMount *sm_from = nullptr, *sm_to = nullptr;
         std::vector<std::string> rel_from, rel_to;
@@ -3265,6 +3335,187 @@ int OverlayStore::list_upper_dirty(std::vector<UpperDirtyEntry> *entries_out,
 
     return collect_upper_dirty_fd(upper_fd_, "", entries_out, max_entries,
                                   total_out, total_bytes_out);
+}
+
+
+void OverlayStore::set_trust_boundary_guard(
+    const plyfs::security::GuardPolicyConfig &config) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    trust_guard_.set_config(config);
+    trust_guard_enabled_ = config.enabled;
+}
+
+void OverlayStore::disable_trust_boundary_guard() {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    trust_guard_enabled_ = false;
+}
+
+bool OverlayStore::trust_boundary_guard_enabled() const noexcept {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return trust_guard_enabled_;
+}
+
+void OverlayStore::grant_trust_approval(plyfs::security::ApprovalToken token) {
+    std::string canon;
+    if (!plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            token.canonical_path, &canon)) {
+        return;
+    }
+    token.canonical_path = canon;
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    trust_approvals_[canon] = std::move(token);
+}
+
+bool OverlayStore::revoke_trust_approval(uint64_t nonce) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    for (auto it = trust_approvals_.begin(); it != trust_approvals_.end(); ++it) {
+        if (it->second.nonce == nonce) {
+            trust_approvals_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void OverlayStore::clear_trust_approvals() {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    trust_approvals_.clear();
+}
+
+plyfs::security::InodeIdentity OverlayStore::resolve_inode_identity_locked(
+    const std::vector<std::string> &segs) const {
+    plyfs::security::InodeIdentity id;
+    id.raw_path = join_fuse_path(segs);
+
+    // Walk intermediate path components to detect symlinks without following them.
+    if (segs.size() > 1) {
+        std::vector<std::string> prefix;
+        prefix.reserve(segs.size() - 1);
+        for (size_t i = 0; i + 1 < segs.size(); ++i) {
+            prefix.push_back(segs[i]);
+            LookupResult inter;
+            if (lookup_locked(prefix, &inter, false) == 0 &&
+                S_ISLNK(inter.st.st_mode)) {
+                id.intermediate_symlink_seen = true;
+                break;
+            }
+        }
+    }
+
+    const std::vector<std::string> parent_segs(
+        segs.begin(), segs.empty() ? segs.end() : segs.end() - 1);
+    LookupResult parent_res;
+    if (lookup_locked(parent_segs, &parent_res, false) == 0) {
+        id.parent_ino = static_cast<uint64_t>(parent_res.st.st_ino);
+    }
+    if (id.parent_ino == 0) {
+        id.parent_ino = upper_root_st_.st_ino != 0
+                            ? static_cast<uint64_t>(upper_root_st_.st_ino)
+                            : 1u;
+    }
+
+    LookupResult target_res;
+    if (lookup_locked(segs, &target_res, false) == 0) {
+        id.target_ino = static_cast<uint64_t>(target_res.st.st_ino);
+        id.target_is_symlink = S_ISLNK(target_res.st.st_mode);
+    }
+    return id;
+}
+
+int OverlayStore::check_trust_guard_locked(
+    plyfs::security::MutationOp op,
+    const std::vector<std::string> &segs,
+    plyfs::security::GuardVerdict *verdict_out) const {
+    if (!trust_guard_enabled_) {
+        if (verdict_out) {
+            verdict_out->decision = plyfs::security::GuardDecision::Allow;
+            verdict_out->tier = plyfs::security::TrustTier::AllowScratch;
+            verdict_out->posix_errno = 0;
+            verdict_out->strip_exec_bits = false;
+            verdict_out->needs_checkpoint = false;
+        }
+        return 0;
+    }
+
+    trust_guard_eval_count_.fetch_add(1, std::memory_order_relaxed);
+    const plyfs::security::InodeIdentity id = resolve_inode_identity_locked(segs);
+
+    std::string canon;
+    const plyfs::security::ApprovalToken *tok_ptr = nullptr;
+    if (plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            id.raw_path, &canon)) {
+        auto it = trust_approvals_.find(canon);
+        if (it != trust_approvals_.end()) {
+            tok_ptr = &it->second;
+        }
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    const plyfs::security::GuardVerdict v =
+        trust_guard_.evaluate_mutation(op, id, tok_ptr, now_ms);
+    if (verdict_out) {
+        *verdict_out = v;
+    }
+    if (!v.allowed()) {
+        trust_guard_deny_count_.fetch_add(1, std::memory_order_relaxed);
+        return v.posix_errno != 0 ? -v.posix_errno : -EACCES;
+    }
+    if (v.needs_checkpoint) {
+        trust_guard_checkpoint_signals_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+int OverlayStore::check_trust_guard_rename_locked(
+    const std::vector<std::string> &from_segs,
+    const std::vector<std::string> &to_segs,
+    plyfs::security::GuardVerdict *verdict_out) const {
+    if (!trust_guard_enabled_) {
+        return 0;
+    }
+
+    trust_guard_eval_count_.fetch_add(1, std::memory_order_relaxed);
+    const plyfs::security::InodeIdentity from_id =
+        resolve_inode_identity_locked(from_segs);
+    const plyfs::security::InodeIdentity to_id =
+        resolve_inode_identity_locked(to_segs);
+
+    std::string from_canon, to_canon;
+    const plyfs::security::ApprovalToken *from_tok = nullptr;
+    const plyfs::security::ApprovalToken *to_tok = nullptr;
+    if (plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            from_id.raw_path, &from_canon)) {
+        auto it = trust_approvals_.find(from_canon);
+        if (it != trust_approvals_.end()) from_tok = &it->second;
+    }
+    if (plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            to_id.raw_path, &to_canon)) {
+        auto it = trust_approvals_.find(to_canon);
+        if (it != trust_approvals_.end()) to_tok = &it->second;
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    const plyfs::security::GuardVerdict v =
+        trust_guard_.evaluate_rename(from_id, to_id, from_tok, to_tok, now_ms);
+    if (verdict_out) {
+        *verdict_out = v;
+    }
+    if (!v.allowed()) {
+        trust_guard_deny_count_.fetch_add(1, std::memory_order_relaxed);
+        return v.posix_errno != 0 ? -v.posix_errno : -EACCES;
+    }
+    if (v.needs_checkpoint) {
+        trust_guard_checkpoint_signals_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
 }
 
 } // namespace plyfs_fuse

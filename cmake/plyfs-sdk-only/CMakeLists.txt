@@ -76,6 +76,7 @@ if(PLYFS_SDK_ENABLE_FUSE3 AND NOT APPLE)
                 "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_posix_bridge.cpp"
                 "${UNIONFS_ROOT}/src/frontends/fuse3/readonly_lower.cpp"
                 "${UNIONFS_ROOT}/src/frontends/fuse3/overlay_store.cpp"
+                "${UNIONFS_ROOT}/src/runtime/security/trust_boundary_guard.cpp"
             )
             if(TARGET plyfs_backends::plyfs_backends)
                 list(APPEND PLYFS_SDK_SOURCES
@@ -117,6 +118,7 @@ target_include_directories(plyfs-sdk
     PRIVATE
         "${UNIONFS_ROOT}/src"
         "${UNIONFS_ROOT}/src/frontends/fuse3"
+        "${UNIONFS_ROOT}/src/runtime/security"
 )
 # Scope drop-in include/plyfs_fuse3 strictly to fuse_lowlevel_bridge.cpp so
 # fuse3_posix_bridge.cpp always includes system <fuse3/fuse.h> on Linux.

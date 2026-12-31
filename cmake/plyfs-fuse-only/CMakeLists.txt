@@ -244,6 +244,18 @@ foreach(_s IN LISTS PLYFS_FUSE_OVERLAY_SOURCES PLYFS_FUSE_FASTGIT_SOURCES)
     endif()
 endforeach()
 
+add_library(plyfs_trust_guard STATIC
+    "${UNIONFS_ROOT}/src/runtime/security/trust_boundary_guard.cpp"
+)
+set_target_properties(plyfs_trust_guard PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(plyfs_trust_guard
+    PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/runtime/security>
+    PRIVATE
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+)
+target_compile_options(plyfs_trust_guard PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
 add_library(plyfs_fuse_overlay_core STATIC ${PLYFS_FUSE_OVERLAY_SOURCES})
 set_target_properties(plyfs_fuse_overlay_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(plyfs_fuse_overlay_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -251,6 +263,7 @@ target_link_libraries(plyfs_fuse_overlay_core PUBLIC
     plyfs_fuse_ro
     plyfs_fuse_control
     plyfs_slab_backend
+    plyfs_trust_guard
     ZLIB::ZLIB
 )
 if(TARGET arcfmt::arcfmt)
@@ -342,6 +355,13 @@ if(PLYFS_FUSE_BUILD_TESTS)
     target_compile_options(test_plyfs_fuse_overlay PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(test_plyfs_fuse_overlay PRIVATE plyfs_fuse_overlay_core)
     add_test(NAME test_plyfs_fuse_overlay COMMAND test_plyfs_fuse_overlay)
+
+    add_executable(test_plyfs_trust_guard_overlay
+        "${UNIONFS_ROOT}/tests/test_plyfs_trust_guard_overlay.cpp"
+    )
+    target_compile_options(test_plyfs_trust_guard_overlay PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_plyfs_trust_guard_overlay PRIVATE plyfs_fuse_overlay_core)
+    add_test(NAME test_plyfs_trust_guard_overlay COMMAND test_plyfs_trust_guard_overlay)
 
     add_executable(test_plyfs_shm_ws_v1
         "${UNIONFS_ROOT}/tests/test_plyfs_shm_ws_v1.cpp"

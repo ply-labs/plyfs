@@ -14,6 +14,7 @@
 #pragma once
 
 #include "lower_source.h"
+#include "trust_boundary_guard.h"
 #ifdef PLYFS_HAVE_SLAB_BACKEND
 #include "unionfs/slab_backend.h"
 #endif
@@ -111,6 +112,23 @@ public:
                     unsigned int flags);
     int access_path(const char *fuse_path, int mask) const;
     int stat_fs(struct statvfs *st_out) const;
+
+    // ---- VFS-Native Trust-Boundary Write-Guard (Phase 1) ----
+    void set_trust_boundary_guard(const plyfs::security::GuardPolicyConfig &config);
+    void disable_trust_boundary_guard();
+    bool trust_boundary_guard_enabled() const noexcept;
+    void grant_trust_approval(plyfs::security::ApprovalToken token);
+    bool revoke_trust_approval(uint64_t nonce);
+    void clear_trust_approvals();
+    uint64_t trust_guard_eval_count() const noexcept {
+        return trust_guard_eval_count_.load(std::memory_order_relaxed);
+    }
+    uint64_t trust_guard_deny_count() const noexcept {
+        return trust_guard_deny_count_.load(std::memory_order_relaxed);
+    }
+    uint64_t trust_guard_checkpoint_signals() const noexcept {
+        return trust_guard_checkpoint_signals_.load(std::memory_order_relaxed);
+    }
 
     // ---- Snapshot / Rollback & Upper Inspection ----
     struct UpperDirtyEntry {
@@ -219,6 +237,17 @@ private:
     int remove_upper_dir_contents_locked(int dir_fd, bool only_markers);
     int recover_upper_dir_temps(int dir_fd);
 
+    plyfs::security::InodeIdentity resolve_inode_identity_locked(
+        const std::vector<std::string> &segs) const;
+    int check_trust_guard_locked(
+        plyfs::security::MutationOp op,
+        const std::vector<std::string> &segs,
+        plyfs::security::GuardVerdict *verdict_out = nullptr) const;
+    int check_trust_guard_rename_locked(
+        const std::vector<std::string> &from_segs,
+        const std::vector<std::string> &to_segs,
+        plyfs::security::GuardVerdict *verdict_out = nullptr) const;
+
     mutable std::shared_mutex mu_;
     std::shared_ptr<LowerSource> lower_;
     int upper_fd_ = -1;
@@ -237,6 +266,13 @@ private:
     mutable std::mutex handles_mu_;
     std::unordered_map<uint64_t, std::shared_ptr<OpenHandle>> open_handles_;
     std::atomic<uint64_t> next_handle_{1};
+
+    bool trust_guard_enabled_ = false;
+    plyfs::security::TrustBoundaryGuard trust_guard_;
+    std::unordered_map<std::string, plyfs::security::ApprovalToken> trust_approvals_;
+    mutable std::atomic<uint64_t> trust_guard_eval_count_{0};
+    mutable std::atomic<uint64_t> trust_guard_deny_count_{0};
+    mutable std::atomic<uint64_t> trust_guard_checkpoint_signals_{0};
 };
 
 /// Read-only LowerSource adapter over an existing OverlayStore (lower + COW upper dir).
