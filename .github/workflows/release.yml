@@ -8,11 +8,6 @@ on:
         description: Release version (e.g. 0.7.0 or 0.7.0-r1)
         required: true
         default: '0.7.0'
-      rebuild_dwarfs_reader:
-        description: Rebuild dwarfs.dll from mhx/dwarfs source instead of using pinned release asset
-        type: boolean
-        required: false
-        default: false
 jobs:
   linux-mit-glibc:
     strategy:
@@ -258,178 +253,8 @@ jobs:
             dist/*.zip*
             dist/*.7z*
             dist/*.exe*
-  windows-full-gpl:
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: plyfs
-      - uses: actions/checkout@v4
-        with:
-          repository: ply-labs/plyfs-backends
-          ref: ${{ github.ref }}
-          path: plyfs-backends
-      - uses: actions/checkout@v4
-        with:
-          repository: ply-labs/plyfs-plugins-gpl
-          ref: ${{ github.ref }}
-          path: plyfs-plugins-gpl
-      - id: reader-plan
-        name: Resolve DwarFS reader strategy (prebuilt asset vs source build)
-        shell: pwsh
-        run: |
-          $forceRebuild = '${{ inputs.rebuild_dwarfs_reader }}' -eq 'true'
-          $manifestPath = 'plyfs-plugins-gpl/src/dwarfs/prebuilt-reader.json'
-          $mode = 'build'
-          $repo = 'ply-labs/plyfs-plugins-gpl'
-          $tag = ''
-          $asset = 'dwarfs.dll'
-          $sha = ''
-          $upstreamCommit = 'a566e54d37c323d725fa16574f74218eccf7fa4d'
-          if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-            $cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-            if ($cfg.repo) { $repo = [string]$cfg.repo }
-            if ($cfg.release_tag) { $tag = [string]$cfg.release_tag }
-            if ($cfg.asset_name) { $asset = [string]$cfg.asset_name }
-            if ($cfg.sha256) { $sha = ([string]$cfg.sha256).Trim().ToLowerInvariant() }
-            if ($cfg.upstream_commit) { $upstreamCommit = [string]$cfg.upstream_commit }
-          }
-          if (-not $forceRebuild -and -not [string]::IsNullOrWhiteSpace($tag) -and $sha -match '^[0-9a-f]{64}$') {
-            $mode = 'prebuilt'
-          }
-          Write-Host "DwarFS reader mode=$mode repo=$repo tag=$tag asset=$asset sha256=$sha"
-          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "upstream_commit=$upstreamCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Download and verify prebuilt dwarfs.dll release asset
-        if: steps.reader-plan.outputs.mode == 'prebuilt'
-        shell: pwsh
-        run: |
-          $outDir = 'reader-work/reader-build'
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $outFile = Join-Path $outDir 'dwarfs.dll'
-          $url = "https://github.com/$($env:READER_REPO)/releases/download/$($env:READER_TAG)/$($env:READER_ASSET)"
-          Write-Host "Downloading prebuilt dwarfs.dll from $url"
-          $ok = $false
-          for ($i = 1; $i -le 3; $i++) {
-            try {
-              Invoke-WebRequest -Uri $url -OutFile $outFile -UseBasicParsing
-              $ok = $true
-              break
-            } catch {
-              Write-Warning "Download attempt $i failed: $_"
-              if ($i -lt 3) { Start-Sleep -Seconds (5 * $i) }
-            }
-          }
-          if (-not $ok) { throw "Failed to download prebuilt dwarfs.dll from $url" }
-          $actual = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $env:READER_SHA256) {
-            throw "Prebuilt dwarfs.dll SHA-256 mismatch: got $actual expected $($env:READER_SHA256)"
-          }
-          Write-Host "Verified prebuilt dwarfs.dll SHA-256: $actual"
-        env:
-          READER_REPO: ${{ steps.reader-plan.outputs.repo }}
-          READER_TAG: ${{ steps.reader-plan.outputs.tag }}
-          READER_ASSET: ${{ steps.reader-plan.outputs.asset }}
-          READER_SHA256: ${{ steps.reader-plan.outputs.sha256 }}
-      - uses: actions/checkout@v4
-        if: steps.reader-plan.outputs.mode == 'build'
-        with:
-          repository: mhx/dwarfs
-          ref: ${{ steps.reader-plan.outputs.upstream_commit }}
-          fetch-depth: 0
-          persist-credentials: false
-          path: upstream-dwarfs
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: steps.reader-plan.outputs.mode == 'build'
-        with:
-          arch: x64
-      - id: dwarfs-reader-cache
-        if: steps.reader-plan.outputs.mode == 'build'
-        uses: actions/cache@v4
-        with:
-          path: reader-work/reader-build/dwarfs.dll
-          key: windows-2025-dwarfs-reader-${{ steps.reader-plan.outputs.upstream_commit }}-${{ hashFiles('plyfs-plugins-gpl/src/dwarfs/CMakeLists.txt', 'plyfs-plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plyfs-plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
-      - name: Build MSVC x64 DwarFS section reader
-        if: steps.reader-plan.outputs.mode == 'build' && steps.dwarfs-reader-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          ./plyfs-plugins-gpl/src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
-            -BuildRoot reader-work -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-lld mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-python mingw-w64-x86_64-libwinpthread mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 mingw-w64-x86_64-xz mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd mingw-w64-x86_64-libssh2
-      - name: Verify candidate dwarfs.dll PE and section read
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          READER_DLL="$(cygpath -w "$(pwd)/reader-work/reader-build/dwarfs.dll")"
-          FIXTURE="$(cygpath -w "$(pwd)/plyfs-plugins-gpl/tests/fixtures/nested.dwarfs")"
-          test -f reader-work/reader-build/dwarfs.dll
-          objdump -f reader-work/reader-build/dwarfs.dll | grep -q 'pei-x86-64'
-          objdump -p reader-work/reader-build/dwarfs.dll | grep 'DLL Name:'
-          objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_open_section\b'
-          objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_get_stats\b'
-          g++ -O2 -municode -static -static-libgcc -static-libstdc++ -I plyfs-plugins-gpl/src/dwarfs plyfs-plugins-gpl/tests/test_dwarfs_release_reader.cpp -o reader-work/reader-smoke.exe
-          ./reader-work/reader-smoke.exe "$READER_DLL" "$FIXTURE"
-      - shell: pwsh
-        run: |
-          $exe = "$env:RUNNER_TEMP\winfsp.msi"
-          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" -OutFile $exe
-          $proc = Start-Process msiexec -ArgumentList "/i", $exe, "/qn", "INSTALLLEVEL=1000" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "WinFsp MSI install failed: $($proc.ExitCode)" }
-      - shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          export PATH="/c/Program Files/Git/cmd:$PATH"
-          READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
-          test -f "$READER_DLL"
-          (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
-          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
-          cmake --install bld-full --prefix stage-full
-      - shell: pwsh
-        env:
-          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
-          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
-        run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.7.0' }
-          $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
-          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/sign-windows-binaries.ps1 -Paths stage-full/bin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -PluginsGplRoot plyfs-plugins-gpl -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $fullZip = (Resolve-Path "dist/plyfs-windows-x64-full-gpl-$ver.zip").Path
-          $extractDir = Join-Path (Get-Location).Path 'verify-full-zip'
-          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
-          Expand-Archive -LiteralPath $fullZip -DestinationPath $extractDir -Force
-          $extractedReader = Join-Path $extractDir 'bin/dwarfs.dll'
-          if (-not (Test-Path -LiteralPath $extractedReader -PathType Leaf)) { throw 'extracted Full-GPL zip missing bin/dwarfs.dll' }
-          $candSha = (Get-FileHash -LiteralPath $readerDll -Algorithm SHA256).Hash.ToLowerInvariant()
-          $pkgSha = (Get-FileHash -LiteralPath $extractedReader -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($candSha -ne $pkgSha) { throw "extracted bin/dwarfs.dll SHA-256 mismatch: $pkgSha != $candSha" }
-          $peVer = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $extractDir 'bin/plyfs.exe')).FileVersion.Trim()
-          pwsh -ExecutionPolicy Bypass -File plyfs/tests/verify_fastfs_install.ps1 -Prefix $extractDir -ExpectedVersion $peVer -ExpectWinFsp -ExpectDokan -ExpectDwarfs -ExpectDwarfsSectionReader -ExpectNtfs3g -ExpectFuse2fs -WithoutArcfmt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/verify-fastfs-release-manifest.ps1 -Prefix $extractDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./reader-work/reader-smoke.exe $extractedReader plyfs-plugins-gpl/tests/fixtures/nested.dwarfs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item -LiteralPath $extractDir -Recurse -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-windows-full-gpl
-          path: |
-            dist/*.zip*
-            dist/*.tar.xz*
-            dist/*.7z*
   publish:
-    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-universal, windows-mit, windows-full-gpl]
+    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-universal, windows-mit]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -446,7 +271,6 @@ jobs:
         with:
           subject-path: |
             release-assets/*.tar.gz
-            release-assets/*.tar.xz
             release-assets/*.deb
             release-assets/*.rpm
             release-assets/*.apk
@@ -525,9 +349,12 @@ jobs:
           prerelease: ${{ steps.mode.outputs.prerelease }}
           draft: ${{ steps.mode.outputs.draft }}
           generate_release_notes: true
+          body: |
+            > **MIT-Only Release**: All binaries attached to this release are MIT-licensed (Linux FUSE3 links LGPL-2.1 `libfuse3`).
+            >
+            > Need **Full-GPL** bundles or optional Copyleft plugins (`WinFsp`, `Dokany`, `DwarFS`, `NTFS-3G`, `ext4/fuse2fs`) along with **Complete Corresponding Source (CCS)**? Download them from [`ply-labs/plyfs-plugins-gpl` Releases](https://github.com/ply-labs/plyfs-plugins-gpl/releases/tag/${{ github.ref_name }}).
           files: |
             release-assets/*.tar.gz*
-            release-assets/*.tar.xz*
             release-assets/*.deb*
             release-assets/*.rpm*
             release-assets/*.apk*
