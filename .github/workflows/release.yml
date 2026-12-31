@@ -39,18 +39,28 @@ jobs:
           repository: ply-labs/plyfs-backends
           ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
+      - name: Restore Linux glibc ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-linux-glibc-${{ matrix.arch }}
+          key: linux-glibc-ccache-rel-${{ matrix.arch }}-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            linux-glibc-ccache-rel-${{ matrix.arch }}-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-
+            linux-glibc-ccache-rel-${{ matrix.arch }}-
       - run: |
           set -euo pipefail
           VER="${{ inputs.version || '0.7.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
-          mkdir -p dist
-          docker run --rm -v "$PWD:/work" -w /work \
+          mkdir -p dist "${RUNNER_TEMP}/ccache-linux-glibc-${{ matrix.arch }}"
+          docker run --rm -v "$PWD:/work" -v "${RUNNER_TEMP}/ccache-linux-glibc-${{ matrix.arch }}:/ccache" -w /work \
             -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
+            -e "CCACHE_DIR=/ccache" -e "CCACHE_MAXSIZE=512M" -e "CCACHE_SLOPPINESS=pch_defines,time_macros" \
             almalinux:8 bash -euo pipefail -c '
               dnf install -y epel-release dnf-plugins-core
               dnf config-manager --set-enabled powertools
-              dnf install -y gcc-toolset-12-gcc-c++ cmake ninja-build pkgconf-pkg-config zlib-devel libzstd-devel fuse3-devel binutils curl tar
+              dnf install -y gcc-toolset-12-gcc-c++ cmake ninja-build ccache pkgconf-pkg-config zlib-devel libzstd-devel fuse3-devel binutils curl tar
               source /opt/rh/gcc-toolset-12/enable
+              ccache -z || true
               mkdir -p /tmp/merged /tmp/stage-glibc
               cp -a /work/plyfs/. /tmp/merged/
               cp -a /work/backends/src/backends/. /tmp/merged/src/backends/
@@ -60,10 +70,11 @@ jobs:
               cp -a /work/backends/tools/plyfs_inspect_main.cpp /tmp/merged/tools/plyfs_inspect_main.cpp
               cp -a /work/backends/poc/libsquash /tmp/merged/poc/
               sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --max-glibc 2.28 --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
+              ccache -s || true
               tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-glibc.tar.gz" -C /tmp/stage-glibc
               curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
               sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-glibc/plyfs-linux-mit-${VER}-${ARCH}-glibc" /work/dist "$VER" glibc /tmp/nfpm
-              chmod -R a+rwX /work/dist
+              chmod -R a+rwX /work/dist /ccache
             '
       - uses: actions/upload-artifact@v4
         with:
@@ -102,15 +113,25 @@ jobs:
           repository: ply-labs/plyfs-backends
           ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
+      - name: Restore Linux musl ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-linux-musl-${{ matrix.arch }}
+          key: linux-musl-ccache-rel-${{ matrix.arch }}-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            linux-musl-ccache-rel-${{ matrix.arch }}-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-
+            linux-musl-ccache-rel-${{ matrix.arch }}-
       - run: |
           set -euo pipefail
           VER="${{ inputs.version || '0.7.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
-          mkdir -p dist
-          docker run --rm -v "$PWD:/work" -w /work \
+          mkdir -p dist "${RUNNER_TEMP}/ccache-linux-musl-${{ matrix.arch }}"
+          docker run --rm -v "$PWD:/work" -v "${RUNNER_TEMP}/ccache-linux-musl-${{ matrix.arch }}:/ccache" -w /work \
             -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
+            -e "CCACHE_DIR=/ccache" -e "CCACHE_MAXSIZE=512M" -e "CCACHE_SLOPPINESS=pch_defines,time_macros" \
             alpine:3.21 sh -eu -c '
-              apk add --no-cache cmake ninja g++ pkgconf linux-headers zlib-dev zlib-static zstd-dev zstd-static fuse3-dev fuse3-static binutils git curl tar coreutils
+              apk add --no-cache cmake ninja ccache g++ pkgconf linux-headers zlib-dev zlib-static zstd-dev zstd-static fuse3-dev fuse3-static binutils git curl tar coreutils
+              ccache -z || true
               mkdir -p /tmp/merged /tmp/stage-musl
               cp -a /work/plyfs/. /tmp/merged/
               cp -a /work/backends/src/backends/. /tmp/merged/src/backends/
@@ -120,10 +141,11 @@ jobs:
               cp -a /work/backends/tools/plyfs_inspect_main.cpp /tmp/merged/tools/plyfs_inspect_main.cpp
               cp -a /work/backends/poc/libsquash /tmp/merged/poc/
               sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --static --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
+              ccache -s || true
               tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-static.tar.gz" -C /tmp/stage-musl
               curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
               sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-musl/plyfs-linux-mit-${VER}-${ARCH}-static" /work/dist "$VER" musl /tmp/nfpm
-              chmod -R a+rwX /work/dist
+              chmod -R a+rwX /work/dist /ccache
             '
       - uses: actions/upload-artifact@v4
         with:
@@ -151,15 +173,37 @@ jobs:
           repository: ply-labs/plyfs-backends
           ref: ${{ steps.resolve-backends.outputs.ref }}
           path: backends
+      - name: Install macOS ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ccache
+          fi
+      - name: Restore macOS universal ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-macos-universal
+          key: macos-universal-ccache-rel-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            macos-universal-ccache-rel-${{ hashFiles('plyfs/CMakeLists*.txt', 'plyfs/cmake/**/*.cmake', 'backends/CMakeLists.txt') }}-
+            macos-universal-ccache-rel-
       - run: |
           set -euo pipefail
           VER="${{ inputs.version || '0.7.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
+          CCACHE_ARGS=()
+          if command -v ccache >/dev/null 2>&1; then
+            export CCACHE_DIR="$RUNNER_TEMP/ccache-macos-universal"
+            export CCACHE_MAXSIZE="512M"
+            export CCACHE_SLOPPINESS="pch_defines,time_macros"
+            mkdir -p "$CCACHE_DIR"
+            ccache -z || true
+            CCACHE_ARGS=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
           PKG_NAME="plyfs-macos-mit-${VER}-universal"
           STAGE="$PWD/stage-macos/$PKG_NAME"
           mkdir -p "$STAGE/bin" "$PWD/dist"
-          cmake -G "$GEN" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release \
+          cmake -G "$GEN" "${CCACHE_ARGS[@]}" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release \
             -DPLYFS_VERSION_OVERRIDE="$VER" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
@@ -169,7 +213,7 @@ jobs:
           cmake --build bld-plyfs --parallel
           ctest --test-dir bld-plyfs --output-on-failure
           cmake --install bld-plyfs
-          cmake -G "$GEN" -S backends -B bld-backends -DCMAKE_BUILD_TYPE=Release \
+          cmake -G "$GEN" "${CCACHE_ARGS[@]}" -S backends -B bld-backends -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DCMAKE_PREFIX_PATH="$STAGE" \
@@ -182,20 +226,21 @@ jobs:
           cmake --build bld-backends --parallel
           DYLD_LIBRARY_PATH="$STAGE/lib" ctest --test-dir bld-backends --output-on-failure
           cmake --install bld-backends
-          cmake -G "$GEN" -S plyfs/cmake/cowgit-only -B bld-cowgit -DCMAKE_BUILD_TYPE=Release \
+          cmake -G "$GEN" "${CCACHE_ARGS[@]}" -S plyfs/cmake/cowgit-only -B bld-cowgit -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DCOWGIT_ENABLE_LZ4=OFF \
             -DCMAKE_INSTALL_PREFIX="$STAGE"
           cmake --build bld-cowgit --parallel
           cmake --install bld-cowgit
-          cmake -G "$GEN" -S plyfs/cmake/plyfs-env-only -B bld-env -DCMAKE_BUILD_TYPE=Release \
+          cmake -G "$GEN" "${CCACHE_ARGS[@]}" -S plyfs/cmake/plyfs-env-only -B bld-env -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DPLYFS_ENV_BUILD_TESTS=OFF \
             -DCMAKE_INSTALL_PREFIX="$STAGE"
           cmake --build bld-env --parallel
           cmake --install bld-env
+          if command -v ccache >/dev/null 2>&1; then ccache -s || true; fi
           install -m 0755 plyfs/tools/posix/plyfs "$STAGE/bin/plyfs"
           cp plyfs/LICENSE "$STAGE/LICENSE"
 

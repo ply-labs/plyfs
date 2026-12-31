@@ -134,9 +134,18 @@ if [ "$STATIC_BUILD" -eq 1 ]; then
     FUSE_STATIC_OPT="ON"
 fi
 
+CCACHE_OPT_C=""
+CCACHE_OPT_CXX=""
+if [ "${PLYFS_USE_CCACHE:-1}" != "0" ] && command -v ccache >/dev/null 2>&1; then
+    CCACHE_OPT_C="-DCMAKE_C_COMPILER_LAUNCHER=ccache"
+    CCACHE_OPT_CXX="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+fi
+
 echo
 echo "=== P2) 构建并安装可重定位包 ($PKG_NAME, static=$STATIC_BUILD) ==="
 cmake -G "$GENERATOR" \
+    ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+    ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
     -S "$REPO/cmake/plyfs-only" \
     -B "$WORK/bld-plyfs" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -149,6 +158,8 @@ cmake --install "$WORK/bld-plyfs"
 
 if [ "$MIT_ONLY" -eq 0 ]; then
     cmake -G "$GENERATOR" \
+    ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+    ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
         -S "$REPO/cmake/arcfmt-only" \
         -B "$WORK/bld-arcfmt" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -161,6 +172,8 @@ if [ "$MIT_ONLY" -eq 0 ]; then
 fi
 
 cmake -G "$GENERATOR" \
+    ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+    ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
     -S "$REPO/cmake/plyfs-backends-only" \
     -B "$WORK/bld-backends" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -185,6 +198,8 @@ if [ "$MIT_ONLY" -eq 1 ]; then
 fi
 
 cmake -G "$GENERATOR" \
+    ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+    ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
     -S "$REPO/cmake/plyfs-fuse-only" \
     -B "$WORK/bld-fuse" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -202,6 +217,8 @@ cmake --build "$WORK/bld-fuse" --parallel
 cmake --install "$WORK/bld-fuse"
 
 cmake -G "$GENERATOR" \
+    ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+    ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
     -S "$REPO/cmake/plyfs-env-only" \
     -B "$WORK/bld-env" \
     -DCMAKE_BUILD_TYPE=Release \
