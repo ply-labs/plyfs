@@ -711,11 +711,95 @@ bool pack_directory_to_backend(const std::filesystem::path &src_dir,
 VirtualStreamContainerBackend::VirtualStreamContainerBackend(
     std::shared_ptr<Backend> backing_store,
     size_t per_file_cache_bytes,
-    ExternalCodecFn external_codec)
+    ExternalCodecFn external_codec,
+    size_t total_cache_budget_bytes)
     : backing_store_(std::move(backing_store)),
       external_codec_(std::move(external_codec)),
-      per_file_cache_bytes_(per_file_cache_bytes) {
+      per_file_cache_bytes_(per_file_cache_bytes),
+      total_cache_budget_bytes_(total_cache_budget_bytes) {
     load_manifest_if_present();
+}
+
+size_t VirtualStreamContainerBackend::total_cache_budget_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_cache_budget_bytes_;
+}
+
+size_t VirtualStreamContainerBackend::total_cached_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t total = 0;
+    for (const auto &kv : resolved_files_) {
+        if (kv.second.view) total += kv.second.view->cache_stats().cached_bytes;
+    }
+    return total;
+}
+
+uint64_t VirtualStreamContainerBackend::global_cache_evictions() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return global_cache_evictions_;
+}
+
+void VirtualStreamContainerBackend::set_total_cache_budget_bytes(size_t budget_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    total_cache_budget_bytes_ = budget_bytes;
+    if (budget_bytes < per_file_cache_bytes_) {
+        per_file_cache_bytes_ = budget_bytes;
+    }
+    enforce_global_cache_budget_locked(nullptr);
+}
+
+void VirtualStreamContainerBackend::touch_file_lru_and_enforce_budget(
+    const std::wstring &norm_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto idx_it = file_lru_index_.find(norm_path);
+    if (idx_it != file_lru_index_.end()) {
+        file_lru_.splice(file_lru_.begin(), file_lru_, idx_it->second);
+    } else {
+        file_lru_.push_front(norm_path);
+        file_lru_index_[norm_path] = file_lru_.begin();
+    }
+    enforce_global_cache_budget_locked(&norm_path);
+}
+
+void VirtualStreamContainerBackend::enforce_global_cache_budget_locked(
+    const std::wstring *keep_path) {
+    size_t total = 0;
+    for (const auto &kv : resolved_files_) {
+        if (kv.second.view) total += kv.second.view->cache_stats().cached_bytes;
+    }
+    if (total <= total_cache_budget_bytes_) return;
+
+    // First evict least-recently-used cold files other than keep_path
+    auto it = file_lru_.end();
+    while (total > total_cache_budget_bytes_ && it != file_lru_.begin()) {
+        --it;
+        if (keep_path && *it == *keep_path) continue;
+        auto rf = resolved_files_.find(*it);
+        if (rf != resolved_files_.end() && rf->second.view) {
+            const size_t cb = rf->second.view->cache_stats().cached_bytes;
+            if (cb > 0) {
+                rf->second.view->clear_cache();
+                total = (cb >= total) ? 0 : (total - cb);
+                ++global_cache_evictions_;
+            }
+        }
+        file_lru_index_.erase(*it);
+        it = file_lru_.erase(it);
+    }
+
+    // If budget is 0 (zero-cache mode) or still over budget, clear remaining views
+    if (total > total_cache_budget_bytes_) {
+        for (auto &kv : resolved_files_) {
+            if (!kv.second.view) continue;
+            if (keep_path && total_cache_budget_bytes_ > 0 && kv.first == *keep_path) continue;
+            const size_t cb = kv.second.view->cache_stats().cached_bytes;
+            if (cb > 0) {
+                kv.second.view->clear_cache();
+                total = (cb >= total) ? 0 : (total - cb);
+                ++global_cache_evictions_;
+            }
+        }
+    }
 }
 
 std::wstring VirtualStreamContainerBackend::normalize_rel_path(const std::wstring &path) {
@@ -969,7 +1053,7 @@ int VirtualStreamContainerBackend::open(const std::wstring &path,
     if (rc != 0) return rc;
 
     if (info.is_virtual) {
-        auto *h = new OpenHandle{true, info.view, nullptr};
+        auto *h = new OpenHandle{true, norm, info.view, nullptr};
         *out = static_cast<FileHandle>(h);
         return 0;
     }
@@ -977,7 +1061,7 @@ int VirtualStreamContainerBackend::open(const std::wstring &path,
     FileHandle bfh = nullptr;
     rc = backing_store_->open(norm, &bfh, false);
     if (rc != 0) return rc;
-    auto *h = new OpenHandle{false, nullptr, bfh};
+    auto *h = new OpenHandle{false, norm, nullptr, bfh};
     *out = static_cast<FileHandle>(h);
     return 0;
 }
@@ -991,7 +1075,11 @@ int VirtualStreamContainerBackend::read(FileHandle fh,
     auto *h = static_cast<OpenHandle *>(fh);
     if (h->is_virtual) {
         if (!h->view) return EBADF;
-        return h->view->pread(buf, size, offset, bytes_read);
+        const int rc = h->view->pread(buf, size, offset, bytes_read);
+        if (rc == 0) {
+            touch_file_lru_and_enforce_budget(h->norm_path);
+        }
+        return rc;
     }
     return backing_store_->read(h->backing_fh, buf, size, offset, bytes_read);
 }
@@ -1062,8 +1150,15 @@ void VirtualStreamContainerBackend::configure_cache(const BackendCacheHints &hin
         std::lock_guard<std::mutex> lk(mu_);
         if (hints.prefer_zero_data_cache) {
             per_file_cache_bytes_ = 0;
+            total_cache_budget_bytes_ = 0;
+            enforce_global_cache_budget_locked(nullptr);
         } else if (hints.has_data_cache_mb) {
-            per_file_cache_bytes_ = hints.data_cache_mb * 1024u * 1024u;
+            const size_t cap = hints.data_cache_mb * 1024u * 1024u;
+            total_cache_budget_bytes_ = cap;
+            if (per_file_cache_bytes_ > cap) {
+                per_file_cache_bytes_ = cap;
+            }
+            enforce_global_cache_budget_locked(nullptr);
         }
     }
     if (backing_store_) backing_store_->configure_cache(hints);
@@ -1075,6 +1170,8 @@ void VirtualStreamContainerBackend::trim_idle_caches(uint64_t idle_sec) {
         for (auto &kv : resolved_files_) {
             if (kv.second.view) kv.second.view->clear_cache();
         }
+        file_lru_.clear();
+        file_lru_index_.clear();
     }
     if (backing_store_) backing_store_->trim_idle_caches(idle_sec);
 }
@@ -1102,6 +1199,8 @@ std::string VirtualStreamContainerBackend::format_cache_stats() const {
         << " pack_blobs=" << pack_index_.size()
         << " cached_streams=" << cached_streams
         << " cached_bytes=" << cached_bytes
+        << " budget_bytes=" << total_cache_budget_bytes_
+        << " global_evictions=" << global_cache_evictions_
         << " hits=" << hits
         << " misses=" << misses
         << " stripe_bytes=" << stripe_bytes_;

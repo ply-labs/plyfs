@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <list>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,13 +83,20 @@ bool pack_directory_to_backend(const std::filesystem::path &src_dir,
  */
 class VirtualStreamContainerBackend : public Backend {
 public:
+    static constexpr size_t kDefaultTotalCacheBudgetBytes = 64u * 1024u * 1024u;
+
     VirtualStreamContainerBackend(std::shared_ptr<Backend> backing_store,
                                   size_t per_file_cache_bytes = 16u * 1024u * 1024u,
-                                  ExternalCodecFn external_codec = nullptr);
+                                  ExternalCodecFn external_codec = nullptr,
+                                  size_t total_cache_budget_bytes = kDefaultTotalCacheBudgetBytes);
 
     ~VirtualStreamContainerBackend() override = default;
 
     size_t stripe_bytes() const { return stripe_bytes_; }
+    size_t total_cache_budget_bytes() const;
+    size_t total_cached_bytes() const;
+    uint64_t global_cache_evictions() const;
+    void set_total_cache_budget_bytes(size_t budget_bytes);
 
     int stat(const std::wstring &path, FileStat *out) override;
     int open(const std::wstring &path, FileHandle *out, bool writeable = false) override;
@@ -131,6 +140,7 @@ private:
 
     struct OpenHandle {
         bool is_virtual = false;
+        std::wstring norm_path;
         std::shared_ptr<VirtualStreamView> view;
         FileHandle backing_fh = nullptr;
     };
@@ -156,12 +166,19 @@ private:
 
     std::shared_ptr<Backend> backing_store_;
     ExternalCodecFn external_codec_;
+    void touch_file_lru_and_enforce_budget(const std::wstring &norm_path);
+    void enforce_global_cache_budget_locked(const std::wstring *keep_path);
+
     size_t per_file_cache_bytes_ = 16u * 1024u * 1024u;
+    size_t total_cache_budget_bytes_ = kDefaultTotalCacheBudgetBytes;
     size_t stripe_bytes_ = kDefaultContainerStripeBytes;
     std::vector<PackBlobEntry> pack_index_;
 
     mutable std::mutex mu_;
     std::map<std::wstring, EntryInfo> resolved_files_;
+    std::list<std::wstring> file_lru_;
+    std::unordered_map<std::wstring, std::list<std::wstring>::iterator> file_lru_index_;
+    uint64_t global_cache_evictions_ = 0;
 };
 
 } // namespace vstream
