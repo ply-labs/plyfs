@@ -20,6 +20,7 @@
 #endif
 
 #include <atomic>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -140,6 +141,39 @@ public:
         const std::string &snapshots_dir,
         std::string *checkpoint_name_out = nullptr);
     std::string last_trust_guard_checkpoint() const;
+
+    // ---- Phase 2: Trust-Guard Audit Log & Status ----
+    struct TrustGuardAuditEvent {
+        uint64_t seq = 0;
+        uint64_t unix_ms = 0;
+        std::string op;
+        std::string decision;
+        std::string tier;
+        int posix_errno = 0;
+        std::string canonical_path;
+        std::string matched_rule;
+        std::string reason;
+    };
+
+    struct TrustGuardStatus {
+        bool enabled = false;
+        bool enforce_noexec_on_scratch = false;
+        bool require_checkpoint_before_write_ask = false;
+        uint64_t eval_count = 0;
+        uint64_t deny_count = 0;
+        uint64_t checkpoint_signals = 0;
+        std::size_t active_approvals = 0;
+        std::size_t audit_entries = 0;
+        std::string last_checkpoint;
+    };
+
+    void set_trust_guard_audit_stderr(bool enabled) noexcept {
+        trust_guard_audit_stderr_.store(enabled, std::memory_order_relaxed);
+    }
+    TrustGuardStatus trust_guard_status() const;
+    std::vector<TrustGuardAuditEvent> list_trust_guard_audit(
+        std::size_t max_entries = 64) const;
+    void clear_trust_guard_audit();
 
     // ---- Snapshot / Rollback & Upper Inspection ----
     struct UpperDirtyEntry {
@@ -287,6 +321,18 @@ private:
     std::atomic<uint64_t> trust_guard_ckpt_seq_{0};
     mutable std::mutex trust_guard_ckpt_mu_;
     std::string last_trust_guard_ckpt_;
+    void record_trust_guard_audit(const char *op_name,
+                                  const char *decision_name,
+                                  const char *tier_name,
+                                  int posix_errno,
+                                  const std::string &canonical_path,
+                                  const std::string &matched_rule,
+                                  const std::string &reason,
+                                  uint64_t unix_ms) const;
+    std::atomic<bool> trust_guard_audit_stderr_{false};
+    mutable std::atomic<uint64_t> trust_guard_audit_seq_{0};
+    mutable std::mutex trust_guard_audit_mu_;
+    mutable std::deque<TrustGuardAuditEvent> trust_guard_audit_ring_;
 };
 
 /// Read-only LowerSource adapter over an existing OverlayStore (lower + COW upper dir).

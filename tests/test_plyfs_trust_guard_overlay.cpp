@@ -1,4 +1,5 @@
 #include "frontends/fuse3/overlay_store.h"
+#include "trust_guard_ctl.h"
 #include "frontends/fuse3/readonly_lower.h"
 
 #include <cerrno>
@@ -195,6 +196,101 @@ int main() {
 
     CHECK(store.rollback_snapshot(snaps_dir.string(), ckpt_name) == 0);
     CHECK(read_text_file(upper_dir / "Makefile") == new_mk);
+
+    // ------------------------------------------------------------------
+    // Phase 2: CLI Preset Parser + UDS Control Plane + Audit Ring Buffer
+    // ------------------------------------------------------------------
+    {
+        bool en = false;
+        GuardPolicyConfig pcfg;
+        std::string perr;
+        CHECK(plyfs_fuse::parse_trust_guard_preset("off", &en, &pcfg, &perr) && !en);
+        CHECK(plyfs_fuse::parse_trust_guard_preset("agent-strict", &en, &pcfg, &perr) &&
+              en && pcfg.enforce_noexec_on_scratch && pcfg.require_checkpoint_before_write_ask);
+        CHECK(plyfs_fuse::parse_trust_guard_preset("agent-no-ckpt", &en, &pcfg, &perr) &&
+              en && pcfg.enforce_noexec_on_scratch && !pcfg.require_checkpoint_before_write_ask);
+        CHECK(plyfs_fuse::parse_trust_guard_preset("agent-allow-exec", &en, &pcfg, &perr) &&
+              en && !pcfg.enforce_noexec_on_scratch && pcfg.require_checkpoint_before_write_ask);
+        CHECK(!plyfs_fuse::parse_trust_guard_preset("bogus-mode", &en, &pcfg, &perr));
+    }
+
+    // UDS TRUST_GUARD_STATUS
+    {
+        plyfs_fuse::control::ControlRequest req;
+        req.cmd = "TRUST_GUARD_STATUS";
+        plyfs_fuse::control::ControlResponse resp;
+        resp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, req, &resp));
+        CHECK(resp.ok);
+        CHECK(resp.fields["enabled"] == "1");
+        CHECK(resp.fields["enforce_noexec"] == "1");
+        CHECK(resp.fields["require_checkpoint"] == "1");
+        CHECK(resp.fields["last_checkpoint"] == "__ws_guard_ckpt_1");
+        CHECK(std::stoull(resp.fields["deny_count"]) >= 4u);
+        CHECK(std::stoull(resp.fields["audit_entries"]) >= 5u);
+    }
+
+    // UDS TRUST_GUARD_AUDIT_LIST & CLEAR
+    {
+        plyfs_fuse::control::ControlRequest req;
+        req.cmd = "TRUST_GUARD_AUDIT_LIST";
+        req.fields["limit"] = "16";
+        plyfs_fuse::control::ControlResponse resp;
+        resp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, req, &resp));
+        CHECK(resp.ok);
+        const std::size_t cnt = static_cast<std::size_t>(std::stoul(resp.fields["count"]));
+        CHECK(cnt >= 5u);
+        // Most recent event should be the auto_checkpoint from Layer 3
+        CHECK(resp.fields["e." + std::to_string(cnt - 1)].find("auto_checkpoint") != std::string::npos);
+
+        plyfs_fuse::control::ControlRequest clr;
+        clr.cmd = "TRUST_GUARD_AUDIT_CLEAR";
+        plyfs_fuse::control::ControlResponse cresp;
+        cresp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, clr, &cresp));
+        CHECK(cresp.ok && store.list_trust_guard_audit().empty());
+    }
+
+    // UDS TRUST_GUARD_REVOKE_ALL -> blocks /Makefile -> TRUST_GUARD_GRANT -> unlocks -> TRUST_GUARD_REVOKE -> re-blocks
+    {
+        plyfs_fuse::control::ControlRequest rev_all;
+        rev_all.cmd = "TRUST_GUARD_REVOKE_ALL";
+        plyfs_fuse::control::ControlResponse rresp;
+        rresp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, rev_all, &rresp));
+        CHECK(rresp.ok);
+        CHECK(store.open_file("/Makefile", O_WRONLY, &h) == -EACCES);
+
+        struct stat mk_now{};
+        CHECK(store.stat_path("/Makefile", &mk_now) == 0);
+
+        plyfs_fuse::control::ControlRequest grant;
+        grant.cmd = "TRUST_GUARD_GRANT";
+        grant.fields["path"] = "/Makefile";
+        grant.fields["parent_ino"] = std::to_string(static_cast<uint64_t>(root_st.st_ino));
+        grant.fields["target_ino"] = std::to_string(static_cast<uint64_t>(mk_now.st_ino));
+        grant.fields["nonce"] = "7777";
+        grant.fields["ttl_ms"] = "60000";
+        plyfs_fuse::control::ControlResponse gresp;
+        gresp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, grant, &gresp));
+        CHECK(gresp.ok);
+        CHECK(gresp.fields["canonical_path"] == "Makefile");
+        CHECK(gresp.fields["nonce"] == "7777");
+
+        CHECK(store.open_file("/Makefile", O_WRONLY, &h) == 0);
+        CHECK(store.release_handle(h) == 0);
+
+        plyfs_fuse::control::ControlRequest rev;
+        rev.cmd = "TRUST_GUARD_REVOKE";
+        rev.fields["nonce"] = "7777";
+        plyfs_fuse::control::ControlResponse rev_resp;
+        rev_resp.ok = true;
+        CHECK(plyfs_fuse::try_handle_trust_guard_control_cmd(&store, rev, &rev_resp));
+        CHECK(rev_resp.ok && rev_resp.fields["revoked"] == "1");
+        CHECK(store.open_file("/Makefile", O_WRONLY, &h) == -EACCES);
+    }
 
     store.close();
     fs::remove_all(base, ec);

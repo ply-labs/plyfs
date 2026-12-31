@@ -3462,7 +3462,31 @@ int OverlayStore::check_trust_guard_locked(
     }
     if (!v.allowed()) {
         trust_guard_deny_count_.fetch_add(1, std::memory_order_relaxed);
-        return v.posix_errno != 0 ? -v.posix_errno : -EACCES;
+        const char *op_s = "mutate";
+        switch (op) {
+            case plyfs::security::MutationOp::OpenWrite: op_s = "open_write"; break;
+            case plyfs::security::MutationOp::Create: op_s = "create"; break;
+            case plyfs::security::MutationOp::Truncate: op_s = "truncate"; break;
+            case plyfs::security::MutationOp::Write: op_s = "write"; break;
+            case plyfs::security::MutationOp::Chmod: op_s = "chmod"; break;
+            case plyfs::security::MutationOp::Mkdir: op_s = "mkdir"; break;
+            case plyfs::security::MutationOp::Unlink: op_s = "unlink"; break;
+            case plyfs::security::MutationOp::Rmdir: op_s = "rmdir"; break;
+            case plyfs::security::MutationOp::Rename: op_s = "rename"; break;
+            case plyfs::security::MutationOp::Symlink: op_s = "symlink"; break;
+            case plyfs::security::MutationOp::Link: op_s = "link"; break;
+        }
+        const int err_no = v.posix_errno != 0 ? v.posix_errno : EACCES;
+        record_trust_guard_audit(
+            op_s,
+            plyfs::security::TrustBoundaryGuard::decision_name(v.decision),
+            plyfs::security::TrustBoundaryGuard::tier_name(v.tier),
+            err_no,
+            v.canonical_path.empty() ? canon : v.canonical_path,
+            v.matched_rule,
+            v.reason,
+            now_ms);
+        return -err_no;
     }
     if (v.needs_checkpoint) {
         trust_guard_checkpoint_signals_.fetch_add(1, std::memory_order_relaxed);
@@ -3510,7 +3534,17 @@ int OverlayStore::check_trust_guard_rename_locked(
     }
     if (!v.allowed()) {
         trust_guard_deny_count_.fetch_add(1, std::memory_order_relaxed);
-        return v.posix_errno != 0 ? -v.posix_errno : -EACCES;
+        const int err_no = v.posix_errno != 0 ? v.posix_errno : EACCES;
+        record_trust_guard_audit(
+            "rename",
+            plyfs::security::TrustBoundaryGuard::decision_name(v.decision),
+            plyfs::security::TrustBoundaryGuard::tier_name(v.tier),
+            err_no,
+            v.canonical_path.empty() ? (from_canon + "->" + to_canon) : v.canonical_path,
+            v.matched_rule,
+            v.reason,
+            now_ms);
+        return -err_no;
     }
     if (v.needs_checkpoint) {
         trust_guard_checkpoint_signals_.fetch_add(1, std::memory_order_relaxed);
@@ -3563,6 +3597,19 @@ int OverlayStore::maybe_auto_checkpoint_for_write_ask(
         std::lock_guard<std::mutex> clk(trust_guard_ckpt_mu_);
         last_trust_guard_ckpt_ = ckpt_name;
     }
+    {
+        const uint64_t ckpt_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        std::string ckpt_canon;
+        plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            fuse_path, &ckpt_canon);
+        record_trust_guard_audit(
+            "auto_checkpoint", "allow", "write_ask", 0,
+            ckpt_canon.empty() ? std::string(fuse_path) : ckpt_canon,
+            ckpt_name, "auto_ws_checkpoint", ckpt_ms);
+    }
     if (checkpoint_name_out) *checkpoint_name_out = ckpt_name;
     return 0;
 }
@@ -3570,6 +3617,83 @@ int OverlayStore::maybe_auto_checkpoint_for_write_ask(
 std::string OverlayStore::last_trust_guard_checkpoint() const {
     std::lock_guard<std::mutex> clk(trust_guard_ckpt_mu_);
     return last_trust_guard_ckpt_;
+}
+
+void OverlayStore::record_trust_guard_audit(
+    const char *op_name,
+    const char *decision_name,
+    const char *tier_name,
+    int posix_errno,
+    const std::string &canonical_path,
+    const std::string &matched_rule,
+    const std::string &reason,
+    uint64_t unix_ms) const {
+    TrustGuardAuditEvent ev;
+    ev.seq = trust_guard_audit_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    ev.unix_ms = unix_ms;
+    ev.op = op_name ? op_name : "";
+    ev.decision = decision_name ? decision_name : "";
+    ev.tier = tier_name ? tier_name : "";
+    ev.posix_errno = posix_errno;
+    ev.canonical_path = canonical_path;
+    ev.matched_rule = matched_rule;
+    ev.reason = reason;
+
+    if (trust_guard_audit_stderr_.load(std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[plyfs-trust-guard] seq=%llu op=%s decision=%s tier=%s errno=%d path=%s rule=%s reason=%s\n",
+                     static_cast<unsigned long long>(ev.seq),
+                     ev.op.c_str(), ev.decision.c_str(), ev.tier.c_str(),
+                     ev.posix_errno, ev.canonical_path.c_str(),
+                     ev.matched_rule.c_str(), ev.reason.c_str());
+    }
+
+    std::lock_guard<std::mutex> alk(trust_guard_audit_mu_);
+    constexpr std::size_t kMaxAuditEntries = 256;
+    if (trust_guard_audit_ring_.size() >= kMaxAuditEntries) {
+        trust_guard_audit_ring_.pop_front();
+    }
+    trust_guard_audit_ring_.push_back(std::move(ev));
+}
+
+OverlayStore::TrustGuardStatus OverlayStore::trust_guard_status() const {
+    TrustGuardStatus st;
+    {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        st.enabled = trust_guard_enabled_;
+        st.enforce_noexec_on_scratch = trust_guard_.config().enforce_noexec_on_scratch;
+        st.require_checkpoint_before_write_ask =
+            trust_guard_.config().require_checkpoint_before_write_ask;
+        st.active_approvals = trust_approvals_.size();
+    }
+    st.eval_count = trust_guard_eval_count_.load(std::memory_order_relaxed);
+    st.deny_count = trust_guard_deny_count_.load(std::memory_order_relaxed);
+    st.checkpoint_signals = trust_guard_checkpoint_signals_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> alk(trust_guard_audit_mu_);
+        st.audit_entries = trust_guard_audit_ring_.size();
+    }
+    st.last_checkpoint = last_trust_guard_checkpoint();
+    return st;
+}
+
+std::vector<OverlayStore::TrustGuardAuditEvent>
+OverlayStore::list_trust_guard_audit(std::size_t max_entries) const {
+    std::lock_guard<std::mutex> alk(trust_guard_audit_mu_);
+    std::vector<TrustGuardAuditEvent> out;
+    if (max_entries == 0 || trust_guard_audit_ring_.empty()) return out;
+    const std::size_t total = trust_guard_audit_ring_.size();
+    const std::size_t start = total > max_entries ? (total - max_entries) : 0;
+    out.reserve(total - start);
+    for (std::size_t i = start; i < total; ++i) {
+        out.push_back(trust_guard_audit_ring_[i]);
+    }
+    return out;
+}
+
+void OverlayStore::clear_trust_guard_audit() {
+    std::lock_guard<std::mutex> alk(trust_guard_audit_mu_);
+    trust_guard_audit_ring_.clear();
 }
 
 } // namespace plyfs_fuse
