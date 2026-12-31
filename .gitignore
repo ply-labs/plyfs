@@ -120,3 +120,28 @@ tests/fixtures/archive-random/test_zstd_seekable.zst
 tests/fixtures/archive-random/test_zstd_4m.zst
 tests/fixtures/archive-random/test_gzip_4m.gz
 tests/fixtures/archive-random/test_lz4_multi.lz4
+
+# Default-deny Markdown & internal docs (whitelist-only public docs)
+*.md
+*.MD
+/docs/*
+/doc/*
+!README.md
+!LICENSE.md
+!CHANGELOG.md
+!CONTRIBUTING.md
+!SECURITY.md
+# Approved public docs
+!README.zh-CN.md
+!README.ja.md
+!README.ko.md
+!docs/CLI.md
+!docs/CLI.zh-CN.md
+!docs/update-signing-keys.md
+!bindings/python/README.md
+!examples/fuse-tarfs-port/README.md
+!examples/fuse3-dropin/README.md
+!examples/python/README.md
+!plugins/plyfs-cowgit/README.md
+!plugins/plyfs-cowgit/rules/COWGIT_RULES.md
+!plugins/plyfs-cowgit/skills/cowgit/SKILL.md

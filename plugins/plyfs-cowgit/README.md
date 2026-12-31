@@ -2,7 +2,7 @@
 
 Official cross-harness AI coding agent plugin for **PlyFS & CowGit (`v0.7.0+`)**, packaging:
 - **30-tool PlyFS & CowGit MCP Server** (`cowgit mcp`: 10 sandbox tools including `sandbox_exec` with timeout guard & `sandbox_reset_env`, 3 worktree tools, `cowgit_doctor`, `env_status`, 4 zero-extract read-only `plyfs_*` image inspection tools, 4 `plaza_*` multi-agent lease/coordination tools, and 5 `env_*` (`plyfs-env` v2) disk/park/wake/dedup/npm-ci tools).
-- **Concise Always-On Rule** (`rules/AGENTS.md`): teaches the agent when to use Copy-on-Write sandboxes/worktrees vs direct edits, cross-CWD `base_repo` hygiene, and cleanup discipline.
+- **Concise Always-On Rule** (`rules/COWGIT_RULES.md`): teaches the agent when to use Copy-on-Write sandboxes/worktrees vs direct edits, cross-CWD `base_repo` hygiene, and cleanup discipline.
 - **On-Demand Workflow Skill** (`skills/cowgit/SKILL.md`): full 30-tool recipes, structured error recovery contract (`error_code` / `recovery_policy`), `.cowgit.toml` config, CLI fallbacks, and platform caveats.
 - **Lightweight `SessionStart` Hook** (`hooks.json` + `scripts/session-start.mjs`): detects Git repos, verifies `cowgit`, reads `.cowgit/registry.json`, and surfaces active/leftover sandboxes on session start or resume (silent in non-Git workspaces).
 
