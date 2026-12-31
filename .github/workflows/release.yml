@@ -241,7 +241,9 @@ jobs:
           cmake --build bld-env --parallel
           cmake --install bld-env
           if command -v ccache >/dev/null 2>&1; then ccache -s || true; fi
-          install -m 0755 plyfs/tools/posix/plyfs "$STAGE/bin/plyfs"
+          BASE_VER="${VER%%-*}"
+          sed "s/^PLYFS_VERSION=.*/PLYFS_VERSION=\"${BASE_VER}\"/" plyfs/tools/posix/plyfs > "$STAGE/bin/plyfs"
+          chmod 0755 "$STAGE/bin/plyfs"
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
