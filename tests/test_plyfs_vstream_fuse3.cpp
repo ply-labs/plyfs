@@ -1,13 +1,16 @@
 #define FUSE_USE_VERSION 31
 #include <fuse3/fuse.h>
 
+#include "unionfs/slab_backend.h"
 #include "vstream/stream_scanners.h"
 #include "vstream/vstream_backend.h"
+#include "vstream/vstream_container.h"
 #include "vstream/vstream_recipe.h"
 #include "vstream/zip_scanner.h"
 
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -74,7 +77,7 @@ std::string wide_to_utf8(const std::wstring &w) {
     return out;
 }
 
-std::unique_ptr<VirtualStreamBackend> g_backend;
+std::unique_ptr<Backend> g_backend;
 
 int vs_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *) {
     std::memset(stbuf, 0, sizeof(*stbuf));
@@ -144,17 +147,86 @@ const char *fmt_name(DetectedFormat f) {
     }
 }
 
+int run_fuse_mount(const char *argv0, const std::string &mountpoint) {
+    struct fuse_operations ops{};
+    ops.getattr = vs_getattr;
+    ops.readdir = vs_readdir;
+    ops.open = vs_open;
+    ops.read = vs_read;
+    ops.release = vs_release;
+
+    std::vector<std::string> fuse_args = {argv0, "-f", "-s", mountpoint};
+    std::vector<char *> fuse_argv;
+    for (auto &s : fuse_args) fuse_argv.push_back(const_cast<char *>(s.c_str()));
+
+    return fuse_main(static_cast<int>(fuse_argv.size()), fuse_argv.data(), &ops, nullptr);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 4 || std::string(argv[1]) != "--mount") {
-        std::cerr << "Usage: " << argv[0] << " --mount <mountpoint> <file1> [file2 ...]\n";
+    if (argc < 4) {
+        std::cerr << "Usage:\n"
+                  << "  " << argv[0] << " --mount <mountpoint> <file1> [file2 ...]\n"
+                  << "  " << argv[0] << " --pack-slab <src_dir> <out.slab>\n"
+                  << "  " << argv[0] << " --mount-slab <in.slab> <mountpoint>\n";
+        return 2;
+    }
+
+    const std::string mode = argv[1];
+    if (mode == "--pack-slab") {
+        const std::filesystem::path src_dir = argv[2];
+        const std::filesystem::path out_slab = argv[3];
+        auto slab_rw = plyfs::make_slab_backend(out_slab.wstring());
+        if (!slab_rw) {
+            std::cerr << "ERROR: cannot create PLYSLAB3 at " << out_slab << "\n";
+            return 1;
+        }
+        ContainerPackOptions opts{};
+        opts.zip_ctx.profile = PackProfile::ArchiveMax;
+        ContainerPackStats st{};
+        std::string err;
+        if (!pack_directory_to_backend(src_dir, slab_rw.get(), opts, &st, &err)) {
+            std::cerr << "ERROR: pack_directory_to_backend failed: " << err << "\n";
+            return 1;
+        }
+        if (!plyfs::slab_backend_write_footer(slab_rw.get()) ||
+            !plyfs::slab_backend_sync(slab_rw.get())) {
+            std::cerr << "ERROR: failed finalizing PLYSLAB3 footer/sync\n";
+            return 1;
+        }
+        std::cout << "[PACK_SLAB] files=" << st.files_total
+                  << " virtualized=" << st.files_virtualized
+                  << " passthrough=" << st.files_passthrough
+                  << " blobs=" << st.blobs_written
+                  << " stripes=" << st.stripes_written
+                  << " orig_bytes=" << st.original_bytes
+                  << " slab_bytes=" << std::filesystem::file_size(out_slab) << "\n";
+        return 0;
+    }
+
+    if (mode == "--mount-slab") {
+        const std::filesystem::path in_slab = argv[2];
+        const std::string mountpoint = argv[3];
+        std::shared_ptr<Backend> slab_ro(plyfs::make_slab_backend_readonly(in_slab.wstring()));
+        if (!slab_ro) {
+            std::cerr << "ERROR: cannot open PLYSLAB3 read-only: " << in_slab << "\n";
+            return 1;
+        }
+        g_backend = std::make_unique<VirtualStreamContainerBackend>(std::move(slab_ro));
+        std::cout << "[MOUNT_SLAB] slab=" << in_slab << " mountpoint=" << mountpoint << "\n"
+                  << std::flush;
+        return run_fuse_mount(argv[0], mountpoint);
+    }
+
+    if (mode != "--mount") {
+        std::cerr << "ERROR: unknown mode: " << mode << "\n";
         return 2;
     }
 
     const std::string mountpoint = argv[2];
     InMemoryBlobStore store;
-    g_backend = std::make_unique<VirtualStreamBackend>(L"vstream://fuse3", store.reader());
+    auto vs_backend = std::make_unique<VirtualStreamBackend>(L"vstream://fuse3", store.reader());
 
     for (int i = 3; i < argc; ++i) {
         const std::string src_path = argv[i];
@@ -171,7 +243,7 @@ int main(int argc, char **argv) {
 
         ZipRoutingContext ctx;
         ctx.filename = base;
-        ctx.profile = PackProfile::ArchiveMax; // Enforce EXACT bit-exact synthesis for sha256sum
+        ctx.profile = PackProfile::ArchiveMax;
         VirtualStreamRecipe recipe;
         StreamScanStats stats;
         std::string err;
@@ -181,7 +253,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         const std::wstring wname = utf8_to_wide_rel(base.c_str());
-        if (!g_backend->register_virtual_file(wname, recipe, &err)) {
+        if (!vs_backend->register_virtual_file(wname, recipe, &err)) {
             std::cerr << "ERROR: register failed for " << base << ": " << err << "\n";
             return 1;
         }
@@ -193,16 +265,6 @@ int main(int argc, char **argv) {
                   << std::flush;
     }
 
-    struct fuse_operations ops{};
-    ops.getattr = vs_getattr;
-    ops.readdir = vs_readdir;
-    ops.open = vs_open;
-    ops.read = vs_read;
-    ops.release = vs_release;
-
-    std::vector<std::string> fuse_args = {argv[0], "-f", "-s", mountpoint};
-    std::vector<char *> fuse_argv;
-    for (auto &s : fuse_args) fuse_argv.push_back(const_cast<char *>(s.c_str()));
-
-    return fuse_main(static_cast<int>(fuse_argv.size()), fuse_argv.data(), &ops, nullptr);
+    g_backend = std::move(vs_backend);
+    return run_fuse_mount(argv[0], mountpoint);
 }

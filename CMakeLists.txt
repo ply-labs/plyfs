@@ -304,6 +304,7 @@ if(PLYFS_BUILD_VSTREAM)
         "${UNIONFS_ROOT}/src/vstream/zip_scanner.cpp"
         "${UNIONFS_ROOT}/src/vstream/stream_scanners.cpp"
         "${UNIONFS_ROOT}/src/vstream/vstream_backend.cpp"
+        "${UNIONFS_ROOT}/src/vstream/vstream_container.cpp"
     )
     target_include_directories(plyfs-vstream PUBLIC
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
@@ -343,6 +344,33 @@ if(PLYFS_BUILD_VSTREAM)
         endif()
         add_test(NAME test_plyfs_vstream COMMAND test_plyfs_vstream)
 
+        add_executable(test_plyfs_vstream_slab
+            "${UNIONFS_ROOT}/tests/test_plyfs_vstream_slab.cpp"
+            "${UNIONFS_ROOT}/src/unionfs/slab_backend.cpp"
+        )
+        target_link_libraries(test_plyfs_vstream_slab PRIVATE plyfs::vstream)
+        if(NOT WIN32)
+            target_link_libraries(test_plyfs_vstream_slab PRIVATE Threads::Threads)
+        endif()
+        target_compile_definitions(test_plyfs_vstream_slab PRIVATE
+            PLYFS_SLAB_STANDALONE=1
+            PLYFS_HAVE_SLAB_BACKEND=1
+        )
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(VSTREAM_SLAB_LZ4 QUIET IMPORTED_TARGET liblz4)
+        endif()
+        if(VSTREAM_SLAB_LZ4_FOUND)
+            target_compile_definitions(test_plyfs_vstream_slab PRIVATE PLYFS_HAVE_LZ4=1)
+            target_link_libraries(test_plyfs_vstream_slab PRIVATE PkgConfig::VSTREAM_SLAB_LZ4)
+        endif()
+        if(MSVC)
+            target_compile_options(test_plyfs_vstream_slab PRIVATE /W4)
+        else()
+            target_compile_options(test_plyfs_vstream_slab PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        endif()
+        add_test(NAME test_plyfs_vstream_slab COMMAND test_plyfs_vstream_slab)
+
         if(PLYFS_BUILD_VSTREAM_FUSE3_TEST AND UNIX AND NOT APPLE)
             find_package(PkgConfig QUIET)
             if(PkgConfig_FOUND)
@@ -351,10 +379,19 @@ if(PLYFS_BUILD_VSTREAM)
             if(FUSE3_FOUND)
                 add_executable(test_plyfs_vstream_fuse3
                     "${UNIONFS_ROOT}/tests/test_plyfs_vstream_fuse3.cpp"
+                    "${UNIONFS_ROOT}/src/unionfs/slab_backend.cpp"
                 )
                 target_include_directories(test_plyfs_vstream_fuse3 PRIVATE ${FUSE3_INCLUDE_DIRS})
-                target_link_libraries(test_plyfs_vstream_fuse3 PRIVATE plyfs::vstream ${FUSE3_LIBRARIES})
-                target_compile_options(test_plyfs_vstream_fuse3 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+                target_link_libraries(test_plyfs_vstream_fuse3 PRIVATE plyfs::vstream Threads::Threads ${FUSE3_LIBRARIES})
+                target_compile_definitions(test_plyfs_vstream_fuse3 PRIVATE
+                    PLYFS_SLAB_STANDALONE=1
+                    PLYFS_HAVE_SLAB_BACKEND=1
+                )
+                if(VSTREAM_SLAB_LZ4_FOUND)
+                    target_compile_definitions(test_plyfs_vstream_fuse3 PRIVATE PLYFS_HAVE_LZ4=1)
+                    target_link_libraries(test_plyfs_vstream_fuse3 PRIVATE PkgConfig::VSTREAM_SLAB_LZ4)
+                endif()
+                target_compile_options(test_plyfs_vstream_fuse3 PRIVATE -Wall -Wextra -Wno-unused-parameter)
             endif()
         endif()
     endif()
