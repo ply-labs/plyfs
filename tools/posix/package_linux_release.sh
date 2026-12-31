@@ -228,6 +228,20 @@ cmake -G "$GENERATOR" \
 cmake --build "$WORK/bld-env" --parallel
 cmake --install "$WORK/bld-env" 
 
+if [ "$STATIC_BUILD" -eq 0 ]; then
+    cmake -G "$GENERATOR" \
+        ${CCACHE_OPT_C:+"$CCACHE_OPT_C"} \
+        ${CCACHE_OPT_CXX:+"$CCACHE_OPT_CXX"} \
+        -S "$REPO/cmake/plyfs-vstream-only" \
+        -B "$WORK/bld-vstream" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DPLYFS_VERSION_OVERRIDE="$PKG_VER" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_INSTALL_PREFIX="$STAGE"
+    cmake --build "$WORK/bld-vstream" --parallel
+    cmake --install "$WORK/bld-vstream"
+fi
+
 echo
 echo "=== P3) ELF 依赖闭包、静态门禁与 GLIBC 符号上限校验 ==="
 for b in $LINUX_BINS; do
@@ -283,7 +297,7 @@ if [ -n "$MAX_GLIBC" ]; then
     for b in $LINUX_BINS; do
         ELF_TARGETS="$ELF_TARGETS $STAGE/bin/$b"
     done
-    for libf in "$STAGE"/lib/libplyfs.so*; do
+    for libf in "$STAGE"/lib/libplyfs.so* "$STAGE"/lib/libplyfs_vstream.so*; do
         if [ -f "$libf" ] && [ ! -L "$libf" ]; then
             ELF_TARGETS="$ELF_TARGETS $libf"
         fi
@@ -322,6 +336,11 @@ test -f "$STAGE/LICENSE"
 test -f "$STAGE/THIRD_PARTY_NOTICES.txt"
 test -f "$STAGE/lib/systemd/user/plyfs-daemon.service"
 test -f "$STAGE/share/plyfs-fuse/init/plyfs-daemon.openrc.example"
+if [ "$STATIC_BUILD" -eq 0 ]; then
+    test -f "$STAGE/lib/libplyfs_vstream.so" || { echo "Missing installed DSO: $STAGE/lib/libplyfs_vstream.so" >&2; exit 1; }
+    test -f "$STAGE/plugins.d/plyfs-vstream.toml" || { echo "Missing ADR-005 manifest: $STAGE/plugins.d/plyfs-vstream.toml" >&2; exit 1; }
+    echo "  vstream DSO + ADR-005 manifest OK: plugins.d/plyfs-vstream.toml"
+fi
 
 echo
 echo "=== P4) 生成 release-manifest.json 与 tar.gz 归档 ==="

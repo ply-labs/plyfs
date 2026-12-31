@@ -317,6 +317,9 @@ jobs:
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-svc plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           ccache -s || true
           cmake --install bld-mit --prefix stage-mit
+          cmake -S plyfs/cmake/plyfs-vstream-only -B bld-vstream-mit -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPLYFS_VERSION_OVERRIDE=$VER" -DPLYFS_VSTREAM_INSTALL_MANIFEST=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake --build bld-vstream-mit --parallel
+          cmake --install bld-vstream-mit --prefix stage-mit
       - shell: pwsh
         env:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
@@ -326,6 +329,11 @@ jobs:
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/sign-windows-binaries.ps1 -Paths stage-mit/bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vstreamDll = Join-Path (Resolve-Path 'stage-mit').Path 'bin\plyfs_vstream.dll'
+          if (-not (Test-Path -LiteralPath $vstreamDll)) { throw "Missing signed plyfs_vstream.dll at $vstreamDll" }
+          $vstreamOut = Join-Path (Resolve-Path 'stage-mit').Path 'plugins.d\plyfs-vstream.toml'
+          cmake "-DLIB_PATH=$vstreamDll" "-DVERSION=$ver" "-DOUT_PATH=$vstreamOut" -P plyfs/cmake/generate_vstream_manifest.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
