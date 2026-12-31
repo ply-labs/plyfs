@@ -305,8 +305,10 @@ if(PLYFS_BUILD_VSTREAM)
         "${UNIONFS_ROOT}/src/vstream/stream_scanners.cpp"
         "${UNIONFS_ROOT}/src/vstream/vstream_backend.cpp"
         "${UNIONFS_ROOT}/src/vstream/vstream_container.cpp"
+        "${UNIONFS_ROOT}/src/vstream/vstream_c.cpp"
     )
     target_include_directories(plyfs-vstream PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/include>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vstream>
         $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/vfsbridge>
@@ -343,6 +345,22 @@ if(PLYFS_BUILD_VSTREAM)
             target_compile_options(test_plyfs_vstream PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
         add_test(NAME test_plyfs_vstream COMMAND test_plyfs_vstream)
+
+        add_executable(test_plyfs_vstream_c11
+            "${UNIONFS_ROOT}/tests/test_plyfs_vstream_c11.c"
+        )
+        target_link_libraries(test_plyfs_vstream_c11 PRIVATE plyfs::vstream)
+        if(MSVC)
+            target_compile_options(test_plyfs_vstream_c11 PRIVATE /TC /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_vstream_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        set_target_properties(test_plyfs_vstream_c11 PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+        )
+        add_test(NAME test_plyfs_vstream_c11 COMMAND test_plyfs_vstream_c11)
 
         add_executable(test_plyfs_vstream_slab
             "${UNIONFS_ROOT}/tests/test_plyfs_vstream_slab.cpp"
