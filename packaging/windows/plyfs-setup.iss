@@ -149,6 +149,8 @@ english.RunDoctor=Run plyfs doctor to verify environment readiness
 chinesesimplified.RunDoctor=运行 plyfs doctor 检查运行环境状态
 english.ShortcutSettings=PlyFS Settings
 chinesesimplified.ShortcutSettings=PlyFS 设置
+english.ShortcutMounts=PlyFS Active Mounts
+chinesesimplified.ShortcutMounts=PlyFS 活跃挂载管理
 english.ExistingInstallPrefix=Existing installation detected: PlyFS
 chinesesimplified.ExistingInstallPrefix=检测到已安装版本：PlyFS
 english.ExistingInstallSuffix=. Continuing will upgrade or repair this installation.
@@ -318,6 +320,7 @@ Source: "{#MyDokanyMsiPath}"; DestName: "Dokan_x64.msi"; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\PlyFS\{cm:ShortcutSettings}"; Filename: "{app}\bin\plyfs-shell-open.exe"; Parameters: "--settings"; WorkingDir: "{app}\bin"
+Name: "{autoprograms}\PlyFS\{cm:ShortcutMounts}"; Filename: "{app}\bin\plyfs-shell-open.exe"; Parameters: "--mounts"; WorkingDir: "{app}\bin"
 
 [Run]
 ; Detach Explorer restart from Inno Setup's RedirectionGuard process tree via Task Scheduler
@@ -2123,9 +2126,9 @@ end;
 
 function InitializeUninstall(): Boolean;
 var
-  RuntimeDir, LocalRoot, CowgitExe, Listing, RepoListing, CowListing, MsgText: string;
+  RuntimeDir, LocalRoot, CowgitExe, ShellOpenExe, Listing, RepoListing, CowListing, MsgText: string;
   SeenPaths, DisplayItems, ManagedRepos, CowLayers: TStringList;
-  I, MaxShow: Integer;
+  I, MaxShow, UiExitCode: Integer;
 begin
   Result := True;
   GUninstallKeepMetadata := True;
@@ -2135,6 +2138,7 @@ begin
   LocalRoot := ExpandConstant('{localappdata}\PlyFS');
   RuntimeDir := LocalRoot + '\runtime';
   CowgitExe := ExpandConstant('{app}\bin\cowgit.exe');
+  ShellOpenExe := ExpandConstant('{app}\bin\plyfs-shell-open.exe');
   SeenPaths := TStringList.Create;
   DisplayItems := TStringList.Create;
   ManagedRepos := TStringList.Create;
@@ -2144,6 +2148,21 @@ begin
     CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems);
     CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisplayItems, ManagedRepos);
     CollectRecentCowLayersFromHistory(LocalRoot + '\unmount-history.jsonl', SeenPaths, CowLayers);
+
+    if (DisplayItems.Count > 0) and FileExists(ShellOpenExe) then begin
+      UiExitCode := 0;
+      if Exec(ShellOpenExe, '--uninstall-check', ExpandConstant('{app}\bin'), SW_SHOWNORMAL, ewWaitUntilTerminated, UiExitCode) then begin
+        if UiExitCode <> 0 then begin
+          Result := False;
+          Exit;
+        end;
+        // Re-scan after the interactive Active Mounts window returns so already-unmounted items do not trigger redundant warnings.
+        SeenPaths.Clear;
+        DisplayItems.Clear;
+        CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisplayItems);
+        CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems);
+      end;
+    end;
 
     if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) and (CowLayers.Count = 0) then begin
       GUninstallKeepMetadata := (MsgBox(CustomMessage('UninstallKeepMetadataPrompt'), mbConfirmation, MB_YESNO) = IDYES);

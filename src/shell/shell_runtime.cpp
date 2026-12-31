@@ -552,17 +552,27 @@ bool launch_action_helper(const std::wstring &product_directory,
 #endif
 }
 
-bool launch_settings_helper(const std::wstring &product_directory,
+bool launch_shell_open_flag(const std::wstring &product_directory,
+                            const wchar_t *flag,
+                            const std::wstring &optional_arg,
                             HANDLE *child_process) noexcept {
     if (child_process) *child_process = nullptr;
-    if (product_directory.empty()) return false;
+    if (product_directory.empty() || !flag || !*flag) return false;
 #ifdef FASTFS_SHELL_TEST_HOOKS
     (void)product_directory;
+    (void)flag;
+    (void)optional_arg;
     return false;
 #else
     try {
         const std::wstring executable = product_directory + L"\\plyfs-shell-open.exe";
-        std::wstring command = L"\"" + executable + L"\" --settings";
+        std::wstring command = L"\"" + executable + L"\" " + flag;
+        if (!optional_arg.empty()) {
+            std::wstring arg = optional_arg;
+            while (arg.size() > 3 && arg.back() == L'\\') arg.pop_back();
+            if (!arg.empty() && arg.back() == L'\\') arg.push_back(L'\\');
+            command += L" \"" + arg + L"\"";
+        }
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
@@ -578,6 +588,11 @@ bool launch_settings_helper(const std::wstring &product_directory,
     }
     return false;
 #endif
+}
+
+bool launch_settings_helper(const std::wstring &product_directory,
+                            HANDLE *child_process) noexcept {
+    return launch_shell_open_flag(product_directory, L"--settings", {}, child_process);
 }
 
 bool read_handoff(HANDLE section, AcceptedMount *mount, ClientOptions *options,

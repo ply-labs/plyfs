@@ -22,6 +22,12 @@ inline constexpr GUID kSubMountAdjacentClsid =
     {0x3a64c804, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x04}};
 inline constexpr GUID kSubSettingsClsid =
     {0x3a64c805, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x05}};
+inline constexpr GUID kBgSubQuickMountClsid =
+    {0x3a64c811, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x11}};
+inline constexpr GUID kBgSubMountsClsid =
+    {0x3a64c812, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x12}};
+inline constexpr GUID kBgSubSettingsClsid =
+    {0x3a64c813, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x13}};
 
 HRESULT text(const wchar_t *value, PWSTR *out) {
     if (!out) return E_POINTER;
@@ -382,11 +388,230 @@ public:
     }
 };
 
+enum class BgSubAction { QuickMount, ManageMounts, Settings };
+
+class BgSubCommand final : public IExplorerCommand {
+    std::atomic<ULONG> refs_{1};
+    BgSubAction action_;
+public:
+    explicit BgSubCommand(BgSubAction action) : action_(action) { ++g_objects; }
+    ~BgSubCommand() { --g_objects; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IExplorerCommand) return E_NOINTERFACE;
+        *out = static_cast<IExplorerCommand *>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = --refs_; if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray *, PWSTR *out) override {
+        const bool zh = fastfs::shell::is_zh_ui();
+        switch (action_) {
+        case BgSubAction::QuickMount:
+            return text(zh ? L"\u5feb\u901f\u6302\u8f7d (\u7f51\u5740 / \u6587\u4ef6)..."
+                           : L"Quick Mount (URL / File)...", out);
+        case BgSubAction::ManageMounts:
+            return text(zh ? L"\u7ba1\u7406\u6d3b\u8dc3\u6302\u8f7d..."
+                           : L"Manage Active Mounts...", out);
+        case BgSubAction::Settings:
+            return text(zh ? L"\u8bbe\u7f6e..." : L"Settings...", out);
+        }
+        return E_UNEXPECTED;
+    }
+    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
+        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
+        const bool zh = fastfs::shell::is_zh_ui();
+        switch (action_) {
+        case BgSubAction::QuickMount:
+            return text(zh ? L"\u8f93\u5165\u7f51\u5740\u6216\u672c\u5730\u8def\u5f84\uff0c\u76f4\u63a5\u6302\u8f7d\u5230\u5f53\u524d\u76ee\u5f55\u6216\u4e34\u65f6\u76ee\u5f55"
+                           : L"Enter a URL or local path to mount into this folder or a temporary folder", out);
+        case BgSubAction::ManageMounts:
+            return text(zh ? L"\u67e5\u770b\u5e76\u7ba1\u7406\u6240\u6709\u5f53\u524d\u6d3b\u8dc3\u7684 PlyFS \u6302\u8f7d"
+                           : L"View and manage all active PlyFS mounts", out);
+        case BgSubAction::Settings:
+            return text(zh ? L"\u6253\u5f00 PlyFS \u8bbe\u7f6e" : L"Open PlyFS Settings", out);
+        }
+        return E_UNEXPECTED;
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID *out) override {
+        if (!out) return E_POINTER;
+        switch (action_) {
+        case BgSubAction::QuickMount: *out = kBgSubQuickMountClsid; return S_OK;
+        case BgSubAction::ManageMounts: *out = kBgSubMountsClsid; return S_OK;
+        case BgSubAction::Settings: *out = kBgSubSettingsClsid; return S_OK;
+        }
+        return E_UNEXPECTED;
+    }
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray *, BOOL, EXPCMDSTATE *out) override {
+        if (!out) return E_POINTER;
+        *out = ECS_ENABLED;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray *items, IBindCtx *) override {
+        try {
+            const std::wstring prod = fastfs::shell::module_directory(g_module);
+            if (action_ == BgSubAction::Settings) {
+                return fastfs::shell::launch_shell_open_flag(prod, L"--settings")
+                    ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+            }
+            if (action_ == BgSubAction::ManageMounts) {
+                return fastfs::shell::launch_shell_open_flag(prod, L"--mounts")
+                    ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+            }
+            std::wstring dir;
+            if (items) {
+                (void)fastfs::shell::selection_directory_path(items, &dir);
+            }
+            return fastfs::shell::launch_shell_open_flag(prod, L"--quick-mount", dir)
+                ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
+    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS *out) override {
+        if (!out) return E_POINTER; *out = ECF_DEFAULT; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand **out) override {
+        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+    }
+};
+
+class BgSubCommandEnum final : public IEnumExplorerCommand {
+    std::atomic<ULONG> refs_{1};
+    std::vector<IExplorerCommand *> items_;
+    size_t index_ = 0;
+public:
+    BgSubCommandEnum() {
+        ++g_objects;
+        if (auto *q = new (std::nothrow) BgSubCommand(BgSubAction::QuickMount)) items_.push_back(q);
+        if (auto *m = new (std::nothrow) BgSubCommand(BgSubAction::ManageMounts)) items_.push_back(m);
+        if (auto *s = new (std::nothrow) BgSubCommand(BgSubAction::Settings)) items_.push_back(s);
+    }
+    BgSubCommandEnum(const std::vector<IExplorerCommand *> &src, size_t idx) : items_(src), index_(idx) {
+        ++g_objects;
+        for (auto *item : items_) {
+            if (item) item->AddRef();
+        }
+    }
+    ~BgSubCommandEnum() {
+        for (auto *item : items_) {
+            if (item) item->Release();
+        }
+        --g_objects;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IEnumExplorerCommand) return E_NOINTERFACE;
+        *out = static_cast<IEnumExplorerCommand *>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = --refs_; if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG celt, IExplorerCommand **pUICommand, ULONG *pceltFetched) override {
+        if (!pUICommand) return E_POINTER;
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        ULONG fetched = 0;
+        while (fetched < celt && index_ < items_.size()) {
+            IExplorerCommand *cmd = items_[index_++];
+            cmd->AddRef();
+            pUICommand[fetched++] = cmd;
+        }
+        if (pceltFetched) *pceltFetched = fetched;
+        return fetched == celt ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override {
+        const size_t remaining = items_.size() - index_;
+        if (celt <= remaining) {
+            index_ += celt;
+            return S_OK;
+        }
+        index_ = items_.size();
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        index_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumExplorerCommand **ppenum) override {
+        if (!ppenum) return E_POINTER;
+        *ppenum = nullptr;
+        auto *copy = new (std::nothrow) BgSubCommandEnum(items_, index_);
+        if (!copy) return E_OUTOFMEMORY;
+        *ppenum = copy;
+        return S_OK;
+    }
+};
+
+class BgMenuCommand final : public IExplorerCommand {
+    std::atomic<ULONG> refs_{1};
+public:
+    BgMenuCommand() { ++g_objects; }
+    ~BgMenuCommand() { --g_objects; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IExplorerCommand) return E_NOINTERFACE;
+        *out = static_cast<IExplorerCommand *>(this); AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = --refs_; if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray *, PWSTR *out) override {
+        return text(L"PlyFS", out);
+    }
+    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray *, PWSTR *out) override {
+        if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray *, PWSTR *out) override {
+        return text(fastfs::shell::is_zh_ui()
+                        ? L"\u4f7f\u7528 PlyFS \u5feb\u901f\u6302\u8f7d\u7f51\u5740/\u6587\u4ef6\u6216\u7ba1\u7406\u6d3b\u8dc3\u6302\u8f7d"
+                        : L"Quick mount a URL/file or manage active PlyFS mounts",
+                    out);
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID *out) override {
+        if (!out) return E_POINTER; *out = fastfs::shell::kBgMenuClsid; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray *, BOOL, EXPCMDSTATE *out) override {
+        if (!out) return E_POINTER;
+        *out = ECS_ENABLED;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray *items, IBindCtx *) override {
+        try {
+            const std::wstring prod = fastfs::shell::module_directory(g_module);
+            std::wstring dir;
+            if (items) {
+                (void)fastfs::shell::selection_directory_path(items, &dir);
+            }
+            return fastfs::shell::launch_shell_open_flag(prod, L"--quick-mount", dir)
+                ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
+    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS *out) override {
+        if (!out) return E_POINTER; *out = ECF_HASSUBCOMMANDS; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        auto *enumerator = new (std::nothrow) BgSubCommandEnum;
+        if (!enumerator) return E_OUTOFMEMORY;
+        *out = enumerator;
+        return S_OK;
+    }
+};
+
+enum class FactoryKind { FileCommand, DirUnmount, BgMenu };
+
 class Factory final : public IClassFactory {
     std::atomic<ULONG> refs_{1};
-    bool dir_unmount_ = false;
+    FactoryKind kind_ = FactoryKind::FileCommand;
 public:
-    explicit Factory(bool dir_unmount) : dir_unmount_(dir_unmount) { ++g_objects; }
+    explicit Factory(FactoryKind kind) : kind_(kind) { ++g_objects; }
     ~Factory() { --g_objects; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
         if (!out) return E_POINTER;
@@ -399,9 +624,14 @@ public:
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **out) override {
         if (!out) return E_POINTER; *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        IExplorerCommand *command = dir_unmount_
-            ? static_cast<IExplorerCommand *>(new (std::nothrow) DirUnmountCommand)
-            : static_cast<IExplorerCommand *>(new (std::nothrow) Command);
+        IExplorerCommand *command = nullptr;
+        if (kind_ == FactoryKind::DirUnmount) {
+            command = new (std::nothrow) DirUnmountCommand;
+        } else if (kind_ == FactoryKind::BgMenu) {
+            command = new (std::nothrow) BgMenuCommand;
+        } else {
+            command = new (std::nothrow) Command;
+        }
         if (!command) return E_OUTOFMEMORY;
         HRESULT status = command->QueryInterface(iid, out);
         command->Release();
@@ -420,15 +650,17 @@ public:
 
 extern "C" HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out) {
     if (!out) return E_POINTER; *out = nullptr;
-    bool dir_unmount = false;
+    FactoryKind kind = FactoryKind::FileCommand;
     if (clsid == fastfs::shell::kCommandClsid) {
-        dir_unmount = false;
+        kind = FactoryKind::FileCommand;
     } else if (clsid == fastfs::shell::kDirUnmountClsid) {
-        dir_unmount = true;
+        kind = FactoryKind::DirUnmount;
+    } else if (clsid == fastfs::shell::kBgMenuClsid) {
+        kind = FactoryKind::BgMenu;
     } else {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    auto *factory = new (std::nothrow) Factory(dir_unmount);
+    auto *factory = new (std::nothrow) Factory(kind);
     if (!factory) return E_OUTOFMEMORY;
     HRESULT status = factory->QueryInterface(iid, out); factory->Release(); return status;
 }

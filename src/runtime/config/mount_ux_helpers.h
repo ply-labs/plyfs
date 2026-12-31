@@ -18,6 +18,199 @@ struct ActiveMountEntry {
     std::string mount_point;
 };
 
+inline std::string trim_ascii_and_quotes(std::string s) {
+    auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.size() >= 2 &&
+        ((s.front() == '"' && s.back() == '"') ||
+         (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+    }
+    return s;
+}
+
+inline std::string to_ascii_lower(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+inline bool starts_with_ci(const std::string &s, const char *prefix) {
+    size_t i = 0;
+    while (prefix[i] != '\0') {
+        if (i >= s.size()) return false;
+        unsigned char a = static_cast<unsigned char>(s[i]);
+        unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+        ++i;
+    }
+    return true;
+}
+
+inline bool ends_with_ci(const std::string &s, const char *suffix) {
+    size_t slen = 0;
+    while (suffix[slen] != '\0') ++slen;
+    if (s.size() < slen) return false;
+    const size_t off = s.size() - slen;
+    for (size_t i = 0; i < slen; ++i) {
+        unsigned char a = static_cast<unsigned char>(s[off + i]);
+        unsigned char b = static_cast<unsigned char>(suffix[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+inline bool is_http_url_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    return starts_with_ci(s, "http://") || starts_with_ci(s, "https://");
+}
+
+inline bool is_remote_url_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    return starts_with_ci(s, "http://") ||
+           starts_with_ci(s, "https://") ||
+           starts_with_ci(s, "s3://") ||
+           starts_with_ci(s, "sftp://") ||
+           starts_with_ci(s, "dav://") ||
+           starts_with_ci(s, "davs://") ||
+           starts_with_ci(s, "webdav://") ||
+           starts_with_ci(s, "webdavs://") ||
+           starts_with_ci(s, "ftp://") ||
+           starts_with_ci(s, "fusewire://");
+}
+
+inline bool needs_allow_remote_flag_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    return starts_with_ci(s, "http://") ||
+           starts_with_ci(s, "https://") ||
+           starts_with_ci(s, "s3://") ||
+           starts_with_ci(s, "dav://") ||
+           starts_with_ci(s, "davs://") ||
+           starts_with_ci(s, "webdav://") ||
+           starts_with_ci(s, "webdavs://") ||
+           starts_with_ci(s, "ftp://");
+}
+
+inline bool looks_like_local_path_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    if (s.size() < 3) return false;
+    const bool drive_path =
+        ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
+        s[1] == ':' && (s[2] == '\\' || s[2] == '/');
+    const bool unc_path = (s[0] == '\\' && s[1] == '\\' && s.size() >= 5);
+    return drive_path || unc_path;
+}
+
+inline bool looks_like_mountable_source_utf8(const std::string &raw) {
+    const std::string s = trim_ascii_and_quotes(raw);
+    if (s.empty() || s.find('\n') != std::string::npos || s.find('\r') != std::string::npos) {
+        return false;
+    }
+    return is_remote_url_utf8(s) || looks_like_local_path_utf8(s);
+}
+
+// Redact `scheme://user:secret@host/...` -> `scheme://user:***@host/...`
+// so credentials are never echoed in UI lists, error dialogs, or logs.
+inline std::string redact_source_credentials_utf8(const std::string &raw) {
+    const size_t scheme_pos = raw.find("://");
+    if (scheme_pos == std::string::npos) return raw;
+    const size_t auth_start = scheme_pos + 3;
+    const size_t slash_pos = raw.find_first_of("/?#", auth_start);
+    const size_t auth_end = (slash_pos == std::string::npos) ? raw.size() : slash_pos;
+    const size_t at_pos = raw.rfind('@', auth_end - 1);
+    if (at_pos == std::string::npos || at_pos < auth_start) return raw;
+    const size_t colon_pos = raw.find(':', auth_start);
+    if (colon_pos == std::string::npos || colon_pos >= at_pos) return raw;
+    return raw.substr(0, colon_pos + 1) + "***" + raw.substr(at_pos);
+}
+
+// Derive a clean Windows-safe folder name from any URL or local file path.
+inline std::string derive_mount_folder_name_utf8(const std::string &raw) {
+    std::string s = trim_ascii_and_quotes(raw);
+    if (s.empty()) return "plyfs-mount";
+
+    // Strip query string and fragment for URLs; strip #fragment for local paths.
+    if (is_remote_url_utf8(s)) {
+        const size_t cut = s.find_first_of("?#");
+        if (cut != std::string::npos) s.resize(cut);
+        while (!s.empty() && s.back() == '/') s.pop_back();
+        const size_t scheme_pos = s.find("://");
+        const size_t after_scheme = (scheme_pos == std::string::npos) ? 0 : (scheme_pos + 3);
+        const size_t last_slash = s.find_last_of('/');
+        if (last_slash != std::string::npos && last_slash >= after_scheme && last_slash + 1 < s.size()) {
+            s = s.substr(last_slash + 1);
+        } else {
+            // Host-only URL like sftp://user@devbox:22
+            s = s.substr(after_scheme);
+            const size_t at = s.rfind('@');
+            if (at != std::string::npos) s = s.substr(at + 1);
+            const size_t colon = s.find(':');
+            if (colon != std::string::npos) s.resize(colon);
+        }
+    } else {
+        const size_t hash = s.find('#');
+        if (hash != std::string::npos) s.resize(hash);
+        while (s.size() > 3 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+        const size_t sep = s.find_last_of("\\/");
+        if (sep != std::string::npos && sep + 1 < s.size()) {
+            s = s.substr(sep + 1);
+        }
+    }
+
+    // Strip known compound & single archive/image extensions.
+    static constexpr const char *kCompoundExts[] = {
+        ".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar.lz4"
+    };
+    bool stripped = false;
+    for (const char *ext : kCompoundExts) {
+        if (ends_with_ci(s, ext) && s.size() > std::string(ext).size()) {
+            s.resize(s.size() - std::string(ext).size());
+            stripped = true;
+            break;
+        }
+    }
+    if (!stripped) {
+        static constexpr const char *kSingleExts[] = {
+            ".zip", ".tar", ".tgz", ".txz", ".tbz2", ".tzst", ".7z", ".rar",
+            ".iso", ".udf", ".wim", ".esd", ".qcow2", ".vhd", ".vhdx", ".dmg",
+            ".img", ".raw", ".ext2", ".ext4", ".squashfs", ".erofs", ".asar", ".dwarfs"
+        };
+        for (const char *ext : kSingleExts) {
+            if (ends_with_ci(s, ext) && s.size() > std::string(ext).size()) {
+                s.resize(s.size() - std::string(ext).size());
+                break;
+            }
+        }
+    }
+
+    // Sanitize Windows-illegal filename characters.
+    std::string clean;
+    clean.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+            clean.push_back('_');
+        } else {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+    if (clean.empty() || clean == "." || clean == "..") return "plyfs-mount";
+    if (clean.size() > 80) clean.resize(80);
+    return clean;
+}
+
 inline std::string normalize_win_path_lower_utf8(std::string p) {
     for (char &c : p) {
         if (c == '/') c = '\\';
@@ -120,6 +313,24 @@ inline std::string find_existing_adjacent_mount(
     return {};
 }
 
+// Find an existing active mount for `source_utf8` inside a specific parent directory.
+inline std::string find_existing_mount_in_parent(
+    const std::vector<ActiveMountEntry> &active,
+    const std::string &source_utf8,
+    const std::string &parent_dir) {
+    if (source_utf8.empty() || parent_dir.empty()) return {};
+    const std::string norm_src = normalize_win_path_lower_utf8(source_utf8);
+    const std::string norm_parent = normalize_win_path_lower_utf8(parent_dir);
+    for (const auto &e : active) {
+        if (e.mount_point.empty()) continue;
+        if (!source_matches_utf8(e.source, norm_src)) continue;
+        if (parent_dir_utf8(e.mount_point) == norm_parent) {
+            return e.mount_point;
+        }
+    }
+    return {};
+}
+
 // Find all active mounts whose source (or base path before '#') matches `source_utf8`.
 inline std::vector<ActiveMountEntry> find_active_mounts_for_source(
     const std::vector<ActiveMountEntry> &active,
@@ -143,10 +354,7 @@ inline std::vector<ActiveMountEntry> find_matching_mounts(
     std::vector<ActiveMountEntry> out;
     if (target_utf8.empty()) return out;
     const std::string target_path_norm = normalize_win_path_lower_utf8(target_utf8);
-    std::string target_lower = target_utf8;
-    for (char &c : target_lower) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
+    const std::string target_lower = to_ascii_lower(target_utf8);
 
     for (const auto &e : active) {
         const bool mp_hit = !e.mount_point.empty() &&
@@ -218,6 +426,46 @@ inline std::string format_multi_mount_dialog_body(
         }
     }
     return out;
+}
+
+struct QuickMountOptions {
+    std::string source;
+    std::string target_mount_point;  // Empty -> service temp mount
+    bool persistent = false;
+    bool fallback_download = false;
+    bool open_in_explorer = true;
+};
+
+inline std::string quote_win_arg_utf8(std::string arg) {
+    while (arg.size() > 3 && arg.back() == '\\') arg.pop_back();
+    if (!arg.empty() && arg.back() == '\\') arg.push_back('\\');
+    return "\"" + arg + "\"";
+}
+
+// Build the CLI arguments passed to `plyfs.exe` for Universal Quick-Mount.
+inline std::string build_quick_mount_cli_args_utf8(const QuickMountOptions &opts) {
+    const std::string src = trim_ascii_and_quotes(opts.source);
+    std::string args = "mount";
+    if (opts.open_in_explorer) {
+        args += " --open";
+    }
+    if (opts.persistent && !opts.target_mount_point.empty()) {
+        args += " --persistent";
+    }
+    if (needs_allow_remote_flag_utf8(src)) {
+        args += " --allow-remote";
+    }
+    if (is_http_url_utf8(src)) {
+        args += " --http-cache sparse";
+        if (opts.fallback_download) {
+            args += " --fallback-download";
+        }
+    }
+    args += " " + quote_win_arg_utf8(src);
+    if (!opts.target_mount_point.empty()) {
+        args += " " + quote_win_arg_utf8(opts.target_mount_point);
+    }
+    return args;
 }
 
 }  // namespace plyfs::ux

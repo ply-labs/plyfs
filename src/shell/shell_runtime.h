@@ -9,6 +9,8 @@ inline constexpr CLSID kCommandClsid =
     {0x15be20fa, 0xc4c0, 0x458e, {0x8b, 0xcf, 0x6c, 0x90, 0x45, 0x5a, 0xd2, 0x71}};
 inline constexpr CLSID kDirUnmountClsid =
     {0x7c6a58b2, 0x3e49, 0x4f91, {0x9a, 0x2e, 0x4d, 0x12, 0xf8, 0xb5, 0x0c, 0x94}};
+inline constexpr CLSID kBgMenuClsid =
+    {0x9e4c71d3, 0x5b20, 0x4a82, {0x8f, 0x14, 0x62, 0xc9, 0x3a, 0x71, 0x5e, 0x20}};
 
 void set_shell_module(HMODULE module) noexcept;
 std::wstring module_directory(HMODULE module);
@@ -32,6 +34,10 @@ bool launch_action_helper(const std::wstring &product_directory,
                           const std::wstring &target_path,
                           HANDLE *child_process = nullptr) noexcept;
 bool launch_settings_helper(const std::wstring &product_directory,
+                            HANDLE *child_process = nullptr) noexcept;
+bool launch_shell_open_flag(const std::wstring &product_directory,
+                            const wchar_t *flag,
+                            const std::wstring &optional_arg = {},
                             HANDLE *child_process = nullptr) noexcept;
 bool read_handoff(HANDLE section, AcceptedMount *mount, ClientOptions *options,
                    uint32_t *ready_timeout_ms);

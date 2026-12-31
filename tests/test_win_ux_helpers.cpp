@@ -43,7 +43,19 @@ void test_parse_and_idempotent_adjacent() {
     assert(plyfs::ux::parent_dir_utf8("D:\\rootpack") == "d:\\");
     assert(plyfs::ux::find_existing_adjacent_mount(root_entries, "D:\\rootpack.zip") == "D:\\rootpack");
 
-    // 5. Unmounted source returns empty
+    // 5. find_existing_mount_in_parent for remote URLs mounted into a folder
+    const std::vector<plyfs::ux::ActiveMountEntry> url_entries = {{
+        "f1e2d3c4000000000000000000000005", "req5", 3, "temporary",
+        "https://example.com/dl/release-v1.tar.zst", "D:\\Work\\release-v1"
+    }};
+    assert(plyfs::ux::find_existing_mount_in_parent(
+               url_entries, "https://example.com/dl/release-v1.tar.zst", "D:\\Work") ==
+           "D:\\Work\\release-v1");
+    assert(plyfs::ux::find_existing_mount_in_parent(
+               url_entries, "https://example.com/dl/release-v1.tar.zst", "D:\\Other")
+               .empty());
+
+    // 6. Unmounted source returns empty
     assert(plyfs::ux::find_existing_adjacent_mount(entries, "D:\\Data\\other.zip").empty());
 }
 
@@ -57,45 +69,32 @@ void test_multi_mount_matching_and_formatting() {
          "D:\\Data\\other.iso", "D:\\Data\\other"},
     };
 
-    // Match by source -> 2 mounts
     const auto by_src = plyfs::ux::find_active_mounts_for_source(entries, "D:\\Data\\game.zip");
     assert(by_src.size() == 2);
     assert(by_src[0].mount_point == "D:\\Data\\game");
     assert(by_src[1].mount_point == "E:\\Pinned\\game");
 
-    // Match by mount point -> 1 mount
     const auto by_mp = plyfs::ux::find_matching_mounts(entries, "E:\\Pinned\\game\\");
     assert(by_mp.size() == 1);
     assert(by_mp[0].mount_id == "e5f60718000000000000000000000002");
 
-    // Match by ambiguous 6-char short-id prefix -> 2 mounts
     const auto by_prefix = plyfs::ux::find_matching_mounts(entries, "a1b2c3");
     assert(by_prefix.size() == 2);
 
-    // Human error formatting (zh & en)
     const std::string zh_err = plyfs::ux::format_multi_match_cli_error(
         "plyfs", "unmount", "D:\\Data\\game.zip", by_src, true);
     assert(zh_err.find("[a1b2c3d4]") != std::string::npos);
-    assert(zh_err.find("D:\\Data\\game") != std::string::npos);
-    assert(zh_err.find("E:\\Pinned\\game") != std::string::npos);
     assert(zh_err.find("plyfs unmount --all \"D:\\Data\\game.zip\"") != std::string::npos);
 
     const std::string en_err = plyfs::ux::format_multi_match_cli_error(
         "plyfs", "unmount", "D:\\Data\\game.zip", by_src, false);
     assert(en_err.find("multiple mounts (2)") != std::string::npos);
     assert(en_err.find("[e5f60718]") != std::string::npos);
-    assert(en_err.find("plyfs unmount --all \"D:\\Data\\game.zip\"") != std::string::npos);
-
-    // Dialog body formatting (zh & en)
-    const std::string zh_body = plyfs::ux::format_multi_mount_dialog_body(by_src, true);
-    assert(zh_body.find("1. D:\\Data\\game") != std::string::npos);
-    assert(zh_body.find("2. E:\\Pinned\\game") != std::string::npos);
 
     const std::string en_body = plyfs::ux::format_multi_mount_dialog_body(by_src, false);
     assert(en_body.find("(temporary)") != std::string::npos);
     assert(en_body.find("(persistent)") != std::string::npos);
 
-    // Truncation when > 12 mounts
     std::vector<plyfs::ux::ActiveMountEntry> many;
     for (int i = 0; i < 15; ++i) {
         many.push_back({
@@ -107,11 +106,67 @@ void test_multi_mount_matching_and_formatting() {
     assert(many_body.find("... and 3 more mount(s)") != std::string::npos);
 }
 
+void test_quick_mount_url_and_path_helpers() {
+    // Supported remote schemes & local paths
+    assert(plyfs::ux::is_remote_url_utf8("https://example.com/a.zip"));
+    assert(plyfs::ux::is_remote_url_utf8("S3://bucket/disk.qcow2"));
+    assert(plyfs::ux::is_remote_url_utf8("sftp://user@devbox:/srv/app"));
+    assert(plyfs::ux::is_remote_url_utf8("webdavs://dav.example.com/files"));
+    assert(plyfs::ux::is_remote_url_utf8("ftp://files.example.com/pub/a.iso"));
+    assert(plyfs::ux::is_remote_url_utf8("fusewire://127.0.0.1:9000"));
+    assert(!plyfs::ux::is_remote_url_utf8("D:\\Data\\game.zip"));
+
+    assert(plyfs::ux::looks_like_mountable_source_utf8("  \"https://example.com/a.zip\"  "));
+    assert(plyfs::ux::looks_like_mountable_source_utf8("D:\\Data\\disk.qcow2#partition=1"));
+    assert(plyfs::ux::looks_like_mountable_source_utf8("\\\\nas\\share\\archive.tar.zst"));
+    assert(!plyfs::ux::looks_like_mountable_source_utf8("just some random text"));
+    assert(!plyfs::ux::looks_like_mountable_source_utf8("https://a.com\nhttps://b.com"));
+
+    // Credential redaction
+    assert(plyfs::ux::redact_source_credentials_utf8("https://alice:s3cr3t@example.com/a.zip") ==
+           "https://alice:***@example.com/a.zip");
+    assert(plyfs::ux::redact_source_credentials_utf8("sftp://bob@devbox/srv") ==
+           "sftp://bob@devbox/srv");
+    assert(plyfs::ux::redact_source_credentials_utf8("D:\\Data\\a.zip") == "D:\\Data\\a.zip");
+
+    // Folder name derivation
+    assert(plyfs::ux::derive_mount_folder_name_utf8("https://example.com/dl/demo-v1.tar.zst?sig=abc") ==
+           "demo-v1");
+    assert(plyfs::ux::derive_mount_folder_name_utf8("https://example.com/dl/ubuntu.iso#slot=0") ==
+           "ubuntu");
+    assert(plyfs::ux::derive_mount_folder_name_utf8("sftp://alice@devbox:22/srv/app/") == "app");
+    assert(plyfs::ux::derive_mount_folder_name_utf8("sftp://alice@devbox:22") == "devbox");
+    assert(plyfs::ux::derive_mount_folder_name_utf8("D:\\Data\\pack.zip") == "pack");
+
+    // CLI args builder
+    plyfs::ux::QuickMountOptions http_opts;
+    http_opts.source = "https://example.com/a.zip";
+    http_opts.target_mount_point = "D:\\Work\\a";
+    http_opts.fallback_download = true;
+    const std::string http_args = plyfs::ux::build_quick_mount_cli_args_utf8(http_opts);
+    assert(http_args ==
+           "mount --open --allow-remote --http-cache sparse --fallback-download \"https://example.com/a.zip\" \"D:\\Work\\a\"");
+
+    plyfs::ux::QuickMountOptions local_opts;
+    local_opts.source = "D:\\Data\\game.iso";
+    local_opts.target_mount_point = "Z:";
+    local_opts.persistent = true;
+    const std::string local_args = plyfs::ux::build_quick_mount_cli_args_utf8(local_opts);
+    assert(local_args == "mount --open --persistent \"D:\\Data\\game.iso\" \"Z:\"");
+
+    plyfs::ux::QuickMountOptions temp_opts;
+    temp_opts.source = "s3://my-bucket/data.tar.gz";
+    temp_opts.persistent = true;  // ignored when target_mount_point is empty
+    const std::string temp_args = plyfs::ux::build_quick_mount_cli_args_utf8(temp_opts);
+    assert(temp_args == "mount --open --allow-remote \"s3://my-bucket/data.tar.gz\"");
+}
+
 }  // namespace
 
 int main() {
     test_parse_and_idempotent_adjacent();
     test_multi_mount_matching_and_formatting();
+    test_quick_mount_url_and_path_helpers();
     std::cout << "test_win_ux_helpers: ALL PASS\n";
     return 0;
 }

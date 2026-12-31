@@ -8,13 +8,17 @@ namespace fastfs::shell {
 namespace {
 constexpr wchar_t kTitle[] = L"PlyFS";
 constexpr wchar_t kDirUnmountTitle[] = L"PlyFS Unmount";
+constexpr wchar_t kBgMenuTitle[] = L"PlyFS";
 constexpr wchar_t kV1Title[] = L"\u4f7f\u7528 PlyFS \u6253\u5f00\u4e3a\u6587\u4ef6\u5939";
 constexpr wchar_t kV1Owner[] = L"PlyFS.Shell.v1";
+constexpr wchar_t kV2Owner[] = L"PlyFS.Shell.v2";
 constexpr wchar_t kLegacyVerbKey[] = L"*\\shell\\FastArchive.OpenAsFolder";
 constexpr wchar_t kLegacyOwner[] = L"FastArchive.Shell.v1";
 constexpr wchar_t kInprocKey[] = L"CLSID\\{15BE20FA-C4C0-458E-8BCF-6C90455AD271}\\InprocServer32";
 constexpr wchar_t kDirUnmountInprocKey[] =
     L"CLSID\\{7C6A58B2-3E49-4F91-9A2E-4D12F8B50C94}\\InprocServer32";
+constexpr wchar_t kBgMenuInprocKey[] =
+    L"CLSID\\{9E4C71D3-5B20-4A82-8F14-62C93A715E20}\\InprocServer32";
 constexpr wchar_t kDll[] = L"\\plyfs-shell-command.dll";
 constexpr REGSAM kAccess = KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY;
 #ifdef FASTFS_SHELL_REGISTRATION_TEST_HOOKS
@@ -141,6 +145,20 @@ DWORD snapshot_pair(HKEY cls, HKEY inproc, HKEY verb,
 DWORD snapshot_v2(HKEY cls, HKEY inproc, HKEY verb,
                   HKEY dir_cls, HKEY dir_inproc, HKEY dir_verb,
                   std::wstring *directory) {
+    DWORD code = snapshot_pair(cls, inproc, verb, kTitle, kV2Owner,
+                               kCommandClsidText, directory);
+    std::wstring dir_directory;
+    if (!code) {
+        code = snapshot_pair(dir_cls, dir_inproc, dir_verb, kDirUnmountTitle,
+                             kV2Owner, kDirUnmountClsidText, &dir_directory);
+    }
+    if (!code && !same_directory(*directory, dir_directory)) code = ERROR_INVALID_DATA;
+    return code;
+}
+DWORD snapshot_v3(HKEY cls, HKEY inproc, HKEY verb,
+                  HKEY dir_cls, HKEY dir_inproc, HKEY dir_verb,
+                  HKEY bg_cls, HKEY bg_inproc, HKEY bg_verb,
+                  std::wstring *directory) {
     DWORD code = snapshot_pair(cls, inproc, verb, kTitle, kRegistrationOwner,
                                kCommandClsidText, directory);
     std::wstring dir_directory;
@@ -149,6 +167,12 @@ DWORD snapshot_v2(HKEY cls, HKEY inproc, HKEY verb,
                              kRegistrationOwner, kDirUnmountClsidText, &dir_directory);
     }
     if (!code && !same_directory(*directory, dir_directory)) code = ERROR_INVALID_DATA;
+    std::wstring bg_directory;
+    if (!code) {
+        code = snapshot_pair(bg_cls, bg_inproc, bg_verb, kBgMenuTitle,
+                             kRegistrationOwner, kBgMenuClsidText, &bg_directory);
+    }
+    if (!code && !same_directory(*directory, bg_directory)) code = ERROR_INVALID_DATA;
     return code;
 }
 DWORD set(HKEY key, const wchar_t *name, const std::wstring &value) {
@@ -200,22 +224,29 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
         transaction.value = CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr);
         if (transaction.value == INVALID_HANDLE_VALUE)
             return result(GetLastError(), detail, L"无法创建注册事务，未执行非事务回退");
-        Key cls, inproc, verb, dir_cls, dir_inproc, dir_verb;
+        Key cls, inproc, verb, dir_cls, dir_inproc, dir_verb, bg_cls, bg_inproc, bg_verb;
         bool cls_exists = false, inproc_exists = false, verb_exists = false;
         bool dir_cls_exists = false, dir_inproc_exists = false, dir_verb_exists = false;
+        bool bg_cls_exists = false, bg_inproc_exists = false, bg_verb_exists = false;
         DWORD code = open_key(classes_root, kRegistrationClassKey, transaction.value, &cls, &cls_exists);
         if (!code) code = open_key(classes_root, kInprocKey, transaction.value, &inproc, &inproc_exists);
         if (!code) code = open_key(classes_root, kRegistrationVerbKey, transaction.value, &verb, &verb_exists);
         if (!code) code = open_key(classes_root, kDirUnmountClassKey, transaction.value, &dir_cls, &dir_cls_exists);
         if (!code) code = open_key(classes_root, kDirUnmountInprocKey, transaction.value, &dir_inproc, &dir_inproc_exists);
         if (!code) code = open_key(classes_root, kDirUnmountVerbKey, transaction.value, &dir_verb, &dir_verb_exists);
+        if (!code) code = open_key(classes_root, kBgMenuClassKey, transaction.value, &bg_cls, &bg_cls_exists);
+        if (!code) code = open_key(classes_root, kBgMenuInprocKey, transaction.value, &bg_inproc, &bg_inproc_exists);
+        if (!code) code = open_key(classes_root, kBgMenuVerbKey, transaction.value, &bg_verb, &bg_verb_exists);
         if (code) return result(code, detail, L"读取注册快照失败，事务已回滚");
         const bool file_all = cls_exists && inproc_exists && verb_exists;
         const bool dir_none = !dir_cls_exists && !dir_inproc_exists && !dir_verb_exists;
         const bool dir_all = dir_cls_exists && dir_inproc_exists && dir_verb_exists;
-        const bool empty = !cls_exists && !inproc_exists && !verb_exists && dir_none;
+        const bool bg_none = !bg_cls_exists && !bg_inproc_exists && !bg_verb_exists;
+        const bool bg_all = bg_cls_exists && bg_inproc_exists && bg_verb_exists;
+        const bool empty = !cls_exists && !inproc_exists && !verb_exists && dir_none && bg_none;
         bool migrated_legacy = false;
         bool is_v1_layout = false;
+        bool is_v2_layout = false;
         if (request.action == RegistrationAction::Register &&
             request.migrate_legacy_or_relocate) {
             Key legacy_verb;
@@ -241,10 +272,18 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
         }
         std::wstring previous;
         if (!empty && !migrated_legacy) {
-            if (file_all && dir_all) {
+            if (file_all && dir_all && bg_all) {
+                code = snapshot_v3(cls.value, inproc.value, verb.value,
+                                   dir_cls.value, dir_inproc.value, dir_verb.value,
+                                   bg_cls.value, bg_inproc.value, bg_verb.value, &previous);
+            } else if (file_all && dir_all && bg_none &&
+                       (request.migrate_legacy_or_relocate || request.action == RegistrationAction::Unregister)) {
                 code = snapshot_v2(cls.value, inproc.value, verb.value,
                                    dir_cls.value, dir_inproc.value, dir_verb.value, &previous);
-            } else if (file_all && dir_none &&
+                if (code == ERROR_SUCCESS) {
+                    is_v2_layout = true;
+                }
+            } else if (file_all && dir_none && bg_none &&
                        (request.migrate_legacy_or_relocate || request.action == RegistrationAction::Unregister)) {
                 code = snapshot_pair(cls.value, inproc.value, verb.value,
                                      kV1Title, kV1Owner, kCommandClsidText, &previous);
@@ -276,9 +315,16 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
                                   kDirUnmountTitle, kDirUnmountClsidText, request.product_directory,
                                   &dir_cls, &dir_inproc, &dir_verb);
             }
+            if (!code) {
+                code = write_pair(classes_root, transaction.value,
+                                  kBgMenuClassKey, kBgMenuInprocKey, kBgMenuVerbKey,
+                                  kBgMenuTitle, kBgMenuClsidText, request.product_directory,
+                                  &bg_cls, &bg_inproc, &bg_verb);
+            }
         } else if (!empty) {
             inproc.close(); cls.close(); verb.close();
             dir_inproc.close(); dir_cls.close(); dir_verb.close();
+            bg_inproc.close(); bg_cls.close(); bg_verb.close();
             code = RegDeleteKeyTransactedW(classes_root, kInprocKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
             if (!code) code = RegDeleteKeyTransactedW(classes_root, kRegistrationClassKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
             if (!code) code = RegDeleteKeyTransactedW(classes_root, kRegistrationVerbKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
@@ -286,6 +332,11 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
                 if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountInprocKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
                 if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountClassKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
                 if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountVerbKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+            }
+            if (!is_v1_layout && !is_v2_layout) {
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kBgMenuInprocKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kBgMenuClassKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kBgMenuVerbKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
             }
         }
         if (code) return result(code, detail, L"注册写入或卸载失败，事务已回滚");
