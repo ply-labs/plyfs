@@ -644,6 +644,121 @@ void test_bzip2_scanner_and_l2_preflate_hook() {
     std::cout << "[PASS] test_l2_preflate_hook_roundtrip\n";
 }
 
+
+void test_lz4_frame_scanner() {
+    InMemoryBlobStore store;
+
+    // 1) Fail-closed passthrough on truncated/malformed LZ4 magic header
+    {
+        std::vector<uint8_t> bad_lz4 = {0x04, 0x22, 0x4D, 0x18, 0x64, 0x40, 0xA7, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB};
+        VirtualStreamRecipe r;
+        StreamScanStats st;
+        ZipRoutingContext ctx;
+        ctx.filename = "corrupt.lz4";
+        CHECK(scan_file_auto_to_recipe(bad_lz4.data(), bad_lz4.size(), ctx, store.writer(), r, &st));
+        CHECK(st.format == DetectedFormat::Lz4);
+        CHECK(st.l1_hits == 0);
+        VirtualStreamView view(r, store.reader());
+        CHECK(read_all_view(view, 5) == bad_lz4);
+    }
+
+    // 2) Live LZ4 Frame L1 bit-exact roundtrip across fast (level=0) & HC (level=9) when liblz4 is present
+    if (VirtualStreamView::is_lz4_runtime_available()) {
+#if !defined(_WIN32)
+        struct TestLz4FrameInfo {
+            unsigned int blockSizeID;
+            unsigned int blockMode;
+            unsigned int contentChecksumFlag;
+            unsigned int frameType;
+            unsigned long long contentSize;
+            unsigned int dictID;
+            unsigned int blockChecksumFlag;
+        };
+        struct TestLz4Prefs {
+            TestLz4FrameInfo frameInfo;
+            int compressionLevel;
+            unsigned int autoFlush;
+            unsigned int favorDecSpeed;
+            unsigned int reserved[3];
+        };
+        using BoundFn = size_t (*)(size_t, const TestLz4Prefs *);
+        using CompFn = size_t (*)(void *, size_t, const void *, size_t, const TestLz4Prefs *);
+        using IsErrFn = unsigned (*)(size_t);
+
+        void *h = ::dlopen("liblz4.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = ::dlopen("liblz4.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = ::dlopen("liblz4.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = ::dlopen("liblz4.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            BoundFn bound_fn = nullptr;
+            CompFn comp_fn = nullptr;
+            IsErrFn is_err_fn = nullptr;
+            void *s1 = ::dlsym(h, "LZ4F_compressFrameBound");
+            void *s2 = ::dlsym(h, "LZ4F_compressFrame");
+            void *s3 = ::dlsym(h, "LZ4F_isError");
+            if (s1 && s2 && s3) {
+                std::memcpy(&bound_fn, &s1, sizeof(bound_fn));
+                std::memcpy(&comp_fn, &s2, sizeof(comp_fn));
+                std::memcpy(&is_err_fn, &s3, sizeof(is_err_fn));
+
+                std::string payload;
+                for (int i = 0; i < 400; ++i) {
+                    payload += "plyfs-vstream-lz4-frame-determinism-line-" + std::to_string(i) + "\n";
+                }
+
+                // Case A: default fast (level=0, 64KB independent, contentChecksum=1, contentSize=len)
+                // Case B: HC (level=9, 256KB linked, contentChecksum=0, blockChecksum=1, contentSize=0)
+                TestLz4Prefs cases[2]{};
+                cases[0].frameInfo.blockSizeID = 4;
+                cases[0].frameInfo.blockMode = 1;
+                cases[0].frameInfo.contentChecksumFlag = 1;
+                cases[0].frameInfo.contentSize = payload.size();
+                cases[0].compressionLevel = 0;
+
+                cases[1].frameInfo.blockSizeID = 5;
+                cases[1].frameInfo.blockMode = 0;
+                cases[1].frameInfo.contentChecksumFlag = 0;
+                cases[1].frameInfo.blockChecksumFlag = 1;
+                cases[1].frameInfo.contentSize = 0;
+                cases[1].compressionLevel = 9;
+
+                for (int ci = 0; ci < 2; ++ci) {
+                    const size_t cap = bound_fn(payload.size(), &cases[ci]);
+                    std::vector<uint8_t> lz4_bytes(cap);
+                    const size_t n = comp_fn(lz4_bytes.data(), lz4_bytes.size(),
+                                             payload.data(), payload.size(), &cases[ci]);
+                    CHECK(!is_err_fn(n) && n >= 11);
+                    lz4_bytes.resize(n);
+
+                    VirtualStreamRecipe recipe;
+                    StreamScanStats stats;
+                    ZipRoutingContext ctx;
+                    ctx.filename = (ci == 0) ? "fast.lz4" : "hc9.lz4";
+                    CHECK(scan_file_auto_to_recipe(lz4_bytes.data(), lz4_bytes.size(), ctx,
+                                                   store.writer(), recipe, &stats));
+                    CHECK(stats.format == DetectedFormat::Lz4);
+                    CHECK(stats.l1_hits == 1);
+                    CHECK(recipe.patch_pool.empty());
+                    CHECK(recipe.streams.size() == 1 && recipe.streams[0].codec_kind == CodecKind::Lz4L1);
+
+                    // Serialize / deserialize PLYVSTR1 roundtrip
+                    std::vector<uint8_t> wire;
+                    CHECK(serialize_recipe(recipe, wire));
+                    VirtualStreamRecipe decoded;
+                    CHECK(deserialize_recipe(wire.data(), wire.size(), decoded));
+
+                    VirtualStreamView view(decoded, store.reader());
+                    CHECK(read_all_view(view, 73) == lz4_bytes);
+                }
+                std::cout << "[PASS] test_lz4_frame_scanner (0-byte patch L1 fast+HC9)\n";
+            }
+        }
+#endif
+    } else {
+        std::cout << "[PASS] test_lz4_frame_scanner (passthrough fallback; liblz4 not present)\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -652,6 +767,7 @@ int main() {
     test_zip_scanner_and_backend_e2e();
     test_png_multi_idat_and_zlib_gzip_scanners();
     test_bzip2_scanner_and_l2_preflate_hook();
+    test_lz4_frame_scanner();
     std::cout << "ALL_PLYFS_VSTREAM_TESTS_PASSED\n";
     return 0;
 }

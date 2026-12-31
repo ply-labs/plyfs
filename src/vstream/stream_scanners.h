@@ -18,6 +18,7 @@ enum class DetectedFormat : uint8_t {
     Gzip = 3,
     Bzip2 = 4,
     EmbeddedZlib = 5,
+    Lz4 = 6,
 };
 
 struct StreamScanStats {
@@ -65,7 +66,17 @@ bool scan_bzip2_to_recipe(const uint8_t *data,
                           std::string *err_out = nullptr);
 
 /**
- * Unified auto-dispatcher: detects ZIP -> PNG -> GZIP -> BZIP2 -> EmbeddedZlib
+ * Scan an LZ4 Frame (magic 0x184D2204, .lz4) file into a bit-exact recipe (0-byte patch L1).
+ */
+bool scan_lz4_to_recipe(const uint8_t *data,
+                        size_t size,
+                        const BlobWriterFn &blob_writer,
+                        VirtualStreamRecipe &out_recipe,
+                        StreamScanStats *stats_out = nullptr,
+                        std::string *err_out = nullptr);
+
+/**
+ * Unified auto-dispatcher: detects ZIP -> PNG -> GZIP -> BZIP2 -> LZ4 -> EmbeddedZlib
  * and falls back to RawBlob passthrough when no stream matches.
  */
 bool scan_file_auto_to_recipe(const uint8_t *data,

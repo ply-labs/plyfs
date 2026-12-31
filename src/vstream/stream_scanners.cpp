@@ -2,6 +2,14 @@
 
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #include <vector>
 
 #ifdef PLYFS_VSTREAM_HAS_ZLIB
@@ -54,6 +62,164 @@ void append_raw(VirtualStreamRecipe &recipe, uint64_t bid, size_t n) {
     seg.blob_id = bid;
     recipe.segments.push_back(seg);
     recipe.header.virtual_size += n;
+}
+
+
+struct Lz4fFrameInfo {
+    unsigned int blockSizeID;
+    unsigned int blockMode;
+    unsigned int contentChecksumFlag;
+    unsigned int frameType;
+    unsigned long long contentSize;
+    unsigned int dictID;
+    unsigned int blockChecksumFlag;
+};
+
+struct Lz4fPreferences {
+    Lz4fFrameInfo frameInfo;
+    int compressionLevel;
+    unsigned int autoFlush;
+    unsigned int favorDecSpeed;
+    unsigned int reserved[3];
+};
+
+struct Lz4fApi {
+    unsigned (*is_error)(size_t code) = nullptr;
+    size_t (*compress_frame_bound)(size_t src_size, const Lz4fPreferences *prefs) = nullptr;
+    size_t (*compress_frame)(void *dst, size_t dst_cap, const void *src, size_t src_size,
+                             const Lz4fPreferences *prefs) = nullptr;
+    size_t (*create_dctx)(void **dctx_ptr, unsigned version) = nullptr;
+    size_t (*free_dctx)(void *dctx) = nullptr;
+    size_t (*decompress)(void *dctx, void *dst, size_t *dst_size,
+                         const void *src, size_t *src_size, const void *opts) = nullptr;
+    bool loaded() const {
+        return is_error && compress_frame_bound && compress_frame &&
+               create_dctx && free_dctx && decompress;
+    }
+};
+
+const Lz4fApi &resolve_lz4f_api() {
+    static Lz4fApi api = []() {
+        Lz4fApi out{};
+#ifdef _WIN32
+        const char *candidates[] = {"liblz4.dll", "lz4.dll"};
+        for (const char *lib : candidates) {
+            HMODULE h = ::LoadLibraryA(lib);
+            if (!h) continue;
+            auto load_sym = [h](const char *name, auto &fn_out) -> bool {
+                FARPROC p = ::GetProcAddress(h, name);
+                if (!p) return false;
+                std::memcpy(&fn_out, &p, sizeof(fn_out));
+                return true;
+            };
+            if (load_sym("LZ4F_isError", out.is_error) &&
+                load_sym("LZ4F_compressFrameBound", out.compress_frame_bound) &&
+                load_sym("LZ4F_compressFrame", out.compress_frame) &&
+                load_sym("LZ4F_createDecompressionContext", out.create_dctx) &&
+                load_sym("LZ4F_freeDecompressionContext", out.free_dctx) &&
+                load_sym("LZ4F_decompress", out.decompress)) {
+                return out;
+            }
+            out = Lz4fApi{};
+        }
+#else
+        const char *candidates[] = {"liblz4.so.1", "liblz4.so", "liblz4.1.dylib", "liblz4.dylib"};
+        for (const char *lib : candidates) {
+            void *h = ::dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+            if (!h) continue;
+            auto load_sym = [h](const char *name, auto &fn_out) -> bool {
+                void *p = ::dlsym(h, name);
+                if (!p) return false;
+                std::memcpy(&fn_out, &p, sizeof(fn_out));
+                return true;
+            };
+            if (load_sym("LZ4F_isError", out.is_error) &&
+                load_sym("LZ4F_compressFrameBound", out.compress_frame_bound) &&
+                load_sym("LZ4F_compressFrame", out.compress_frame) &&
+                load_sym("LZ4F_createDecompressionContext", out.create_dctx) &&
+                load_sym("LZ4F_freeDecompressionContext", out.free_dctx) &&
+                load_sym("LZ4F_decompress", out.decompress)) {
+                return out;
+            }
+            out = Lz4fApi{};
+        }
+#endif
+        return out;
+    }();
+    return api;
+}
+
+bool lz4_decompress_single_frame(const uint8_t *src, size_t src_len, std::vector<uint8_t> &plain) {
+    const auto &api = resolve_lz4f_api();
+    if (!api.loaded() || !src || src_len < 11) return false;
+
+    void *dctx = nullptr;
+    if (api.is_error(api.create_dctx(&dctx, 100u)) || !dctx) return false;
+
+    plain.clear();
+    std::vector<uint8_t> chunk(64u * 1024u);
+    size_t src_pos = 0;
+    size_t hint = 1;
+    static constexpr size_t kMaxPlainBytes = 128u * 1024u * 1024u;
+
+    while (hint != 0 && src_pos < src_len) {
+        size_t dst_sz = chunk.size();
+        size_t in_sz = src_len - src_pos;
+        hint = api.decompress(dctx, chunk.data(), &dst_sz, src + src_pos, &in_sz, nullptr);
+        if (api.is_error(hint)) {
+            api.free_dctx(dctx);
+            return false;
+        }
+        if (dst_sz > 0) {
+            if (plain.size() + dst_sz > kMaxPlainBytes) {
+                api.free_dctx(dctx);
+                return false;
+            }
+            plain.insert(plain.end(), chunk.data(), chunk.data() + dst_sz);
+        }
+        if (in_sz == 0 && dst_sz == 0 && hint != 0) {
+            api.free_dctx(dctx);
+            return false;
+        }
+        src_pos += in_sz;
+    }
+
+    api.free_dctx(dctx);
+    // Require exact single-frame termination consuming all bytes
+    return hint == 0 && src_pos == src_len;
+}
+
+bool lz4_recompress_exact(const uint8_t *plain,
+                          size_t plain_len,
+                          uint8_t block_size_id,
+                          uint8_t flags_mask,
+                          const uint8_t *expected,
+                          size_t expected_len,
+                          int *matched_level_out) {
+    const auto &api = resolve_lz4f_api();
+    if (!api.loaded()) return false;
+
+    static constexpr int kCandidateLevels[] = {0, 1, 3, 6, 9, 12};
+    for (int level : kCandidateLevels) {
+        Lz4fPreferences prefs{};
+        prefs.frameInfo.blockSizeID = block_size_id;
+        prefs.frameInfo.blockMode = (flags_mask & 1u) ? 1u : 0u;
+        prefs.frameInfo.contentChecksumFlag = (flags_mask & 2u) ? 1u : 0u;
+        prefs.frameInfo.blockChecksumFlag = (flags_mask & 4u) ? 1u : 0u;
+        prefs.frameInfo.contentSize = (flags_mask & 8u) ? static_cast<unsigned long long>(plain_len) : 0ull;
+        prefs.compressionLevel = level;
+
+        const size_t bound = api.compress_frame_bound(plain_len, &prefs);
+        if (bound == 0 || bound > 256u * 1024u * 1024u) continue;
+        std::vector<uint8_t> out(bound);
+        const size_t written = api.compress_frame(out.data(), out.size(), plain, plain_len, &prefs);
+        if (api.is_error(written)) continue;
+        if (written == expected_len && std::memcmp(out.data(), expected, expected_len) == 0) {
+            if (matched_level_out) *matched_level_out = level;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool make_passthrough(const uint8_t *data,
@@ -740,6 +906,77 @@ bool scan_bzip2_to_recipe(const uint8_t *data,
                             DetectedFormat::Bzip2);
 }
 
+bool scan_lz4_to_recipe(const uint8_t *data,
+                        size_t size,
+                        const BlobWriterFn &blob_writer,
+                        VirtualStreamRecipe &out_recipe,
+                        StreamScanStats *stats_out,
+                        std::string *err_out) {
+    if (!data || size < 11 || !blob_writer ||
+        data[0] != 0x04u || data[1] != 0x22u || data[2] != 0x4Du || data[3] != 0x18u) {
+        if (err_out) *err_out = "not a valid LZ4 frame stream";
+        return false;
+    }
+
+    const uint8_t flg = data[4];
+    const uint8_t bd = data[5];
+    const uint8_t version = static_cast<uint8_t>((flg >> 6) & 0x03u);
+    const bool reserved_bit = ((flg >> 1) & 0x01u) != 0;
+    const bool has_dict_id = (flg & 0x01u) != 0;
+    const uint8_t block_size_id = static_cast<uint8_t>((bd >> 4) & 0x07u);
+
+    if (version != 1u || reserved_bit || has_dict_id || block_size_id < 4u || block_size_id > 7u) {
+        return make_passthrough(data, size, blob_writer, out_recipe, stats_out,
+                                DetectedFormat::Lz4);
+    }
+
+    const uint8_t flags_mask = static_cast<uint8_t>(
+        (((flg >> 5) & 0x01u) ? 1u : 0u) |
+        (((flg >> 2) & 0x01u) ? 2u : 0u) |
+        (((flg >> 4) & 0x01u) ? 4u : 0u) |
+        (((flg >> 3) & 0x01u) ? 8u : 0u));
+
+    std::vector<uint8_t> plain;
+    int matched_level = 0;
+    if (size <= std::numeric_limits<uint32_t>::max() &&
+        lz4_decompress_single_frame(data, size, plain) &&
+        lz4_recompress_exact(plain.data(), plain.size(), block_size_id, flags_mask,
+                             data, size, &matched_level)) {
+        out_recipe = VirtualStreamRecipe{};
+        StreamDescriptor sd;
+        sd.blob_id = blob_writer(plain.data(), plain.size());
+        sd.uncompressed_size = plain.size();
+        sd.compressed_size = static_cast<uint32_t>(size);
+        sd.codec_kind = CodecKind::Lz4L1;
+        sd.zlib_level = static_cast<uint8_t>(matched_level);
+        sd.zlib_mem_level = block_size_id;
+        sd.zlib_strategy = flags_mask;
+        sd.zlib_wbits = 15u;
+        out_recipe.streams.push_back(sd);
+
+        SegmentDescriptor seg;
+        seg.virtual_offset = 0;
+        seg.virtual_length = size;
+        seg.kind = SegKind::CodecReencode;
+        seg.codec_kind = CodecKind::Lz4L1;
+        seg.stream_id = 0;
+        out_recipe.segments.push_back(seg);
+        out_recipe.header.virtual_size = size;
+
+        if (stats_out) {
+            *stats_out = StreamScanStats{};
+            stats_out->format = DetectedFormat::Lz4;
+            stats_out->streams_found = 1;
+            stats_out->l1_hits = 1;
+            stats_out->virtual_size = size;
+        }
+        return validate_recipe(out_recipe, err_out);
+    }
+
+    return make_passthrough(data, size, blob_writer, out_recipe, stats_out,
+                            DetectedFormat::Lz4);
+}
+
 bool scan_file_auto_to_recipe(const uint8_t *data,
                               size_t size,
                               const ZipRoutingContext &zip_ctx,
@@ -789,7 +1026,13 @@ bool scan_file_auto_to_recipe(const uint8_t *data,
         return scan_bzip2_to_recipe(data, size, blob_writer, out_recipe, stats_out, err_out);
     }
 
-    // 5) Generic embedded zlib (PDF, Git .pack, etc.)
+    // 5) LZ4 Frame (0x184D2204)
+    if (size >= 11 && data[0] == 0x04u && data[1] == 0x22u &&
+        data[2] == 0x4Du && data[3] == 0x18u) {
+        return scan_lz4_to_recipe(data, size, blob_writer, out_recipe, stats_out, err_out);
+    }
+
+    // 6) Generic embedded zlib (PDF, Git .pack, etc.)
     return scan_zlib_gzip_to_recipe(data, size, blob_writer, out_recipe, stats_out, err_out,
                                     preflate_decode);
 }

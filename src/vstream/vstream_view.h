@@ -63,6 +63,7 @@ public:
     StreamCacheStats cache_stats() const;
 
     static bool is_bzip2_runtime_available();
+    static bool is_lz4_runtime_available();
 
 private:
     int materialize_stream(uint32_t stream_id, std::vector<uint8_t> &out);
