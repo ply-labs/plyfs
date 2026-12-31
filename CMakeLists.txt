@@ -519,3 +519,82 @@ if(PLYFS_BUILD_VSTREAM)
         endif()
     endif()
 endif()
+
+option(PLYFS_BUILD_CAS "Build unified pure-MIT Slab/Merkle + CAS io_uring + PLYIDX02 C11 data-plane DSO" ON)
+if(PLYFS_BUILD_CAS AND PLYFS_BUILD_SHARED)
+    add_library(plyfs-cas-shared SHARED
+        "${UNIONFS_ROOT}/src/env/env_common.cpp"
+        "${UNIONFS_ROOT}/src/env/env_cas.cpp"
+        "${UNIONFS_ROOT}/src/env/env_cas_io.cpp"
+        "${UNIONFS_ROOT}/src/env/env_slab_merkle.cpp"
+        "${UNIONFS_ROOT}/src/env/env_idx02_c.cpp"
+        "${UNIONFS_ROOT}/src/env/env_cas_abi_c.cpp"
+    )
+    target_compile_definitions(plyfs-cas-shared PRIVATE PLYFS_CAS_BUILD_SHARED=1)
+    set_target_properties(plyfs-cas-shared PROPERTIES
+        OUTPUT_NAME "plyfs_cas"
+        WINDOWS_EXPORT_ALL_SYMBOLS ON
+    )
+    if(WIN32)
+        set_target_properties(plyfs-cas-shared PROPERTIES PREFIX "")
+    endif()
+    target_include_directories(plyfs-cas-shared PUBLIC
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/include>
+        $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/env>
+    )
+    if(WIN32)
+        target_link_libraries(plyfs-cas-shared PUBLIC ws2_32)
+    else()
+        target_link_libraries(plyfs-cas-shared PUBLIC Threads::Threads)
+    endif()
+    if(MSVC)
+        target_compile_options(plyfs-cas-shared PRIVATE /W4)
+    else()
+        target_compile_options(plyfs-cas-shared PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+    add_library(plyfs::cas ALIAS plyfs-cas-shared)
+
+    if(PLYFS_INSTALL)
+        install(FILES
+            "${UNIONFS_ROOT}/include/plyfs/plyfs_cas_abi_c.h"
+            "${UNIONFS_ROOT}/include/plyfs/plyfs_slab_merkle_c.h"
+            "${UNIONFS_ROOT}/include/plyfs/plyfs_cas_io_c.h"
+            "${UNIONFS_ROOT}/include/plyfs/plyidx02_c.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs"
+        )
+        install(TARGETS plyfs-cas-shared
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+            LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        )
+    endif()
+
+    if(PLYFS_BUILD_TESTS)
+        add_executable(test_plyfs_cas_c11
+            "${UNIONFS_ROOT}/tests/test_plyfs_cas_c11.c"
+        )
+        target_link_libraries(test_plyfs_cas_c11 PRIVATE plyfs::cas)
+        if(MSVC)
+            target_compile_options(test_plyfs_cas_c11 PRIVATE /TC /W4 /WX)
+        else()
+            target_compile_options(test_plyfs_cas_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        set_target_properties(test_plyfs_cas_c11 PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+        )
+        add_test(NAME test_plyfs_cas_c11 COMMAND test_plyfs_cas_c11)
+
+        if(EXISTS "${UNIONFS_ROOT}/cmake/generate_cas_manifest.cmake")
+            add_test(
+                NAME test_plyfs_cas_manifest_gen
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DLIB_PATH=$<TARGET_FILE:plyfs-cas-shared>"
+                    "-DVERSION=${PROJECT_VERSION}"
+                    "-DOUT_PATH=${CMAKE_CURRENT_BINARY_DIR}/test_plugins.d/plyfs-cas.toml"
+                    -P "${UNIONFS_ROOT}/cmake/generate_cas_manifest.cmake"
+            )
+        endif()
+    endif()
+endif()
