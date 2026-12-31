@@ -603,6 +603,33 @@ if(PLYFS_BUILD_CAS AND PLYFS_BUILD_SHARED)
             LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
             ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         )
+        if(EXISTS "${UNIONFS_ROOT}/cmake/generate_cas_manifest.cmake")
+            if(WIN32)
+                set(_PLYFS_CAS_INSTALL_SUBDIR "${CMAKE_INSTALL_BINDIR}")
+            else()
+                set(_PLYFS_CAS_INSTALL_SUBDIR "${CMAKE_INSTALL_LIBDIR}")
+            endif()
+            set(_PLYFS_CAS_VER "${PROJECT_VERSION}")
+            if(DEFINED PLYFS_VERSION_OVERRIDE AND NOT "${PLYFS_VERSION_OVERRIDE}" STREQUAL "")
+                set(_PLYFS_CAS_VER "${PLYFS_VERSION_OVERRIDE}")
+            endif()
+            install(CODE "
+                set(_cas_prefix \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+                set(_cas_lib \"\${_cas_prefix}/${_PLYFS_CAS_INSTALL_SUBDIR}/$<TARGET_FILE_NAME:plyfs-cas-shared>\")
+                set(_cas_out \"\${_cas_prefix}/plugins.d/plyfs-cas.toml\")
+                execute_process(
+                    COMMAND \"${CMAKE_COMMAND}\"
+                        \"-DLIB_PATH=\${_cas_lib}\"
+                        \"-DVERSION=${_PLYFS_CAS_VER}\"
+                        \"-DOUT_PATH=\${_cas_out}\"
+                        -P \"${UNIONFS_ROOT}/cmake/generate_cas_manifest.cmake\"
+                    RESULT_VARIABLE _cas_res
+                )
+                if(NOT _cas_res EQUAL 0)
+                    message(FATAL_ERROR \"Failed to generate plyfs-cas.toml (rc=\${_cas_res})\")
+                endif()
+            ")
+        endif()
     endif()
 
     if(PLYFS_BUILD_TESTS)
