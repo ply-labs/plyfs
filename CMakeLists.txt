@@ -370,6 +370,41 @@ if(PLYFS_BUILD_VSTREAM)
         else()
             target_compile_options(plyfs-vstream-shared PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
+
+        if(PLYFS_INSTALL)
+            install(FILES "${UNIONFS_ROOT}/include/plyfs/plyfs_vstream_c.h"
+                DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs")
+            install(TARGETS plyfs-vstream-shared
+                RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+                ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            )
+            if(WIN32)
+                set(_PLYFS_VSTREAM_INSTALL_SUBDIR "${CMAKE_INSTALL_BINDIR}")
+            else()
+                set(_PLYFS_VSTREAM_INSTALL_SUBDIR "${CMAKE_INSTALL_LIBDIR}")
+            endif()
+            set(_PLYFS_VSTREAM_VER "${PROJECT_VERSION}")
+            if(DEFINED PLYFS_VERSION_OVERRIDE AND NOT "${PLYFS_VERSION_OVERRIDE}" STREQUAL "")
+                set(_PLYFS_VSTREAM_VER "${PLYFS_VERSION_OVERRIDE}")
+            endif()
+            install(CODE "
+                set(_vstream_prefix \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+                set(_vstream_lib \"\${_vstream_prefix}/${_PLYFS_VSTREAM_INSTALL_SUBDIR}/$<TARGET_FILE_NAME:plyfs-vstream-shared>\")
+                set(_vstream_out \"\${_vstream_prefix}/plugins.d/plyfs-vstream.toml\")
+                execute_process(
+                    COMMAND \"${CMAKE_COMMAND}\"
+                        \"-DLIB_PATH=\${_vstream_lib}\"
+                        \"-DVERSION=${_PLYFS_VSTREAM_VER}\"
+                        \"-DOUT_PATH=\${_vstream_out}\"
+                        -P \"${UNIONFS_ROOT}/cmake/generate_vstream_manifest.cmake\"
+                    RESULT_VARIABLE _vstream_res
+                )
+                if(NOT _vstream_res EQUAL 0)
+                    message(FATAL_ERROR \"Failed to generate plyfs-vstream.toml (rc=\${_vstream_res})\")
+                endif()
+            ")
+        endif()
     endif()
 
     if(PLYFS_BUILD_TESTS)
@@ -399,6 +434,17 @@ if(PLYFS_BUILD_VSTREAM)
             C_EXTENSIONS OFF
         )
         add_test(NAME test_plyfs_vstream_c11 COMMAND test_plyfs_vstream_c11)
+
+        if(PLYFS_BUILD_SHARED)
+            add_test(
+                NAME test_plyfs_vstream_manifest_gen
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DLIB_PATH=$<TARGET_FILE:plyfs-vstream-shared>"
+                    "-DVERSION=${PROJECT_VERSION}"
+                    "-DOUT_PATH=${CMAKE_CURRENT_BINARY_DIR}/test_plugins.d/plyfs-vstream.toml"
+                    -P "${UNIONFS_ROOT}/cmake/generate_vstream_manifest.cmake"
+            )
+        endif()
 
         add_executable(test_plyfs_vstream_slab
             "${UNIONFS_ROOT}/tests/test_plyfs_vstream_slab.cpp"

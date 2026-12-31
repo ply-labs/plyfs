@@ -200,7 +200,8 @@ jobs:
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
-          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit" "$STAGE/bin/plyfs-env"; do
+          test -f "$STAGE/plugins.d/plyfs-vstream.toml"
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/lib/libplyfs_vstream.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit" "$STAGE/bin/plyfs-env"; do
             info=$(lipo -info "$f")
             echo "$info"
             echo "$info" | grep -q 'arm64'
