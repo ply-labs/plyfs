@@ -18,6 +18,8 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <unordered_map>
+#include "runtime/security/trust_boundary_guard.h"
 #include <functional>
 #include <map>
 
@@ -169,6 +171,15 @@ public:
     /// 检查路径是否命中只读受保护规则（Windows 大小写不敏感）。
     bool is_protected_path(const std::wstring &rel_path) const;
 
+    // ---- VFS-Native Trust-Boundary Write-Guard (Cross-Platform / Windows) ----
+    void set_trust_boundary_guard(const plyfs::security::GuardPolicyConfig &config);
+    void disable_trust_boundary_guard();
+    bool trust_boundary_guard_enabled() const noexcept { return trust_guard_enabled_; }
+    void grant_trust_approval(plyfs::security::ApprovalToken token);
+    uint64_t trust_guard_eval_count() const noexcept {
+        return trust_guard_eval_count_.load(std::memory_order_relaxed);
+    }
+
     // ------------------------------------------------------------------
     // Block-level COW 支持（公开给测试和 adapter 使用）
     // ------------------------------------------------------------------
@@ -212,6 +223,10 @@ private:
     /// 从高到低查找第一个存在该路径的 lower；返回其在 lowers_ 中的下标并可选回填 FileStat。
     /// 未找到返回 -1。
     int find_lower(const std::wstring &path, FileStat *out_stat = nullptr) const;
+    int check_trust_guard(plyfs::security::MutationOp op,
+                          const std::wstring &wpath) const;
+    int check_trust_guard_rename(const std::wstring &from,
+                                 const std::wstring &to) const;
 
     /// 确保路径的父目录在 upper 中存在（copy-up 时自动创建）
     int ensure_parent(const std::wstring &path);
@@ -240,4 +255,10 @@ private:
     std::atomic<size_t> sparse_handle_count_{0};
     std::atomic<uint64_t> tmp_seq_{0};
     bool empty_ro_upper_ = false;
+
+    bool trust_guard_enabled_ = false;
+    plyfs::security::TrustBoundaryGuard trust_guard_;
+    mutable std::mutex trust_guard_mu_;
+    std::unordered_map<std::string, plyfs::security::ApprovalToken> trust_approvals_;
+    mutable std::atomic<uint64_t> trust_guard_eval_count_{0};
 };

@@ -207,6 +207,7 @@ endif()
 add_library(unionfs_shared SHARED
     src/api/unionfs.cpp
     src/unionfs/overlayfs.cpp
+    src/runtime/security/trust_boundary_guard.cpp
     src/unionfs/overlay_filters.cpp
     src/unionfs/env_backend.cpp
     src/unionfs/slab_backend.cpp

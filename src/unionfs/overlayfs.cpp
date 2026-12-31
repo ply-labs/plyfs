@@ -12,6 +12,7 @@
 
 #include "overlayfs.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <limits>
@@ -240,6 +241,10 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
     if (out_lower_index) *out_lower_index = -1;   // 默认：不属于任何 lower
     if (for_write && is_protected_path(path))
         return EROFS;
+    if (for_write) {
+        const int grc = check_trust_guard(plyfs::security::MutationOp::OpenWrite, path);
+        if (grc != 0) return grc;
+    }
     LookupResult r = lookup(path);
 
     if (r.layer == Layer::Whiteouted)
@@ -314,6 +319,10 @@ int OverlayFs::create(const std::wstring &path, uint32_t attributes,
 {
     if (is_protected_path(path))
         return EROFS;
+    {
+        const int grc = check_trust_guard(plyfs::security::MutationOp::Create, path);
+        if (grc != 0) return grc;
+    }
     // 如果 lower 中有同名文件但没有 whiteout，需要先创建 whiteout？不需要。
     // create 语义是新建，应该成功（覆盖 lower 视图中的同名文件）。
     // 但如果有 whiteout，我们清除它。
@@ -582,6 +591,10 @@ int OverlayFs::close(FileHandle fh, Layer layer) {
 int OverlayFs::mkdir(const std::wstring &path) {
     if (is_protected_path(path))
         return EROFS;
+    {
+        const int grc = check_trust_guard(plyfs::security::MutationOp::Mkdir, path);
+        if (grc != 0) return grc;
+    }
     LookupResult r = lookup(path);
     if (r.layer == Layer::Upper || r.layer == Layer::Lower)
         return EEXIST;
@@ -621,6 +634,10 @@ int OverlayFs::mkdir(const std::wstring &path) {
 int OverlayFs::delete_path(const std::wstring &path) {
     if (is_protected_path(path))
         return EROFS;
+    {
+        const int grc = check_trust_guard(plyfs::security::MutationOp::Unlink, path);
+        if (grc != 0) return grc;
+    }
     LookupResult r = lookup(path);
 
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
@@ -781,6 +798,10 @@ int OverlayFs::copy_up_dir_tree(const std::wstring &dir) {
 int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
     if (is_protected_path(from) || is_protected_path(to))
         return EROFS;
+    {
+        const int grc = check_trust_guard_rename(from, to);
+        if (grc != 0) return grc;
+    }
     LookupResult r = lookup(from);
 
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
@@ -1316,4 +1337,88 @@ int OverlayFs::scan_snap_dir(const std::wstring &snap_root,
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return 0;
+}
+
+namespace {
+
+std::string wpath_to_utf8_guard(const std::wstring &wpath) {
+    std::string out;
+    out.reserve(wpath.size());
+    for (wchar_t ch : wpath) {
+        if (ch == L'\\') {
+            out.push_back('/');
+        } else if (static_cast<uint32_t>(ch) < 0x80u) {
+            out.push_back(static_cast<char>(ch));
+        } else if (static_cast<uint32_t>(ch) < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (static_cast<uint32_t>(ch) >> 6)));
+            out.push_back(static_cast<char>(0x80u | (static_cast<uint32_t>(ch) & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xE0u | (static_cast<uint32_t>(ch) >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((static_cast<uint32_t>(ch) >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (static_cast<uint32_t>(ch) & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+void OverlayFs::set_trust_boundary_guard(
+    const plyfs::security::GuardPolicyConfig &config) {
+    std::lock_guard<std::mutex> lk(trust_guard_mu_);
+    trust_guard_.set_config(config);
+    trust_guard_enabled_ = config.enabled;
+}
+
+void OverlayFs::disable_trust_boundary_guard() {
+    std::lock_guard<std::mutex> lk(trust_guard_mu_);
+    trust_guard_enabled_ = false;
+}
+
+void OverlayFs::grant_trust_approval(plyfs::security::ApprovalToken token) {
+    std::string canon;
+    if (!plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            token.canonical_path, &canon)) {
+        return;
+    }
+    token.canonical_path = canon;
+    std::lock_guard<std::mutex> lk(trust_guard_mu_);
+    trust_approvals_[canon] = std::move(token);
+}
+
+int OverlayFs::check_trust_guard(plyfs::security::MutationOp op,
+                                 const std::wstring &wpath) const {
+    if (!trust_guard_enabled_) return 0;
+    trust_guard_eval_count_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(trust_guard_mu_);
+    if (!trust_guard_enabled_) return 0;
+
+    plyfs::security::InodeIdentity id;
+    id.parent_ino = 1u;
+    id.target_ino = 0u;
+    id.raw_path = wpath_to_utf8_guard(wpath);
+
+    std::string canon;
+    const plyfs::security::ApprovalToken *tok_ptr = nullptr;
+    if (plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+            id.raw_path, &canon)) {
+        auto it = trust_approvals_.find(canon);
+        if (it != trust_approvals_.end()) tok_ptr = &it->second;
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const plyfs::security::GuardVerdict v =
+        trust_guard_.evaluate_mutation(op, id, tok_ptr, now_ms);
+    return v.allowed() ? 0 : (v.posix_errno != 0 ? v.posix_errno : EACCES);
+}
+
+int OverlayFs::check_trust_guard_rename(const std::wstring &from,
+                                        const std::wstring &to) const {
+    if (!trust_guard_enabled_) return 0;
+    const int dst_rc = check_trust_guard(plyfs::security::MutationOp::Rename, to);
+    if (dst_rc != 0) return dst_rc;
+    return check_trust_guard(plyfs::security::MutationOp::Rename, from);
 }

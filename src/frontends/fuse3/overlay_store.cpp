@@ -3518,4 +3518,58 @@ int OverlayStore::check_trust_guard_rename_locked(
     return 0;
 }
 
+
+int OverlayStore::maybe_auto_checkpoint_for_write_ask(
+    plyfs::security::MutationOp op,
+    const char *fuse_path,
+    const std::string &snapshots_dir,
+    std::string *checkpoint_name_out) {
+    if (checkpoint_name_out) checkpoint_name_out->clear();
+    if (snapshots_dir.empty() || !fuse_path) return 0;
+
+    std::vector<std::string> segs;
+    if (parse_segments(fuse_path, &segs) != 0 || segs.empty()) {
+        return 0;
+    }
+
+    bool should_checkpoint = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        if (!trust_guard_enabled_) return 0;
+        const plyfs::security::InodeIdentity id = resolve_inode_identity_locked(segs);
+        std::string canon;
+        const plyfs::security::ApprovalToken *tok_ptr = nullptr;
+        if (plyfs::security::TrustBoundaryGuard::canonicalize_workspace_path(
+                id.raw_path, &canon)) {
+            auto it = trust_approvals_.find(canon);
+            if (it != trust_approvals_.end()) tok_ptr = &it->second;
+        }
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        const plyfs::security::GuardVerdict v =
+            trust_guard_.evaluate_mutation(op, id, tok_ptr, now_ms);
+        should_checkpoint = (v.allowed() && v.needs_checkpoint);
+    }
+
+    if (!should_checkpoint) return 0;
+
+    const uint64_t seq = trust_guard_ckpt_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string ckpt_name = "__ws_guard_ckpt_" + std::to_string(seq);
+    const int rc = create_snapshot(snapshots_dir, ckpt_name);
+    if (rc != 0) return rc;
+    {
+        std::lock_guard<std::mutex> clk(trust_guard_ckpt_mu_);
+        last_trust_guard_ckpt_ = ckpt_name;
+    }
+    if (checkpoint_name_out) *checkpoint_name_out = ckpt_name;
+    return 0;
+}
+
+std::string OverlayStore::last_trust_guard_checkpoint() const {
+    std::lock_guard<std::mutex> clk(trust_guard_ckpt_mu_);
+    return last_trust_guard_ckpt_;
+}
+
 } // namespace plyfs_fuse

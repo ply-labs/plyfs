@@ -553,6 +553,16 @@ void ShmAccelServer::handle_l2_slot(plyfs_shm::L2Slot &slot) {
             }
         }
     } else if (op == plyfs_shm::kL2OpWriteFile) {
+        if (!ws_cfg_.snapshots_dir.empty()) {
+            const int ck_rc = store_->maybe_auto_checkpoint_for_write_ask(
+                plyfs::security::MutationOp::Create, path1.c_str(), ws_cfg_.snapshots_dir);
+            if (ck_rc != 0) {
+                slot.err = -ck_rc;
+                slot.state.store(plyfs_shm::kL2StateDone, std::memory_order_release);
+                futex_wake_u32(&slot.state, 1);
+                return;
+            }
+        }
         const size_t wlen = (slot.data_len <= plyfs_shm::kMaxInlineDataBytes) ? slot.data_len : 0;
         const mode_t mode = (slot.arg_mode != 0) ? static_cast<mode_t>(slot.arg_mode & 07777u) : 0644;
         uint64_t h = 0;
@@ -593,6 +603,16 @@ void ShmAccelServer::handle_l2_slot(plyfs_shm::L2Slot &slot) {
             }
         }
     } else if (op == plyfs_shm::kL2OpRename) {
+        if (!ws_cfg_.snapshots_dir.empty()) {
+            const int ck_rc = store_->maybe_auto_checkpoint_for_write_ask(
+                plyfs::security::MutationOp::Rename, path2.c_str(), ws_cfg_.snapshots_dir);
+            if (ck_rc != 0) {
+                slot.err = -ck_rc;
+                slot.state.store(plyfs_shm::kL2StateDone, std::memory_order_release);
+                futex_wake_u32(&slot.state, 1);
+                return;
+            }
+        }
         const int r = store_->rename_path(path1.c_str(), path2.c_str(), slot.arg_flags);
         if (r != 0) {
             slot.err = -r;
