@@ -4,16 +4,16 @@
 
 [English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-[Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[Website](https://ply-labs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
-> **10초 빠른 설치** ([**Releases**](https://github.com/plyfs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
-> - Windows 10 1809+ / 11 (풀 데스크톱 — UAC 전역 설치 + WinFsp 2.2 기본 엔진 & GPL 플러그인 + 네이티브 설정 UI / 탐색기 인접 마운트): `irm https://plyfs.github.io/install-full.ps1 | iex`
-> - Windows 10 1809+ / 11 (순수 MIT CLI, UAC 불필요): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (`glibc >= 2.28` / 범용 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
-> - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (또는 `brew install plyfs/tap/cowgit`)
-> - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.7.0-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.7.0_amd64.deb` / `sudo dnf install ./plyfs-0.7.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.7.0-x86_64.apk`
+> **10초 빠른 설치** ([**Releases**](https://github.com/ply-labs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
+> - Windows 10 1809+ / 11 (풀 데스크톱 — UAC 전역 설치 + WinFsp 2.2 기본 엔진 & GPL 플러그인 + 네이티브 설정 UI / 탐색기 인접 마운트): `irm https://ply-labs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (순수 MIT CLI, UAC 불필요): `irm https://ply-labs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 범용 `static`) & macOS `13.0+` Universal: `curl -fsSL https://ply-labs.github.io/install.sh | sh`
+> - macOS / Linuxbrew (Homebrew): `brew install ply-labs/tap/plyfs` (또는 `brew install ply-labs/tap/cowgit`)
+> - Windows (Scoop): `scoop bucket add plyfs https://github.com/ply-labs/scoop-bucket && scoop install plyfs`
+> - Windows (설치 마법사): [**Releases**](https://github.com/ply-labs/plyfs/releases)에서 `plyfs-setup-0.7.2-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.7.2_amd64.deb` / `sudo dnf install ./plyfs-0.7.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.7.2-x86_64.apk`
 > - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원, `WinFsp 2.2 > Dokany 2 > ProjFS` + 네이티브 설정 UI `plyfs settings`), Linux `glibc >= 2.28` 및 무의존성 `static` (`x86_64`/`arm64`, 구형 glibc에서는 `install.sh`가 자동으로 `static` 선택; 비루트 FUSE3 마운트·`mount -t plyfs`/`/etc/fstab` (`mount.plyfs`)·실험적 `--rw` 직접 쓰기·동적 `.so` 플러그인 로딩 및 `cowgit` 검증 완료), macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 Wave-2 예정)
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
@@ -48,9 +48,9 @@ flowchart LR
 
 ## 28+ 지원 포맷 요약
 
-- **순수 MIT 컨테이너 및 아카이브** ([`plyfs-backends`](https://github.com/plyfs/plyfs-backends)): `APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS (v4.0: gzip/xz/lz4/zstd)`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP, --rw)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `SFTP / SSHFS (sftp://)`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (실험적)`.
+- **순수 MIT 컨테이너 및 아카이브** ([`plyfs-backends`](https://github.com/ply-labs/plyfs-backends)): `APFS`, `EROFS`, `F2FS`, `Btrfs`, `XFS`, `Ext2/3/4 (ro)`, `exFAT`, `ISO9660 / Joliet / Rock Ridge`, `UDF`, `WIM`, `ASAR`, `Apple UDIF DMG`, `QCOW2`, `VHD (Fixed/Dynamic)`, `VHDX`, `GPT / MBR`, `Android Sparse / super`, `FAT32/16`, `SquashFS (v4.0: gzip/xz/lz4/zstd)`, `ZIP (Store/Deflate/BZip2/Zstd, 0x7075 + CP_ACP, --rw)`, `TAR / .tar.gz / .tar.zst / .tar.xz / .tar.bz2`, `SFTP / SSHFS (sftp://)`, `HTTP/HTTPS Range`, `Git Object/Pack`, `LUKS2 / BitLocker / VeraCrypt (실험적)`.
 - **보안 검증**: 20개 핵심 파서와 경로 검증기가 Clang 19 **`libFuzzer + ASan/UBSan` 각 100만 회(총 2,000만 회)** 실행에서 크래시/UB 0건을 기록했습니다.
-- **선택형 GPL/LGPL 플러그인** ([`plyfs-plugins-gpl`](https://github.com/plyfs/plyfs-plugins-gpl)): `DwarFS (.dwarfs)`, `NTFS (ntfs-3g)`, `Ext4 (fuse2fs)`, `WinFsp` / `Dokany 2` 프론트엔드.
+- **선택형 GPL/LGPL 플러그인** ([`plyfs-plugins-gpl`](https://github.com/ply-labs/plyfs-plugins-gpl)): `DwarFS (.dwarfs)`, `NTFS (ntfs-3g)`, `Ext4 (fuse2fs)`, `WinFsp` / `Dokany 2` 프론트엔드.
 
 ### 압축 아카이브 성능 기대치 및 변환 가이드
 
@@ -89,4 +89,4 @@ mount -t plyfs assets/demo-qcow2-iso.qcow2 /tmp/mnt # Linux 표준 mount(8) / /e
 
 ## CowGit & Wave-2 로드맵 투표
 
-**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 30개 도구 MCP: [가이드](https://plyfs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.7.0`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!
+**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 30개 도구 MCP: [가이드](https://ply-labs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.7.2`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!
