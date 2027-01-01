@@ -245,6 +245,19 @@ if(PLYFS_BUILD_TESTS)
     )
     add_test(NAME test_trust_boundary_guard COMMAND test_trust_boundary_guard)
 
+    add_executable(test_scanner_deflection
+        tests/test_scanner_deflection.cpp
+    )
+    target_include_directories(test_scanner_deflection PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    if(MSVC)
+        target_compile_options(test_scanner_deflection PRIVATE /W4 /WX)
+    else()
+        target_compile_options(test_scanner_deflection PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_scanner_deflection COMMAND test_scanner_deflection)
+
     if(PLYFS_BUILD_SHARED AND EXISTS "${UNIONFS_ROOT}/cmake/generate_vfs_manifest.cmake")
         add_test(
             NAME test_plyfs_vfs_manifest_gen

@@ -10,6 +10,24 @@ inline DWORD readonly_attributes(DWORD attributes, bool directory, bool readonly
     return (attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
 }
 
+#ifndef FILE_ATTRIBUTE_OFFLINE
+#define FILE_ATTRIBUTE_OFFLINE 0x00001000u
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000u
+#endif
+
+// 远端冷文件在 Windows ProjFS 下标记 OFFLINE + RECALL_ON_DATA_ACCESS，
+// 配合目录元数据和只读属性，向 Windows Defender / SearchIndexer / Explorer 提示
+// 避免自动触发冷数据全量拉取与缩略图风暴。
+inline DWORD remote_cold_attributes(DWORD attributes, bool directory, bool remote_cold)
+{
+    if (!remote_cold || directory) return attributes;
+    return (attributes & ~FILE_ATTRIBUTE_NORMAL) |
+           FILE_ATTRIBUTE_OFFLINE |
+           FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+}
+
 inline bool readonly_notification_denied(bool readonly, PRJ_NOTIFICATION notification)
 {
     if (!readonly) return false;

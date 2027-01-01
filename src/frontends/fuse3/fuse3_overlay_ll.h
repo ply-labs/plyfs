@@ -41,6 +41,8 @@ struct FuseOverlayLowLevelConfig {
     double kernel_cache_timeout_sec = -1.0;
     bool writeback_cache = true;
     bool no_open_support = true;
+    bool remote_scanner_deflection = false;
+    uint32_t remote_read_timeout_ms = 15000;
 };
 
 class FuseOverlayLowLevel {
@@ -101,6 +103,8 @@ public:
     double negative_timeout() const noexcept { return negative_timeout_; }
     bool writeback_cache() const noexcept { return writeback_cache_; }
     bool no_open_support() const noexcept { return no_open_support_; }
+    bool remote_scanner_deflection() const noexcept { return remote_scanner_deflection_; }
+    uint32_t remote_read_timeout_ms() const noexcept { return remote_read_timeout_ms_; }
 
     void mark_ready_once();
 
@@ -149,6 +153,8 @@ private:
     double negative_timeout_ = 0.0;
     bool writeback_cache_ = true;
     bool no_open_support_ = true;
+    bool remote_scanner_deflection_ = false;
+    uint32_t remote_read_timeout_ms_ = 15000;
 
     struct fuse_session *se_ = nullptr;
     MutationHook mutation_hook_;
