@@ -270,7 +270,7 @@ bool PluginLoader::is_known_name(const std::wstring &name) noexcept
         L"f2fs-backend.dll", L"wim-backend.dll",
         L"apfs-backend.dll",
         L"btrfs-backend.dll", L"xfs-backend.dll",
-        L"sftp-backend.dll",
+        L"sftp-backend.dll", L"rclone-backend.dll", L"torrent-backend.dll",
         L"ntfs-backend.dll", L"fuse2fs-backend.dll",
         L"winfsp-frontend.dll", L"projfs-frontend.dll", L"smb-frontend.dll",
         L"dokany-frontend.dll",

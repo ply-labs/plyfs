@@ -225,6 +225,8 @@ target_link_libraries(plyfs-sdk PRIVATE
     lzma
     bcrypt
     ole32
+    winhttp
+    ws2_32
 )
 set_target_properties(plyfs-sdk PROPERTIES
     OUTPUT_NAME "plyfs-sdk"
@@ -563,6 +565,8 @@ if(UNIONFS_BUILD_SFTP)
     list(APPEND UNIONFS_PLUGIN_MANIFEST_TARGETS sftp-backend)
     list(APPEND UNIONFS_PLUGIN_MANIFEST_NAMES sftp-backend.dll)
 endif()
+list(APPEND UNIONFS_PLUGIN_MANIFEST_TARGETS rclone-backend torrent-backend)
+list(APPEND UNIONFS_PLUGIN_MANIFEST_NAMES rclone-backend.dll torrent-backend.dll)
 string(REPLACE ";" "," UNIONFS_PLUGIN_MANIFEST_NAMES_ARG
     "${UNIONFS_PLUGIN_MANIFEST_NAMES}")
 set(UNIONFS_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugins")
@@ -632,6 +636,8 @@ unionfs_install_plugin(asar-backend)
 unionfs_install_plugin(f2fs-backend)
 unionfs_install_plugin(wim-backend)
 unionfs_install_plugin(apfs-backend)
+unionfs_install_plugin(rclone-backend)
+unionfs_install_plugin(torrent-backend)
 
 add_custom_target(unionfs-plugin-manifest ALL
     COMMAND ${CMAKE_COMMAND}

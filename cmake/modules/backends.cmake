@@ -671,3 +671,47 @@ if(UNIONFS_BUILD_SFTP)
     )
 endif()
 
+
+# rclone-backend 插件（纯 MIT：托管 rclone serve webdav 零盘缓存云盘后端）
+add_library(rclone-backend SHARED
+    "${PLYFS_BACKENDS_DIR}/src/backends/webdav/webdav_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/rclone/rclone_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/rclone_backend_plugin.cpp"
+)
+target_include_directories(rclone-backend PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src/backends
+)
+target_link_libraries(rclone-backend PRIVATE
+    fastfs-block-container
+    vfsbridge
+    winhttp
+    ws2_32
+    bcrypt
+)
+set_target_properties(rclone-backend PROPERTIES
+    OUTPUT_NAME "rclone-backend"
+    PREFIX ""
+)
+
+# torrent-backend 插件（纯 MIT：BitTorrent .torrent BEP-3/BEP-52 + BEP-19 WebSeed 零盘缓存后端）
+add_library(torrent-backend SHARED
+    "${PLYFS_BACKENDS_DIR}/src/backends/torrent/torrent_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/torrent_backend_plugin.cpp"
+)
+target_include_directories(torrent-backend PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src/backends
+)
+target_link_libraries(torrent-backend PRIVATE
+    fastfs-block-container
+    vfsbridge
+    winhttp
+    ws2_32
+)
+set_target_properties(torrent-backend PROPERTIES
+    OUTPUT_NAME "torrent-backend"
+    PREFIX ""
+)
