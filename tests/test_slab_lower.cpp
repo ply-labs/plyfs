@@ -55,10 +55,14 @@ int main() {
 
     // Create sample tree: executable binary, >192 KiB payload (3+ chunks), nested dir, symlinks.
     write_file(src / "bin" / "tool", "#!/bin/sh\necho ok\n", 0755);
-    std::string big_payload;
-    big_payload.reserve(220 * 1024);
-    for (int i = 0; i < 5500; ++i) {
-        big_payload += "OLEAN_BLOCK_0123456789_ABCDEF_XYZ_012345";
+    // Deterministic incompressible payload (>220 KiB -> >=4 64 KiB chunks even with LZ4 enabled).
+    std::string big_payload(220 * 1024, '\0');
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0; i < big_payload.size(); ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        big_payload[i] = static_cast<char>((rng * 0x2545F4914F6CDD1DULL) >> 56);
     }
     write_file(src / "lib" / "Std" / "HashMap.olean", big_payload, 0644);
     write_file(src / "empty.txt", "", 0644);
