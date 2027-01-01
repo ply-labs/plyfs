@@ -9,7 +9,7 @@
 #include <common/http_range_port.h>
 #include <common/posix_image_factory.h>
 #include <vfsbridge/cached_posix_fs_ops.h>
-#include <vfsbridge/plyfs_path.h>
+#include <plyfs/plyfs_path.h>
 #include <vfsbridge/posix_backend_adapter.h>
 
 #include <cctype>

@@ -94,9 +94,9 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
 #ifdef PLYFS_FUSE_HAS_ARCFMT
-        "auto|dir|git|slab|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs|webdav|sftp|rclone|torrent] "
 #else
-        "auto|dir|git|slab|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs|webdav|sftp|rclone|torrent] "
 #endif
         "--upper <dir> [--upper-backend auto|posix|slab] [--scratch <prefix=dir>] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
@@ -899,7 +899,10 @@ struct MountedOverlayInstance {
             starts_with_ci(cfg.lower_path, "davs://") || starts_with_ci(cfg.lower_path, "webdav://") ||
             starts_with_ci(cfg.lower_path, "webdavs://") || starts_with_ci(cfg.lower_path, "ftp://") ||
             starts_with_ci(cfg.lower_path, "ftps://") ||
-            starts_with_ci(cfg.lower_path, "sftp://");
+            starts_with_ci(cfg.lower_path, "sftp://") ||
+            starts_with_ci(cfg.lower_path, "rclone://") ||
+            starts_with_ci(cfg.lower_path, "torrent://") ||
+            starts_with_ci(cfg.lower_path, "magnet:");
         if (is_http_src && !cfg.allow_remote) {
             if (err_out) *err_out = "remote network lower requires explicit --allow-remote";
             return false;
