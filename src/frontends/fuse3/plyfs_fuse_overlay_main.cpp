@@ -22,6 +22,8 @@
 #include "shm_accel_server.h"
 #include "fuse3_posix_bridge.h"
 #include "git_lower.h"
+#include "slab_lower.h"
+#include <chrono>
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
 #include "image_lower.h"
 #include <common/http_range_port.h>
@@ -91,9 +93,9 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
 #ifdef PLYFS_FUSE_HAS_ARCFMT
-        "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
 #else
-        "auto|dir|git|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
 #endif
         "--upper <dir> [--upper-backend auto|posix|slab] [--scratch <prefix=dir>] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
@@ -104,7 +106,7 @@ void print_usage(const char *prog) {
         "[--trust-guard off|agent-strict|agent-no-ckpt|agent-allow-exec] "
         "[--trust-guard-audit-stderr] [--trust-guard-deny <pat>] [--trust-guard-write-ask <pat>] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--ws-manifest <path>] [--ws-id <id>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--merkle-root <64-hex>] [--merkle-mode auto|lazy|eager] [--pack-slab <src_dir> <out.slab>] [--verify-slab <path.slab> <64-hex>] [--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--lowlevel|--highlevel] [--no-writeback-cache] [--with-open] [--shm-accel <path|auto>] [--ws-manifest <path>] [--ws-id <id>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -603,6 +605,12 @@ private:
 struct OverlayMountArgs {
     std::string lower_path;
     std::string lower_type = "auto";
+    std::string merkle_root;
+    std::string merkle_mode = "auto";
+    std::string pack_slab_src;
+    std::string pack_slab_out;
+    std::string verify_slab_path;
+    std::string verify_slab_root;
     std::string upper_dir;
     std::string upper_backend = "auto";
     std::string mount_dir;
@@ -663,6 +671,21 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.lower_path = args[++i];
         } else if (arg == "--lower-type" && need_val()) {
             cfg.lower_type = args[++i];
+        } else if (arg == "--merkle-root" && need_val()) {
+            cfg.merkle_root = args[++i];
+        } else if (arg == "--merkle-mode" && need_val()) {
+            const std::string &v = args[++i];
+            if (v != "auto" && v != "lazy" && v != "eager") {
+                if (err_out) *err_out = "Invalid --merkle-mode (expected auto|lazy|eager): " + v;
+                return false;
+            }
+            cfg.merkle_mode = v;
+        } else if (arg == "--verify-slab" && i + 2 < args.size()) {
+            cfg.verify_slab_path = args[++i];
+            cfg.verify_slab_root = args[++i];
+        } else if (arg == "--pack-slab" && i + 2 < args.size()) {
+            cfg.pack_slab_src = args[++i];
+            cfg.pack_slab_out = args[++i];
         } else if (arg == "--upper" && need_val()) {
             cfg.upper_dir = args[++i];
         } else if (arg == "--upper-backend" && need_val()) {
@@ -892,11 +915,24 @@ struct MountedOverlayInstance {
         };
 #endif
 
+        auto ends_with_ci = [](const std::string &p, const char *sfx) -> bool {
+            const size_t n = std::strlen(sfx);
+            if (p.size() < n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(p[p.size() - n + i])));
+                if (a != sfx[i]) return false;
+            }
+            return true;
+        };
         std::string lower_err;
         const bool use_git = (cfg.lower_type == "git");
+        const bool use_slab =
+            !use_git && ((cfg.lower_type == "slab") ||
+                         (cfg.lower_type == "auto" && !lower_is_dir && !is_http_src && !has_specifier &&
+                          ends_with_ci(cfg.lower_path, ".slab")));
         const bool use_dir =
-            !use_git && ((cfg.lower_type == "dir") || (cfg.lower_type == "auto" && lower_is_dir));
-        const bool use_explicit_arcfmt =
+            !use_git && !use_slab && ((cfg.lower_type == "dir") || (cfg.lower_type == "auto" && lower_is_dir));
+        [[maybe_unused]] const bool use_explicit_arcfmt =
 #if defined(PLYFS_FUSE_HAS_ARCFMT) && !defined(PLYFS_FUSE_HAS_FA14_BACKENDS)
             (cfg.lower_type == "zip" || cfg.lower_type == "tar" ||
              cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst");
@@ -913,7 +949,7 @@ struct MountedOverlayInstance {
             ((void)has_archive_ext, false);
 #endif
         const bool use_image =
-            !use_git && !use_dir && !use_explicit_arcfmt &&
+            !use_git && !use_slab && !use_dir && !use_explicit_arcfmt &&
             (plyfs_fuse::PosixImageLowerSource::is_supported_format_hint(cfg.lower_type) ||
              (cfg.lower_type == "auto" && (is_http_src || has_specifier || !prefer_arcfmt_for_ext)));
 #else
@@ -928,6 +964,17 @@ struct MountedOverlayInstance {
                 return false;
             }
             lower = git_low;
+        } else if (use_slab) {
+            auto slab_low = std::make_shared<plyfs_fuse::SlabLowerSource>();
+            slab_low->set_symlink_policy(cfg.symlink_policy);
+            plyfs_fuse::SlabMerkleMode mm = plyfs_fuse::SlabMerkleMode::Auto;
+            if (cfg.merkle_mode == "eager") mm = plyfs_fuse::SlabMerkleMode::Eager;
+            else if (cfg.merkle_mode == "lazy") mm = plyfs_fuse::SlabMerkleMode::Lazy;
+            if (!slab_low->open(cfg.lower_path, cfg.merkle_root, &lower_err, mm)) {
+                if (err_out) *err_out = "open slab lower failed: " + lower_err;
+                return false;
+            }
+            lower = slab_low;
         } else if (use_dir) {
             auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
             if (!dir_low->open_root(cfg.lower_path, &lower_err)) {
@@ -1713,6 +1760,59 @@ int main(int argc, char **argv) {
     }
     if (show_help) {
         print_usage(argv[0]);
+        return 0;
+    }
+
+    if (!cfg.verify_slab_path.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string norm_expected;
+        if (!plyfs_fuse::normalize_hex64(cfg.verify_slab_root, &norm_expected)) {
+            std::fprintf(stderr, "verify-slab failed: invalid 64-hex merkle root\n");
+            return 2;
+        }
+        std::string actual_root;
+        uint64_t slab_bytes = 0;
+        std::string verr;
+        if (!plyfs_fuse::compute_file_merkle_root(cfg.verify_slab_path, &actual_root, &slab_bytes, &verr)) {
+            std::fprintf(stderr, "verify-slab failed: %s\n", verr.c_str());
+            return 1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const bool ok = (actual_root == norm_expected);
+        std::printf(
+            "{\"slab_path\":\"%s\",\"expected_merkle_root\":\"%s\",\"actual_merkle_root\":\"%s\","
+            "\"verified\":%s,\"slab_bytes\":%llu,\"elapsed_ms\":%.1f}\n",
+            cfg.verify_slab_path.c_str(),
+            norm_expected.c_str(),
+            actual_root.c_str(),
+            ok ? "true" : "false",
+            static_cast<unsigned long long>(slab_bytes),
+            ms);
+        return ok ? 0 : 1;
+    }
+
+    if (!cfg.pack_slab_src.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        plyfs_fuse::SlabPackSummary summary;
+        std::string pack_err;
+        if (!plyfs_fuse::pack_directory_to_slab(cfg.pack_slab_src, cfg.pack_slab_out, &summary, &pack_err)) {
+            std::fprintf(stderr, "pack-slab failed: %s\n", pack_err.c_str());
+            return 1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf(
+            "{\"slab_path\":\"%s\",\"merkle_root\":\"%s\",\"files\":%llu,\"dirs\":%llu,"
+            "\"symlinks\":%llu,\"raw_bytes\":%llu,\"slab_bytes\":%llu,\"elapsed_ms\":%.1f}\n",
+            cfg.pack_slab_out.c_str(),
+            summary.merkle_root_hex.c_str(),
+            static_cast<unsigned long long>(summary.file_count),
+            static_cast<unsigned long long>(summary.dir_count),
+            static_cast<unsigned long long>(summary.symlink_count),
+            static_cast<unsigned long long>(summary.raw_bytes),
+            static_cast<unsigned long long>(summary.slab_bytes),
+            ms);
         return 0;
     }
 
