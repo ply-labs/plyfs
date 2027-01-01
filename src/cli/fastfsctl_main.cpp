@@ -2270,19 +2270,29 @@ int run_mount(int argc, wchar_t **argv)
     }
     // sftp:// 与 fusewire:// 远程/用户态挂载自动路由至进程内直挂（不进入受限本地句柄 Manager/Service 通道）
     const bool is_sftp_source = sftp_backend::is_sftp_uri_w(source);
+    const bool is_rclone_source =
+        source.size() >= 9 && _wcsnicmp(source.c_str(), L"rclone://", 9) == 0;
+    const bool is_torrent_source =
+        (source.size() >= 10 && _wcsnicmp(source.c_str(), L"torrent://", 10) == 0) ||
+        (source.size() >= 7 && _wcsnicmp(source.c_str(), L"magnet:", 7) == 0);
 #ifdef PLYFS_CLI_BRAND
     const bool is_fusewire_source = is_fusewire_uri_w(source);
 #else
     const bool is_fusewire_source = false;
 #endif
-    if ((is_sftp_source || is_fusewire_source) && kIsPlyfs && !direct) {
+    if ((is_sftp_source || is_fusewire_source || is_rclone_source || is_torrent_source) && kIsPlyfs && !direct) {
         if (persistent || have_reparse_policy || !operation_id_text.empty()) {
+            const char *scheme_lbl = is_fusewire_source ? "fusewire://"
+                : (is_rclone_source ? "rclone://" : (is_torrent_source ? "torrent://" : "sftp://"));
             std::fprintf(stderr,
                          "%s: %s 挂载当前以交互直挂模式运行，不支持 --persistent/--reparse-policy/--operation-id\n",
-                         kCliName, is_fusewire_source ? "fusewire://" : "sftp://");
+                         kCliName, scheme_lbl);
             return static_cast<int>(ExitCode::Usage);
         }
         direct = true;
+    }
+    if ((is_rclone_source || is_torrent_source) && direct) {
+        mount_probe_options.allow_remote_http = true;
     }
 #ifdef PLYFS_CLI_BRAND
     const bool is_http_source = unionfs_backends::is_remote_network_url(source);

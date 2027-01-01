@@ -86,6 +86,9 @@ inline bool is_remote_url_utf8(const std::string &raw) {
            starts_with_ci(s, "webdav://") ||
            starts_with_ci(s, "webdavs://") ||
            starts_with_ci(s, "ftp://") ||
+           starts_with_ci(s, "rclone://") ||
+           starts_with_ci(s, "torrent://") ||
+           starts_with_ci(s, "magnet:") ||
            starts_with_ci(s, "fusewire://");
 }
 
@@ -98,7 +101,10 @@ inline bool needs_allow_remote_flag_utf8(const std::string &raw) {
            starts_with_ci(s, "davs://") ||
            starts_with_ci(s, "webdav://") ||
            starts_with_ci(s, "webdavs://") ||
-           starts_with_ci(s, "ftp://");
+           starts_with_ci(s, "ftp://") ||
+           starts_with_ci(s, "rclone://") ||
+           starts_with_ci(s, "torrent://") ||
+           starts_with_ci(s, "magnet:");
 }
 
 inline bool looks_like_local_path_utf8(const std::string &raw) {
@@ -612,6 +618,16 @@ inline std::string detect_source_protocol_hint_utf8(const std::string &raw, bool
         return zh
             ? "已识别：FTP 远程目录（自动启用 --allow-remote）"
             : "Detected: FTP remote directory (auto --allow-remote)";
+    }
+    if (starts_with_ci(s, "rclone://")) {
+        return zh
+            ? "已识别：rclone 云盘远程源（自动启用 --allow-remote 与零落盘按需流式读取）"
+            : "Detected: rclone cloud remote source (auto --allow-remote + zero-hydration streaming)";
+    }
+    if (starts_with_ci(s, "torrent://") || starts_with_ci(s, "magnet:")) {
+        return zh
+            ? "已识别：BitTorrent / WebSeed 远程源（自动启用 --allow-remote 与内存环形缓存）"
+            : "Detected: BitTorrent / WebSeed remote source (auto --allow-remote + RAM piece ring cache)";
     }
     if (starts_with_ci(s, "fusewire://")) {
         return zh

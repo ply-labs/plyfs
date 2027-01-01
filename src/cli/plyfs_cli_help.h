@@ -105,7 +105,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  inspect <source>          免驱动/免权限穿透查看压缩包、磁盘镜像、分区与 WIM 内部结构\n"
             "  mount <source> [<dir|X:>] 挂载虚拟文件夹或盘符（默认只读；-d/--direct 免服务直挂，可加 --rw）\n"
             "  sshfs <host:/path> <dst>  OpenSSH/sshfs 风格挂载远程 SFTP（默认只读，--rw 可写；支持盘符）\n"
-            "  probe <source>            探测目录、镜像或 sftp:// 格式及对应后端，不启动服务\n"
+            "  probe <source>            探测目录、镜像或 sftp:///rclone:///torrent:// 格式及对应后端，不启动服务\n"
             "  run <source> ... -- <exe> 在只读挂载视图中运行指定程序\n"
             "\n"
             "环境诊断与清理:\n"
