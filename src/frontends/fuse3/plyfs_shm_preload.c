@@ -65,6 +65,12 @@ typedef int     (*fn_fstat64_t)(int, struct stat64 *);
 typedef int     (*fn_stat64_t)(const char *, struct stat64 *);
 typedef int     (*fn_lstat64_t)(const char *, struct stat64 *);
 typedef int     (*fn_fstatat64_t)(int, const char *, struct stat64 *, int);
+typedef int     (*fn_xstat_t)(int, const char *, struct stat *);
+typedef int     (*fn_xstat64_t)(int, const char *, struct stat64 *);
+typedef int     (*fn_fxstat_t)(int, int, struct stat *);
+typedef int     (*fn_fxstat64_t)(int, int, struct stat64 *);
+typedef int     (*fn_fxstatat_t)(int, int, const char *, struct stat *, int);
+typedef int     (*fn_fxstatat64_t)(int, int, const char *, struct stat64 *, int);
 #endif
 typedef int     (*fn_access_t)(const char *, int);
 typedef int     (*fn_unlink_t)(const char *);
@@ -113,6 +119,14 @@ static fn_stat64_t    real_stat64    = NULL;
 static fn_lstat64_t   real_lstat64   = NULL;
 static fn_fstatat64_t real_fstatat64 = NULL;
 static fn_mmap64_t    real_mmap64    = NULL;
+static fn_xstat_t     real___xstat     = NULL;
+static fn_xstat_t     real___lxstat    = NULL;
+static fn_fxstat_t    real___fxstat    = NULL;
+static fn_fxstatat_t  real___fxstatat  = NULL;
+static fn_xstat64_t   real___xstat64   = NULL;
+static fn_xstat64_t   real___lxstat64  = NULL;
+static fn_fxstat64_t  real___fxstat64  = NULL;
+static fn_fxstatat64_t real___fxstatat64 = NULL;
 #endif
 
 static _Atomic int g_syms_ready = 0;
@@ -170,7 +184,15 @@ static void resolve_real_syms(void) {
         real_stat64    = (fn_stat64_t)dlsym(RTLD_NEXT, "stat64");
         real_lstat64   = (fn_lstat64_t)dlsym(RTLD_NEXT, "lstat64");
         real_fstatat64 = (fn_fstatat64_t)dlsym(RTLD_NEXT, "fstatat64");
-        real_mmap64    = (fn_mmap64_t)dlsym(RTLD_NEXT, "mmap64");
+        real_mmap64      = (fn_mmap64_t)dlsym(RTLD_NEXT, "mmap64");
+        real___xstat     = (fn_xstat_t)dlsym(RTLD_NEXT, "__xstat");
+        real___lxstat    = (fn_xstat_t)dlsym(RTLD_NEXT, "__lxstat");
+        real___fxstat    = (fn_fxstat_t)dlsym(RTLD_NEXT, "__fxstat");
+        real___fxstatat  = (fn_fxstatat_t)dlsym(RTLD_NEXT, "__fxstatat");
+        real___xstat64   = (fn_xstat64_t)dlsym(RTLD_NEXT, "__xstat64");
+        real___lxstat64  = (fn_xstat64_t)dlsym(RTLD_NEXT, "__lxstat64");
+        real___fxstat64  = (fn_fxstat64_t)dlsym(RTLD_NEXT, "__fxstat64");
+        real___fxstatat64 = (fn_fxstatat64_t)dlsym(RTLD_NEXT, "__fxstatat64");
 #endif
         atomic_store_explicit(&g_syms_ready, 2, memory_order_release);
     } else {
@@ -871,6 +893,11 @@ int lstat64(const char *path, struct stat64 *buf) {
 
 int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
     resolve_real_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && path[0] == '\0' && get_vfd(dirfd) != NULL) {
+        return fstat(dirfd, buf);
+    }
+#endif
     if (!t_in_hook && dirfd == AT_FDCWD && (flags == 0 || flags == AT_SYMLINK_NOFOLLOW)) {
         ++t_in_hook;
         int rc = shm_stat_impl(path, buf);
@@ -883,6 +910,11 @@ int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
 #if PLYFS_HAVE_LFS64
 int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
     resolve_real_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && path[0] == '\0' && get_vfd(dirfd) != NULL) {
+        return fstat64(dirfd, buf);
+    }
+#endif
     if (!t_in_hook && dirfd == AT_FDCWD && (flags == 0 || flags == AT_SYMLINK_NOFOLLOW)) {
         ++t_in_hook;
         struct stat st;
@@ -1185,6 +1217,120 @@ int fstat64(int fd, struct stat64 *buf) {
     }
     return real_fstat64(fd, buf);
 }
+
+int __fxstat(int ver, int fd, struct stat *buf);
+int __fxstat(int ver, int fd, struct stat *buf) {
+    resolve_real_syms();
+    if (get_vfd(fd) != NULL) {
+        return fstat(fd, buf);
+    }
+    return real___fxstat ? real___fxstat(ver, fd, buf) : real_fstat(fd, buf);
+}
+
+int __fxstat64(int ver, int fd, struct stat64 *buf);
+int __fxstat64(int ver, int fd, struct stat64 *buf) {
+    resolve_real_syms();
+    if (get_vfd(fd) != NULL) {
+        return fstat64(fd, buf);
+    }
+    return real___fxstat64 ? real___fxstat64(ver, fd, buf) : real_fstat64(fd, buf);
+}
+
+int __xstat(int ver, const char *path, struct stat *buf);
+int __xstat(int ver, const char *path, struct stat *buf) {
+    resolve_real_syms();
+    if (!t_in_hook) {
+        ++t_in_hook;
+        int rc = shm_stat_impl(path, buf);
+        --t_in_hook;
+        if (rc != -2) return rc;
+    }
+    return real___xstat ? real___xstat(ver, path, buf) : real_stat(path, buf);
+}
+
+int __xstat64(int ver, const char *path, struct stat64 *buf);
+int __xstat64(int ver, const char *path, struct stat64 *buf) {
+    resolve_real_syms();
+    if (!t_in_hook) {
+        ++t_in_hook;
+        struct stat st;
+        int rc = shm_stat_impl(path, &st);
+        --t_in_hook;
+        if (rc != -2) {
+            if (rc == 0) memcpy(buf, &st, sizeof(struct stat));
+            return rc;
+        }
+    }
+    return real___xstat64 ? real___xstat64(ver, path, buf) : real_stat64(path, buf);
+}
+
+int __lxstat(int ver, const char *path, struct stat *buf);
+int __lxstat(int ver, const char *path, struct stat *buf) {
+    resolve_real_syms();
+    if (!t_in_hook) {
+        ++t_in_hook;
+        int rc = shm_stat_impl(path, buf);
+        --t_in_hook;
+        if (rc != -2) return rc;
+    }
+    return real___lxstat ? real___lxstat(ver, path, buf) : real_lstat(path, buf);
+}
+
+int __lxstat64(int ver, const char *path, struct stat64 *buf);
+int __lxstat64(int ver, const char *path, struct stat64 *buf) {
+    resolve_real_syms();
+    if (!t_in_hook) {
+        ++t_in_hook;
+        struct stat st;
+        int rc = shm_stat_impl(path, &st);
+        --t_in_hook;
+        if (rc != -2) {
+            if (rc == 0) memcpy(buf, &st, sizeof(struct stat));
+            return rc;
+        }
+    }
+    return real___lxstat64 ? real___lxstat64(ver, path, buf) : real_lstat64(path, buf);
+}
+
+int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags);
+int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags) {
+    resolve_real_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && path[0] == '\0' && get_vfd(dirfd) != NULL) {
+        return fstat(dirfd, buf);
+    }
+#endif
+    if (!t_in_hook && dirfd == AT_FDCWD && (flags == 0 || flags == AT_SYMLINK_NOFOLLOW)) {
+        ++t_in_hook;
+        int rc = shm_stat_impl(path, buf);
+        --t_in_hook;
+        if (rc != -2) return rc;
+    }
+    return real___fxstatat ? real___fxstatat(ver, dirfd, path, buf, flags)
+                           : real_fstatat(dirfd, path, buf, flags);
+}
+
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags);
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags) {
+    resolve_real_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && path[0] == '\0' && get_vfd(dirfd) != NULL) {
+        return fstat64(dirfd, buf);
+    }
+#endif
+    if (!t_in_hook && dirfd == AT_FDCWD && (flags == 0 || flags == AT_SYMLINK_NOFOLLOW)) {
+        ++t_in_hook;
+        struct stat st;
+        int rc = shm_stat_impl(path, &st);
+        --t_in_hook;
+        if (rc != -2) {
+            if (rc == 0) memcpy(buf, &st, sizeof(struct stat));
+            return rc;
+        }
+    }
+    return real___fxstatat64 ? real___fxstatat64(ver, dirfd, path, buf, flags)
+                             : real_fstatat64(dirfd, path, buf, flags);
+}
 #endif
 
 int fcntl(int fd, int cmd, ...) {
@@ -1441,9 +1587,16 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
                 pthread_mutex_unlock(&v->mu);
                 return call_real_mmap(addr, length, prot, flags, rfd, offset, is64);
             }
-            if (!v->is_write && (flags & MAP_PRIVATE) && !(prot & PROT_WRITE)) {
+            if (!v->is_write && (flags & MAP_PRIVATE)) {
+                int anon_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_FIXED
+                if (flags & MAP_FIXED) anon_flags |= MAP_FIXED;
+#endif
+#ifdef MAP_FIXED_NOREPLACE
+                if (flags & MAP_FIXED_NOREPLACE) anon_flags |= MAP_FIXED_NOREPLACE;
+#endif
                 void *mem = real_mmap(addr, length, PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                                      anon_flags, -1, 0);
                 if (mem != MAP_FAILED) {
                     if (offset >= 0 && (size_t)offset < v->len) {
                         size_t avail = v->len - (size_t)offset;
@@ -1463,7 +1616,8 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
             memcpy(fpath, v->full_path, sizeof(fpath));
             pthread_mutex_unlock(&v->mu);
             ++t_in_hook;
-            int rfd = real_open(fpath, (prot & PROT_WRITE) ? O_RDWR : O_RDONLY, 0);
+            const int open_mode = ((flags & MAP_SHARED) && (prot & PROT_WRITE)) ? O_RDWR : O_RDONLY;
+            int rfd = real_open(fpath, open_mode, 0);
             void *res = MAP_FAILED;
             if (rfd >= 0) {
                 res = call_real_mmap(addr, length, prot, flags, rfd, offset, is64);

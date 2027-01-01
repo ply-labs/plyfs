@@ -217,6 +217,7 @@ endif()
 
 set(PLYFS_FUSE_OVERLAY_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/git_lower.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse3/slab_lower.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/overlay_store.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/plyidx02_index.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_overlay_ops.cpp"
@@ -355,6 +356,13 @@ if(PLYFS_FUSE_BUILD_TESTS)
     target_compile_options(test_plyfs_fuse_overlay PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(test_plyfs_fuse_overlay PRIVATE plyfs_fuse_overlay_core)
     add_test(NAME test_plyfs_fuse_overlay COMMAND test_plyfs_fuse_overlay)
+
+    add_executable(test_slab_lower
+        "${UNIONFS_ROOT}/tests/test_slab_lower.cpp"
+    )
+    target_compile_options(test_slab_lower PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_slab_lower PRIVATE plyfs_fuse_overlay_core)
+    add_test(NAME test_slab_lower COMMAND test_slab_lower)
 
     add_executable(test_plyfs_trust_guard_overlay
         "${UNIONFS_ROOT}/tests/test_plyfs_trust_guard_overlay.cpp"
