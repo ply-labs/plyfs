@@ -388,6 +388,7 @@ typedef struct VirtualFd {
     bool in_use;
     bool is_write;
     int real_fallback_fd;
+    int sealed_memfd;
     mode_t create_mode;
     int open_flags;
     size_t pos;
@@ -414,13 +415,39 @@ static PlyfsL2Slot *g_l2_slots = NULL;
 static pthread_mutex_t g_vfd_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static VirtualFd g_vfds[PLYFS_MAX_VFDS];
 
-static void atfork_child_reset(void) {
+static void atfork_prepare(void) {
+    pthread_mutex_lock(&g_cwd_mu);
+    pthread_mutex_lock(&g_vfd_alloc_mu);
     for (int i = 0; i < PLYFS_MAX_VFDS; ++i) {
-        g_vfds[i].in_use = false;
-        g_vfds[i].real_fallback_fd = -1;
-        g_vfds[i].buf = NULL;
-        g_vfds[i].len = 0;
-        g_vfds[i].cap = 0;
+        pthread_mutex_lock(&g_vfds[i].mu);
+    }
+}
+
+static void atfork_parent(void) {
+    for (int i = PLYFS_MAX_VFDS - 1; i >= 0; --i) {
+        pthread_mutex_unlock(&g_vfds[i].mu);
+    }
+    pthread_mutex_unlock(&g_vfd_alloc_mu);
+    pthread_mutex_unlock(&g_cwd_mu);
+}
+
+static void atfork_child_reset(void) {
+    /* RFC §3 Red-Line 1: preserve inherited read-only virtual FDs across fork()
+     * so child processes never encounter EBADF on inherited descriptors.
+     * Re-initialize mutexes cleanly in the single-threaded post-fork child. */
+    pthread_mutex_init(&g_cwd_mu, NULL);
+    pthread_mutex_init(&g_vfd_alloc_mu, NULL);
+    for (int i = 0; i < PLYFS_MAX_VFDS; ++i) {
+        pthread_mutex_init(&g_vfds[i].mu, NULL);
+        if (g_vfds[i].in_use && g_vfds[i].is_write && g_vfds[i].real_fallback_fd < 0) {
+            /* Buffered write-only virtual FDs cannot safely double-commit from both
+             * parent and child; detach buffered write state in child unless backed by a real fd. */
+            g_vfds[i].in_use = false;
+            g_vfds[i].buf = NULL;
+            g_vfds[i].len = 0;
+            g_vfds[i].cap = 0;
+            g_vfds[i].sealed_memfd = -1;
+        }
     }
 }
 
@@ -452,6 +479,7 @@ static bool ensure_shm_ready(void) {
         pthread_mutex_init(&g_vfds[i].mu, NULL);
         g_vfds[i].in_use = false;
         g_vfds[i].real_fallback_fd = -1;
+        g_vfds[i].sealed_memfd = -1;
     }
 
     struct stat mnt_st;
@@ -519,7 +547,7 @@ static bool ensure_shm_ready(void) {
     g_l2_ctl = (PlyfsL2RingControl *)rw_u8;
     g_l2_slots = (PlyfsL2Slot *)(rw_u8 + (g_hdr->l2_slots_offset - l2_off));
 
-    pthread_atfork(NULL, NULL, atfork_child_reset);
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child_reset);
     --t_in_hook;
     atomic_store_explicit(&g_shm_state, 2, memory_order_release);
     return atomic_load_explicit(&g_hdr->ready, memory_order_acquire) == 1;
@@ -664,6 +692,7 @@ static int alloc_vfd(VirtualFd **out) {
             g_vfds[i].in_use = true;
             g_vfds[i].is_write = false;
             g_vfds[i].real_fallback_fd = -1;
+            g_vfds[i].sealed_memfd = -1;
             g_vfds[i].pos = 0;
             g_vfds[i].len = 0;
             *out = &g_vfds[i];
@@ -1406,6 +1435,10 @@ int close(int fd) {
             }
             --t_in_hook;
         }
+        if (v->sealed_memfd >= 0) {
+            real_close(v->sealed_memfd);
+            v->sealed_memfd = -1;
+        }
         v->len = 0;
         v->pos = 0;
         v->in_use = false;
@@ -1587,30 +1620,68 @@ static void *do_mmap_impl(void *addr, size_t length, int prot, int flags, int fd
                 pthread_mutex_unlock(&v->mu);
                 return call_real_mmap(addr, length, prot, flags, rfd, offset, is64);
             }
-            if (!v->is_write && (flags & MAP_PRIVATE)) {
-                int anon_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef MAP_FIXED
-                if (flags & MAP_FIXED) anon_flags |= MAP_FIXED;
-#endif
-#ifdef MAP_FIXED_NOREPLACE
-                if (flags & MAP_FIXED_NOREPLACE) anon_flags |= MAP_FIXED_NOREPLACE;
-#endif
-                void *mem = real_mmap(addr, length, PROT_READ | PROT_WRITE,
-                                      anon_flags, -1, 0);
-                if (mem != MAP_FAILED) {
-                    if (offset >= 0 && (size_t)offset < v->len) {
-                        size_t avail = v->len - (size_t)offset;
-                        size_t to_copy = avail < length ? avail : length;
-                        if (to_copy > 0 && v->buf) {
-                            memcpy(mem, v->buf + (size_t)offset, to_copy);
+            /* RFC §3 Red-Line 2: NEVER copy read-only file contents into
+             * MAP_PRIVATE | MAP_ANONYMOUS (which inflates RSS linearly across
+             * concurrent readers). Always map the shared host/mount page-cache FD
+             * first, falling back to a F_SEAL_WRITE sealed memfd if unmounted. */
+            if (!v->is_write) {
+                char fpath[1536];
+                memcpy(fpath, v->full_path, sizeof(fpath));
+                int cached_mfd = v->sealed_memfd;
+                pthread_mutex_unlock(&v->mu);
+
+                ++t_in_hook;
+                int rfd = real_open(fpath, O_RDONLY | O_CLOEXEC, 0);
+                if (rfd >= 0) {
+                    void *res = call_real_mmap(addr, length, prot, flags, rfd, offset, is64);
+                    int saved = errno;
+                    real_close(rfd);
+                    --t_in_hook;
+                    errno = saved;
+                    return res;
+                }
+                --t_in_hook;
+
+                /* Unmounted/in-memory fallback: materialize a single F_SEAL_WRITE
+                 * sealed memfd so forked & concurrent mappings share page cache. */
+                pthread_mutex_lock(&v->mu);
+                if (!v->in_use) {
+                    pthread_mutex_unlock(&v->mu);
+                    errno = EBADF;
+                    return MAP_FAILED;
+                }
+                if (v->sealed_memfd < 0) {
+                    int mfd = (int)syscall(SYS_memfd_create, "plyfs_shm_ro",
+                                           (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+                    if (mfd >= 0) {
+                        bool ok = true;
+                        size_t written = 0;
+                        while (written < v->len) {
+                            ssize_t w = real_write(mfd, v->buf + written, v->len - written);
+                            if (w <= 0) {
+                                if (w < 0 && errno == EINTR) continue;
+                                ok = false;
+                                break;
+                            }
+                            written += (size_t)w;
+                        }
+                        if (ok) {
+                            (void)real_fcntl(mfd, F_ADD_SEALS,
+                                             (unsigned long)(F_SEAL_SHRINK | F_SEAL_GROW |
+                                                             F_SEAL_WRITE | F_SEAL_SEAL));
+                            v->sealed_memfd = mfd;
+                        } else {
+                            real_close(mfd);
                         }
                     }
-                    if (prot != (PROT_READ | PROT_WRITE)) {
-                        mprotect(mem, length, prot);
-                    }
                 }
+                cached_mfd = v->sealed_memfd;
                 pthread_mutex_unlock(&v->mu);
-                return mem;
+                if (cached_mfd >= 0) {
+                    return call_real_mmap(addr, length, prot, flags, cached_mfd, offset, is64);
+                }
+                errno = ENOMEM;
+                return MAP_FAILED;
             }
             char fpath[1536];
             memcpy(fpath, v->full_path, sizeof(fpath));
