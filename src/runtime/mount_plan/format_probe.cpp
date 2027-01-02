@@ -832,6 +832,11 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         out->confidence = FormatProbeConfidence::Signature;
         out->format_id = scheme_id;
         out->explicit_backend_override = !backend_override.empty();
+        populate_from_manifest(
+            manifest, manifest_loaded, scheme_id,
+            is_rclone_uri ? L"rclone-backend.dll" : L"torrent-backend.dll", out);
+        out->capabilities |=
+            is_rclone_uri ? BACKEND_CAP_REMOTE_HTTP : BACKEND_CAP_REMOTE_P2P;
         out->effective_source_path = parsed.base_path;
         out->validated_options = merged_opts;
         return true;
