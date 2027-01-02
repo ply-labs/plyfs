@@ -385,6 +385,22 @@ if(PLYFS_FUSE_BUILD_TESTS)
             "${UNIONFS_ROOT}/tools/posix/plyfs"
     )
 
+    add_executable(test_shm_preload_fork_mmap
+        "${UNIONFS_ROOT}/tests/test_shm_preload_fork_mmap.c"
+    )
+    set_target_properties(test_shm_preload_fork_mmap PROPERTIES C_STANDARD 11 LINKER_LANGUAGE C)
+    target_include_directories(test_shm_preload_fork_mmap PRIVATE
+        "${UNIONFS_ROOT}/src/frontends/fuse3"
+    )
+    target_compile_options(test_shm_preload_fork_mmap PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_shm_preload_fork_mmap PRIVATE Threads::Threads)
+    add_test(NAME test_shm_preload_fork_mmap
+        COMMAND bash -c "set -euo pipefail;             TDIR=\$(mktemp -d /tmp/plyfs_kg_p1_3.XXXXXX); trap 'rm -rf \$TDIR' EXIT;             mkdir -p \$TDIR/h \$TDIR/m;             \"$1\" --setup \$TDIR/h.shm \$TDIR/h 1;             LD_PRELOAD=\"$2\" PLYFS_SHM_MOUNT=\$TDIR/h PLYFS_SHM_PATH=\$TDIR/h.shm \"$1\" \$TDIR/h/shared_ro.bin host_fd;             \"$1\" --setup \$TDIR/m.shm \$TDIR/m 0;             LD_PRELOAD=\"$2\" PLYFS_SHM_MOUNT=\$TDIR/m PLYFS_SHM_PATH=\$TDIR/m.shm \"$1\" \$TDIR/m/shared_ro.bin sealed_memfd"
+            --
+            $<TARGET_FILE:test_shm_preload_fork_mmap>
+            $<TARGET_FILE:plyfs_shm_preload>
+    )
+
     add_executable(test_plyidx02_index
         "${UNIONFS_ROOT}/tests/test_plyidx02_index.cpp"
     )

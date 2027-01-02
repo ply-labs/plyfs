@@ -70,6 +70,7 @@ set(PLYFS_SOURCES
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_path.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_loader.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_view.cpp"
+    "${UNIONFS_ROOT}/src/vfsbridge/plyfs_slab4.cpp"
 )
 
 # 构建期硬约束：独立层工程只允许包含 src/vfsbridge/ 源文件
@@ -204,6 +205,7 @@ if(PLYFS_BUILD_TESTS)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/plyfs_c11_check.c"
         "#include \"plyfs_c.h\"\n"
         "#include \"plyfs_vfs_c.h\"\n"
+        "#include \"plyfs_slab4_c.h\"\n"
         "#include <stdio.h>\n"
         "int main(void) {\n"
         "    uint32_t ver = plyfs_abi_version();\n"
@@ -235,6 +237,12 @@ if(PLYFS_BUILD_TESTS)
         C_EXTENSIONS OFF
     )
     add_test(NAME test_plyfs_c11 COMMAND test_plyfs_c11)
+
+    add_executable(test_plyfs_slab4
+        "${UNIONFS_ROOT}/tests/test_plyfs_slab4.cpp"
+    )
+    target_link_libraries(test_plyfs_slab4 PRIVATE plyfs::plyfs)
+    add_test(NAME test_plyfs_slab4 COMMAND test_plyfs_slab4)
 
     add_executable(test_trust_boundary_guard
         tests/test_trust_boundary_guard.cpp

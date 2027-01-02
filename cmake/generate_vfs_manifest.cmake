@@ -63,6 +63,7 @@ set(MANIFEST_CONTENT
 "${BIN_SHA_LINE}"
 "shared_lib = \"${LIB_NAME}\"\n"
 "c_abi = \"${C_ABI}\"\n"
+"slab4_abi = \"plyfs_slab4_v4\"\n"
 "shared_lib_sha256 = \"${LIB_SHA256}\"\n"
 "description = \"PlyFS pure-MIT multi-FS VFS CLI + C11 data-plane DSO (ADR-005)\"\n"
 )
