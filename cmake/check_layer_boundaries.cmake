@@ -56,6 +56,8 @@ set(_scope_dirs
     "src/backends/xfs|pure-backend"
     "src/backends/zip|pure-backend"
     "src/backends/webdav|pure-backend"
+    "src/backends/rclone|pure-backend"
+    "src/backends/torrent|pure-backend"
     "src/control_sdk|control-sdk"
     "src/vstream|layer"
 )
@@ -116,6 +118,8 @@ set(_pure_backend_prefixes
     "${_backends_root}/xfs/"
     "${_backends_root}/zip/"
     "${_backends_root}/webdav/"
+    "${_backends_root}/rclone/"
+    "${_backends_root}/torrent/"
 )
 
 # ---------------------------------------------------------------- vendored 目录
