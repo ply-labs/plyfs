@@ -737,7 +737,7 @@
           "name": "rclone",
           "caps": [
             "ro",
-            "rclone"
+            "http"
           ],
           "tier": "transport",
           "priority": 220,
