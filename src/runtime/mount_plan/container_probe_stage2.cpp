@@ -54,7 +54,10 @@ bool is_http_spec(const std::wstring &path) noexcept
            (path.size() >= 9 && _wcsnicmp(path.c_str(), L"webdav://", 9) == 0) ||
            (path.size() >= 10 && _wcsnicmp(path.c_str(), L"webdavs://", 10) == 0) ||
            (path.size() >= 6 && _wcsnicmp(path.c_str(), L"ftp://", 6) == 0) ||
-           (path.size() >= 7 && _wcsnicmp(path.c_str(), L"ftps://", 7) == 0);
+           (path.size() >= 7 && _wcsnicmp(path.c_str(), L"ftps://", 7) == 0) ||
+           (path.size() >= 9 && _wcsnicmp(path.c_str(), L"rclone://", 9) == 0) ||
+           (path.size() >= 10 && _wcsnicmp(path.c_str(), L"torrent://", 10) == 0) ||
+           (path.size() >= 7 && _wcsnicmp(path.c_str(), L"magnet:", 7) == 0);
 }
 
 std::unique_ptr<unionfs_backends::BlockImagePort> open_remote_network_block_port(

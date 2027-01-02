@@ -25,6 +25,7 @@
 #include "../../runtime/mount_plan/format_probe.h"
 #include "../../runtime/security/projfs_preflight.h"
 #include "../../runtime/security/readonly_mount_root.h"
+#include "../../runtime/security/scanner_deflection.h"
 #include "projfs_min.h"
 #include "projfs_readonly_policy.h"
 #include "pe_imports.h"
@@ -46,6 +47,29 @@
 #include <list>
 
 namespace {
+
+bool is_remote_cold_source_w(const std::wstring &p) {
+    auto starts_ci = [&](const wchar_t *pfx, size_t n) {
+        return p.size() >= n && _wcsnicmp(p.c_str(), pfx, n) == 0;
+    };
+    return starts_ci(L"http://", 7) || starts_ci(L"https://", 8) ||
+           starts_ci(L"s3://", 5) || starts_ci(L"sftp://", 7) ||
+           starts_ci(L"dav://", 6) || starts_ci(L"davs://", 7) ||
+           starts_ci(L"webdav://", 9) || starts_ci(L"webdavs://", 10) ||
+           starts_ci(L"ftp://", 6) || starts_ci(L"ftps://", 7) ||
+           starts_ci(L"rclone://", 9) || starts_ci(L"torrent://", 10) ||
+           starts_ci(L"magnet:", 7);
+}
+
+std::string wide_to_utf8_lossy(const wchar_t *ws) {
+    if (!ws || !ws[0]) return {};
+    const int len = static_cast<int>(std::wcslen(ws));
+    const int need = WideCharToMultiByte(CP_UTF8, 0, ws, len, nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, len, out.data(), need, nullptr, nullptr);
+    return out;
+}
 
 struct RootIdentity final {
     DWORD volume_serial = 0;
@@ -491,6 +515,13 @@ public:
         std::vector<std::wstring> lower_paths = config_.lower_paths;
         if (lower_paths.empty() && !config_.lower_path.empty())
             lower_paths.push_back(config_.lower_path);
+        remote_cold_ = false;
+        for (const auto &lp : lower_paths) {
+            if (is_remote_cold_source_w(lp)) {
+                remote_cold_ = true;
+                break;
+            }
+        }
         const bool preopened = config_.preopened_readonly_lower != nullptr;
         if (lower_paths.empty() && !preopened) {
             error_ = "no lower path specified";
@@ -1247,6 +1278,9 @@ private:
             ee.info.FileAttributes = fastfs::projfs::readonly_attributes(
                 ee.info.FileAttributes, ee.info.IsDirectory != FALSE,
                 (self->config_.mount_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0);
+            ee.info.FileAttributes = fastfs::projfs::remote_cold_attributes(
+                ee.info.FileAttributes, ee.info.IsDirectory != FALSE,
+                self->remote_cold_);
             sess.entries.push_back(std::move(ee));
         }
         std::sort(sess.entries.begin(), sess.entries.end(),
@@ -1345,6 +1379,11 @@ private:
         if (!self || self->lowers_.empty()) return E_INVALIDARG;
         std::wstring dp = to_backend_path(
             cb->FilePathName ? cb->FilePathName : L"");
+        if (self->remote_cold_ && cb->FilePathName && cb->FilePathName[0] != L'\0') {
+            if (plyfs::security::is_remote_junk_probe_name(wide_to_utf8_lossy(cb->FilePathName))) {
+                return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+            }
+        }
         FileStat st;
         const int stat_rc = self->stat_for_provider(dp, &st);
         if (stat_rc != 0)
@@ -1355,6 +1394,9 @@ private:
         info.FileBasicInfo.FileAttributes = fastfs::projfs::readonly_attributes(
             info.FileBasicInfo.FileAttributes, st.is_directory,
             (self->config_.mount_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0);
+        info.FileBasicInfo.FileAttributes = fastfs::projfs::remote_cold_attributes(
+            info.FileBasicInfo.FileAttributes, st.is_directory,
+            self->remote_cold_);
         info.VersionInfo.ContentID[0] = 1;
         info.VersionInfo.ProviderID[0] = 2;
 
@@ -1375,6 +1417,12 @@ private:
         ProjFsFrontend *self = g_self;
         if (!self || self->lowers_.empty()) return E_INVALIDARG;
         if (length == 0) return S_OK;
+        if (self->remote_cold_ && cb->TriggeringProcessImageFileName != nullptr) {
+            if (plyfs::security::is_known_scanner_process_name(
+                    wide_to_utf8_lossy(cb->TriggeringProcessImageFileName))) {
+                return E_ACCESSDENIED;
+            }
+        }
         std::wstring dp = to_backend_path(
             cb->FilePathName ? cb->FilePathName : L"");
 
@@ -1500,6 +1548,7 @@ private:
     fastfs::security::ReadonlyMountRoot readonly_root_;
     std::thread prefetch_thread_;
     std::atomic<bool> prefetch_done_{false};
+    bool remote_cold_ = false;
     std::mutex handle_cache_mutex_;
     std::list<CachedHandle> handle_cache_;  // LRU handle 缓存
     uint64_t idle_ttl_sec_ = 90;

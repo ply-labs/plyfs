@@ -24,6 +24,7 @@ inline constexpr uint32_t MANIFEST_CAP_BLOCK_CONTAINER = 1u << 2;
 inline constexpr uint32_t MANIFEST_CAP_REMOTE_HTTP     = 1u << 3;
 inline constexpr uint32_t MANIFEST_CAP_SHELL_VISIBLE   = 1u << 4;
 inline constexpr uint32_t MANIFEST_CAP_REMOTE_SFTP     = 1u << 5;
+inline constexpr uint32_t MANIFEST_CAP_REMOTE_P2P      = 1u << 6;
 
 enum class ManifestProbeTier : uint8_t {
     Transport = 0,

@@ -5,6 +5,7 @@
  */
 
 #include "fuse3_overlay_ll.h"
+#include "runtime/security/scanner_deflection.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -161,6 +162,15 @@ void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
         std::shared_lock<std::shared_mutex> lk(pnode->mu);
         ppath = pnode->path;
     }
+    if (ll->remote_scanner_deflection() &&
+        plyfs::security::is_remote_junk_probe_name(name)) {
+        struct fuse_entry_param e{};
+        e.ino = 0;
+        e.entry_timeout = (std::max)(ll->negative_timeout(), 60.0);
+        fuse_reply_entry(req, &e);
+        return;
+    }
+
     const std::string child_path = FuseOverlayLowLevel::join_child_path(ppath, name);
 
     struct stat st{};
@@ -648,6 +658,14 @@ void ll_read(fuse_req_t req,
         fuse_reply_err(req, EINVAL);
         return;
     }
+    if (ll->remote_scanner_deflection()) {
+        const struct fuse_ctx *ctx = fuse_req_ctx(req);
+        if (ctx && ctx->pid > 0 &&
+            plyfs::security::is_scanner_pid_linux(static_cast<int>(ctx->pid))) {
+            fuse_reply_err(req, EACCES);
+            return;
+        }
+    }
     const size_t capped = (std::min)(size, static_cast<size_t>(INT_MAX));
     char stack_buf[65536];
     std::vector<char> heap_buf;
@@ -1023,7 +1041,9 @@ FuseOverlayLowLevel::FuseOverlayLowLevel(const FuseOverlayLowLevelConfig &cfg)
     : store_(cfg.store),
       ready_file_path_(cfg.ready_file_path),
       writeback_cache_(cfg.writeback_cache),
-      no_open_support_(cfg.no_open_support) {
+      no_open_support_(cfg.no_open_support),
+      remote_scanner_deflection_(cfg.remote_scanner_deflection),
+      remote_read_timeout_ms_(plyfs::security::clamp_remote_read_timeout_ms(cfg.remote_read_timeout_ms)) {
     const double t = resolve_cache_timeout(cfg.kernel_cache_timeout_sec);
     entry_timeout_ = t;
     attr_timeout_ = t;

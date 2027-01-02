@@ -272,6 +272,7 @@ struct Smb3ServerOptions {
     size_t metadata_cache_max_entries = 16384u; ///< Max cached stat entries (FIFO-bounded)
     size_t dir_cache_max_entries = 1024u;       ///< Max cached directory listings (FIFO-bounded)
     bool enable_dir_prefetch = true;    ///< Batch-populate child stat cache on QUERY_DIRECTORY
+    bool remote_cold = false;           ///< Mark files OFFLINE|RECALL_ON_DATA_ACCESS & deflect OS junk probes
 };
 
 struct Smb3ServerStats {
@@ -294,6 +295,7 @@ struct Smb3ServerStats {
     uint64_t dir_cache_hits = 0;
     uint64_t dir_cache_misses = 0;
     uint64_t dir_prefetch_entries = 0;
+    uint64_t junk_probes_deflected = 0;
 };
 
 class Smb3LoopbackServer {
@@ -510,6 +512,7 @@ private:
     mutable std::atomic<uint64_t> dir_cache_hits_{0};
     mutable std::atomic<uint64_t> dir_cache_misses_{0};
     mutable std::atomic<uint64_t> dir_prefetch_entries_{0};
+    mutable std::atomic<uint64_t> junk_probes_deflected_{0};
 
     mutable std::mutex err_mu_;
     std::string last_error_;

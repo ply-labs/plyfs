@@ -27,24 +27,55 @@
       "backends": [
         {
           "name": "archive",
-          "caps": ["ro", "http", "shell"],
+          "caps": [
+            "ro",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 50,
           "shell_visible": true,
           "extensions": [
-            ".7z", ".ar", ".bz2", ".cab", ".cpio", ".gz", ".iso", ".lz4",
-            ".lzh", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst",
-            ".xz", ".zip", ".zst", ".tar.gz", ".tar.bz2", ".tar.lz4",
-            ".tar.xz", ".tar.zst"
+            ".7z",
+            ".ar",
+            ".bz2",
+            ".cab",
+            ".cpio",
+            ".gz",
+            ".iso",
+            ".lz4",
+            ".lzh",
+            ".rar",
+            ".tar",
+            ".tgz",
+            ".tbz",
+            ".tbz2",
+            ".txz",
+            ".tzst",
+            ".xz",
+            ".zip",
+            ".zst",
+            ".tar.gz",
+            ".tar.bz2",
+            ".tar.lz4",
+            ".tar.xz",
+            ".tar.zst"
           ]
         },
         {
           "name": "zip",
-          "caps": ["ro", "rw", "http", "shell"],
+          "caps": [
+            "ro",
+            "rw",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 145,
           "shell_visible": true,
-          "extensions": [".zip"]
+          "extensions": [
+            ".zip"
+          ]
         }
       ]
     },
@@ -54,11 +85,17 @@
       "backends": [
         {
           "name": "squashfs",
-          "caps": ["ro", "shell"],
+          "caps": [
+            "ro",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 170,
           "shell_visible": true,
-          "extensions": [".squashfs", ".sqsh"]
+          "extensions": [
+            ".squashfs",
+            ".sqsh"
+          ]
         }
       ]
     },
@@ -68,7 +105,9 @@
       "backends": [
         {
           "name": "gitfs",
-          "caps": ["ro"],
+          "caps": [
+            "ro"
+          ],
           "tier": "fs",
           "priority": 190,
           "shell_visible": false,
@@ -82,11 +121,17 @@
       "backends": [
         {
           "name": "dwarfs",
-          "caps": ["ro", "shell"],
+          "caps": [
+            "ro",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 200,
           "shell_visible": true,
-          "extensions": [".dwarfs", ".dfs"]
+          "extensions": [
+            ".dwarfs",
+            ".dfs"
+          ]
         }
       ]
     },
@@ -96,11 +141,20 @@
       "backends": [
         {
           "name": "fat",
-          "caps": ["ro", "rw", "container", "shell"],
+          "caps": [
+            "ro",
+            "rw",
+            "container",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 140,
           "shell_visible": true,
-          "extensions": [".fat", ".vfat", ".fat32"],
+          "extensions": [
+            ".fat",
+            ".vfat",
+            ".fat32"
+          ],
           "options": [
             {
               "name": "part",
@@ -114,15 +168,29 @@
     "ext2-backend.dll": {
       "kind": "backend",
       "license": "mit",
-      "container_extensions": [".vhdx", ".vhd", ".qcow2", ".img", ".raw"],
+      "container_extensions": [
+        ".vhdx",
+        ".vhd",
+        ".qcow2",
+        ".img",
+        ".raw"
+      ],
       "backends": [
         {
           "name": "ext2",
-          "caps": ["ro", "rw", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "rw",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 155,
           "shell_visible": true,
-          "extensions": [".ext2"],
+          "extensions": [
+            ".ext2"
+          ],
           "options": [
             {
               "name": "part",
@@ -138,11 +206,19 @@
         },
         {
           "name": "ext4",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 165,
           "shell_visible": true,
-          "extensions": [".ext4", ".ext3"],
+          "extensions": [
+            ".ext4",
+            ".ext3"
+          ],
           "options": [
             {
               "name": "part",
@@ -172,11 +248,18 @@
       "backends": [
         {
           "name": "exfat",
-          "caps": ["ro", "rw", "container", "shell"],
+          "caps": [
+            "ro",
+            "rw",
+            "container",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 140,
           "shell_visible": true,
-          "extensions": [".exfat"],
+          "extensions": [
+            ".exfat"
+          ],
           "options": [
             {
               "name": "part",
@@ -193,11 +276,18 @@
       "backends": [
         {
           "name": "iso",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 160,
           "shell_visible": true,
-          "extensions": [".iso"],
+          "extensions": [
+            ".iso"
+          ],
           "options": [
             {
               "name": "part",
@@ -214,11 +304,19 @@
       "backends": [
         {
           "name": "udf",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 180,
           "shell_visible": true,
-          "extensions": [".udf", ".iso"],
+          "extensions": [
+            ".udf",
+            ".iso"
+          ],
           "options": [
             {
               "name": "part",
@@ -235,11 +333,18 @@
       "backends": [
         {
           "name": "erofs",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 165,
           "shell_visible": true,
-          "extensions": [".erofs"],
+          "extensions": [
+            ".erofs"
+          ],
           "options": [
             {
               "name": "part",
@@ -264,11 +369,17 @@
       "backends": [
         {
           "name": "asar",
-          "caps": ["ro", "http", "shell"],
+          "caps": [
+            "ro",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 175,
           "shell_visible": true,
-          "extensions": [".asar"]
+          "extensions": [
+            ".asar"
+          ]
         }
       ]
     },
@@ -278,11 +389,18 @@
       "backends": [
         {
           "name": "f2fs",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 165,
           "shell_visible": true,
-          "extensions": [".f2fs"],
+          "extensions": [
+            ".f2fs"
+          ],
           "options": [
             {
               "name": "part",
@@ -307,11 +425,20 @@
       "backends": [
         {
           "name": "wim",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 185,
           "shell_visible": true,
-          "extensions": [".wim", ".esd", ".swm"],
+          "extensions": [
+            ".wim",
+            ".esd",
+            ".swm"
+          ],
           "options": [
             {
               "name": "img",
@@ -336,11 +463,18 @@
       "backends": [
         {
           "name": "btrfs",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 160,
           "shell_visible": true,
-          "extensions": [".btrfs"],
+          "extensions": [
+            ".btrfs"
+          ],
           "options": [
             {
               "name": "part",
@@ -357,11 +491,18 @@
       "backends": [
         {
           "name": "xfs",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 160,
           "shell_visible": true,
-          "extensions": [".xfs"],
+          "extensions": [
+            ".xfs"
+          ],
           "options": [
             {
               "name": "part",
@@ -378,11 +519,18 @@
       "backends": [
         {
           "name": "ntfs-image",
-          "caps": ["ro", "rw", "container", "shell"],
+          "caps": [
+            "ro",
+            "rw",
+            "container",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 130,
           "shell_visible": true,
-          "extensions": [".ntfs"],
+          "extensions": [
+            ".ntfs"
+          ],
           "options": [
             {
               "name": "part",
@@ -399,7 +547,11 @@
       "backends": [
         {
           "name": "fuse2fs",
-          "caps": ["ro", "rw", "container"],
+          "caps": [
+            "ro",
+            "rw",
+            "container"
+          ],
           "tier": "fs",
           "priority": 120,
           "shell_visible": false,
@@ -417,15 +569,24 @@
     "apfs-backend.dll": {
       "kind": "backend",
       "license": "mit",
-      "container_extensions": [".dmg"],
+      "container_extensions": [
+        ".dmg"
+      ],
       "backends": [
         {
           "name": "apfs",
-          "caps": ["ro", "container", "http", "shell"],
+          "caps": [
+            "ro",
+            "container",
+            "http",
+            "shell"
+          ],
           "tier": "fs",
           "priority": 162,
           "shell_visible": true,
-          "extensions": [".apfs"],
+          "extensions": [
+            ".apfs"
+          ],
           "options": [
             {
               "name": "part",
@@ -452,7 +613,11 @@
       "backends": [
         {
           "name": "sftp",
-          "caps": ["ro", "rw", "sftp"],
+          "caps": [
+            "ro",
+            "rw",
+            "sftp"
+          ],
           "tier": "transport",
           "priority": 220,
           "shell_visible": false,
@@ -488,7 +653,11 @@
               "name": "strict_host_key",
               "type": "enum",
               "default": "accept-new",
-              "values": ["yes", "accept-new", "no"],
+              "values": [
+                "yes",
+                "accept-new",
+                "no"
+              ],
               "description": "Host key verification policy (yes|accept-new|no)"
             },
             {
@@ -557,6 +726,44 @@
               "description": "SSH keepalive interval in seconds"
             }
           ]
+        }
+      ]
+    },
+    "rclone-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "rclone",
+          "caps": [
+            "ro",
+            "http"
+          ],
+          "tier": "transport",
+          "priority": 220,
+          "shell_visible": false,
+          "extensions": [],
+          "options": []
+        }
+      ]
+    },
+    "torrent-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "torrent",
+          "caps": [
+            "ro",
+            "p2p"
+          ],
+          "tier": "transport",
+          "priority": 215,
+          "shell_visible": false,
+          "extensions": [
+            ".torrent"
+          ],
+          "options": []
         }
       ]
     }

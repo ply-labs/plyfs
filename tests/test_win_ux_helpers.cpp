@@ -113,6 +113,12 @@ void test_quick_mount_url_and_path_helpers() {
     assert(plyfs::ux::is_remote_url_utf8("sftp://user@devbox:/srv/app"));
     assert(plyfs::ux::is_remote_url_utf8("webdavs://dav.example.com/files"));
     assert(plyfs::ux::is_remote_url_utf8("ftp://files.example.com/pub/a.iso"));
+    assert(plyfs::ux::is_remote_url_utf8("rclone://gdrive/Movies"));
+    assert(plyfs::ux::is_remote_url_utf8("torrent://D:/demo.torrent"));
+    assert(plyfs::ux::is_remote_url_utf8("magnet:?xt=urn:btih:0123456789abcdef"));
+    assert(plyfs::ux::needs_allow_remote_flag_utf8("rclone://gdrive/Movies"));
+    assert(plyfs::ux::needs_allow_remote_flag_utf8("torrent://D:/demo.torrent"));
+    assert(plyfs::ux::needs_allow_remote_flag_utf8("magnet:?xt=urn:btih:0123456789abcdef"));
     assert(plyfs::ux::is_remote_url_utf8("fusewire://127.0.0.1:9000"));
     assert(!plyfs::ux::is_remote_url_utf8("D:\\Data\\game.zip"));
 
@@ -217,6 +223,9 @@ void test_p2_filter_mru_and_protocol_hints() {
     assert(plyfs::ux::detect_source_protocol_hint_utf8("sftp://u@h/p", false).find("SFTP") != std::string::npos);
     assert(plyfs::ux::detect_source_protocol_hint_utf8("webdav://h/p", false).find("WebDAV") != std::string::npos);
     assert(plyfs::ux::detect_source_protocol_hint_utf8("ftp://h/p", false).find("FTP") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("rclone://gdrive/Movies", false).find("rclone") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("torrent://D:/demo.torrent", false).find("BitTorrent") != std::string::npos);
+    assert(plyfs::ux::detect_source_protocol_hint_utf8("magnet:?xt=urn:btih:0123", false).find("BitTorrent") != std::string::npos);
     assert(plyfs::ux::detect_source_protocol_hint_utf8("fusewire://127.0.0.1:9000", false).find("FuseWire") != std::string::npos);
     assert(plyfs::ux::detect_source_protocol_hint_utf8("D:\\disk.qcow2#slot=0", false).find("Local") != std::string::npos);
     assert(plyfs::ux::detect_source_protocol_hint_utf8("not-a-url", true).find("提示") != std::string::npos);

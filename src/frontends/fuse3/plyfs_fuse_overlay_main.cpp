@@ -32,6 +32,7 @@
 #include "lower_source.h"
 #include "overlay_store.h"
 #include "trust_guard_ctl.h"
+#include "runtime/security/scanner_deflection.h"
 #include "plyidx02_index.h"
 #include "readonly_lower.h"
 #include "stacked_lower.h"
@@ -93,9 +94,9 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
 #ifdef PLYFS_FUSE_HAS_ARCFMT
-        "auto|dir|git|slab|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs|webdav|sftp|rclone|torrent] "
 #else
-        "auto|dir|git|slab|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
+        "auto|dir|git|slab|zip|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs|webdav|sftp|rclone|torrent] "
 #endif
         "--upper <dir> [--upper-backend auto|posix|slab] [--scratch <prefix=dir>] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
@@ -103,6 +104,7 @@ void print_usage(const char *prog) {
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
+        "[--remote-scanner-deflection|--no-remote-scanner-deflection] [--remote-read-timeout-ms <ms>] "
         "[--trust-guard off|agent-strict|agent-no-ckpt|agent-allow-exec] "
         "[--trust-guard-audit-stderr] [--trust-guard-deny <pat>] [--trust-guard-write-ask <pat>] "
         "[--ready-file <path>] [--control-sock <path>] "
@@ -633,6 +635,9 @@ struct OverlayMountArgs {
     plyfs_fuse::SymlinkPolicy symlink_policy =
         plyfs_fuse::SymlinkPolicy::RejectEscape;
     bool allow_remote = false;
+    bool remote_scanner_deflection = false;
+    bool remote_scanner_deflection_explicit = false;
+    uint32_t remote_read_timeout_ms = plyfs::security::kDefaultRemoteReadTimeoutMs;
     bool allow_other = false;
     bool single_thread = false;
     bool single_thread_explicit = false;
@@ -811,6 +816,22 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
             cfg.trust_guard_extra_deny.emplace_back(args[++i]);
         } else if (arg == "--trust-guard-write-ask" && need_val()) {
             cfg.trust_guard_extra_write_ask.emplace_back(args[++i]);
+        } else if (arg == "--remote-scanner-deflection") {
+            cfg.remote_scanner_deflection = true;
+            cfg.remote_scanner_deflection_explicit = true;
+        } else if (arg == "--no-remote-scanner-deflection") {
+            cfg.remote_scanner_deflection = false;
+            cfg.remote_scanner_deflection_explicit = true;
+        } else if (arg == "--remote-read-timeout-ms" && need_val()) {
+            const std::string &v = args[++i];
+            char *end = nullptr;
+            const unsigned long parsed = std::strtoul(v.c_str(), &end, 10);
+            if (!end || end == v.c_str() || *end != '\0') {
+                if (err_out) *err_out = "Invalid --remote-read-timeout-ms value: " + v;
+                return false;
+            }
+            cfg.remote_read_timeout_ms =
+                plyfs::security::clamp_remote_read_timeout_ms(static_cast<uint32_t>(parsed));
         } else if (arg == "--debug") {
             cfg.debug = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -878,7 +899,10 @@ struct MountedOverlayInstance {
             starts_with_ci(cfg.lower_path, "davs://") || starts_with_ci(cfg.lower_path, "webdav://") ||
             starts_with_ci(cfg.lower_path, "webdavs://") || starts_with_ci(cfg.lower_path, "ftp://") ||
             starts_with_ci(cfg.lower_path, "ftps://") ||
-            starts_with_ci(cfg.lower_path, "sftp://");
+            starts_with_ci(cfg.lower_path, "sftp://") ||
+            starts_with_ci(cfg.lower_path, "rclone://") ||
+            starts_with_ci(cfg.lower_path, "torrent://") ||
+            starts_with_ci(cfg.lower_path, "magnet:");
         if (is_http_src && !cfg.allow_remote) {
             if (err_out) *err_out = "remote network lower requires explicit --allow-remote";
             return false;
@@ -1212,6 +1236,10 @@ struct MountedOverlayInstance {
                 ? cfg.writeback_cache
                 : (!cfg.no_open_support && !store->is_slab_upper());
             ll_cfg.no_open_support = cfg.no_open_support;
+            ll_cfg.remote_scanner_deflection = cfg.remote_scanner_deflection_explicit
+                ? cfg.remote_scanner_deflection
+                : is_http_src;
+            ll_cfg.remote_read_timeout_ms = cfg.remote_read_timeout_ms;
             ll_fuse = std::make_unique<plyfs_fuse::FuseOverlayLowLevel>(ll_cfg);
             if (!ll_fuse->mount(cfg.mount_dir, prog_name, cfg.allow_other, cfg.debug, err_out)) {
                 ll_fuse.reset();

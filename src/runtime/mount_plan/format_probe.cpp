@@ -791,6 +791,57 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         return true;
     }
 
+    const bool is_rclone_uri =
+        parsed.base_path.size() >= 9 &&
+        _wcsnicmp(parsed.base_path.c_str(), L"rclone://", 9) == 0;
+    const bool is_torrent_uri =
+        (parsed.base_path.size() >= 10 &&
+         _wcsnicmp(parsed.base_path.c_str(), L"torrent://", 10) == 0) ||
+        (parsed.base_path.size() >= 7 &&
+         _wcsnicmp(parsed.base_path.c_str(), L"magnet:", 7) == 0);
+    const bool is_torrent_ext =
+        parsed.base_path.size() > 8 &&
+        _wcsicmp(parsed.base_path.c_str() + (parsed.base_path.size() - 8), L".torrent") == 0;
+    if (is_rclone_uri || is_torrent_uri || is_torrent_ext) {
+        const char *scheme_id = is_rclone_uri ? "rclone" : "torrent";
+        out->transport = scheme_id;
+        if (options.service_or_shell_context) {
+            set_error(error_out,
+                      std::string("format probe: remote ") + scheme_id +
+                          " sources are forbidden in Service or Explorer shell context");
+            return false;
+        }
+        if ((is_rclone_uri || is_torrent_uri) && !options.allow_remote_http) {
+            set_error(error_out,
+                      std::string("format probe: remote ") + scheme_id +
+                          " source requires explicit --allow-remote policy");
+            return false;
+        }
+        if (options.want_writable) {
+            set_error(error_out,
+                      std::string("format probe: remote ") + scheme_id +
+                          " sources are strictly read-only");
+            return false;
+        }
+        if (!backend_override.empty() && backend_override != scheme_id) {
+            set_error(error_out,
+                      std::string("format probe: ") + scheme_id +
+                          " source only supports backend '" + scheme_id + "'");
+            return false;
+        }
+        out->confidence = FormatProbeConfidence::Signature;
+        out->format_id = scheme_id;
+        out->explicit_backend_override = !backend_override.empty();
+        populate_from_manifest(
+            manifest, manifest_loaded, scheme_id,
+            is_rclone_uri ? L"rclone-backend.dll" : L"torrent-backend.dll", out);
+        out->capabilities |=
+            is_rclone_uri ? BACKEND_CAP_REMOTE_HTTP : BACKEND_CAP_REMOTE_P2P;
+        out->effective_source_path = parsed.base_path;
+        out->validated_options = merged_opts;
+        return true;
+    }
+
     const bool is_http = is_http_spec(parsed.base_path);
     out->transport = is_http ? "http" : "local";
     if (is_http) {

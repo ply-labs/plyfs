@@ -1,4 +1,5 @@
 #include "smb3_loopback_server.h"
+#include "../../runtime/security/scanner_deflection.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -470,6 +471,17 @@ constexpr uint32_t kStatusBadNetworkName = 0xC00000CCu;
 constexpr uint32_t kAttrReadonly = 0x00000001u;
 constexpr uint32_t kAttrDirectory = 0x00000010u;
 constexpr uint32_t kAttrNormal = 0x00000080u;
+constexpr uint32_t kAttrOffline = 0x00001000u;
+constexpr uint32_t kAttrRecallOnDataAccess = 0x00400000u;
+
+inline uint32_t compute_smb3_file_attrs(bool is_dir, bool read_only, bool remote_cold) noexcept {
+    if (is_dir) return kAttrDirectory;
+    uint32_t attrs = read_only ? kAttrReadonly : kAttrNormal;
+    if (remote_cold) {
+        attrs = (attrs & ~kAttrNormal) | kAttrOffline | kAttrRecallOnDataAccess;
+    }
+    return attrs;
+}
 
 // Create dispositions
 constexpr uint32_t kFileSupersede = 0;
@@ -1448,6 +1460,7 @@ Smb3ServerStats Smb3LoopbackServer::stats() const {
     s.dir_cache_hits = dir_cache_hits_.load(std::memory_order_relaxed);
     s.dir_cache_misses = dir_cache_misses_.load(std::memory_order_relaxed);
     s.dir_prefetch_entries = dir_prefetch_entries_.load(std::memory_order_relaxed);
+    s.junk_probes_deflected = junk_probes_deflected_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(state_mu_);
     s.cow_bytes_used = cow_bytes_used_;
     s.cow_files_modified = cow_files_.size();
@@ -1760,7 +1773,7 @@ void Smb3LoopbackServer::ring_worker_loop(ShmRingRegion *reg) {
                 cqe.status = kStatusObjectNameNotFound;
             } else {
                 cqe.file_size = meta.size;
-                cqe.attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
+                cqe.attrs = compute_smb3_file_attrs(meta.is_dir, opts_.read_only, opts_.remote_cold);
             }
             break;
         }
@@ -2908,6 +2921,11 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         if (!normalize_rel_path(raw_name, &rel)) {
             return fail(kStatusObjectNameInvalid);
         }
+        if (opts_.remote_cold && !rel.empty() &&
+            plyfs::security::is_remote_junk_probe_name(rel)) {
+            junk_probes_deflected_.fetch_add(1, std::memory_order_relaxed);
+            return fail(kStatusObjectNameNotFound);
+        }
 
         Smb3EntryMeta meta{};
         bool exists = merged_stat(rel, &meta);
@@ -2981,7 +2999,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
         wr64(*reply, base + 32, ft);
         wr64(*reply, base + 40, (meta.size + 4095ULL) & ~4095ULL);
         wr64(*reply, base + 48, meta.size);
-        uint32_t attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
+        uint32_t attrs = compute_smb3_file_attrs(meta.is_dir, opts_.read_only, opts_.remote_cold);
         wr32(*reply, base + 56, attrs);
         wr64(*reply, base + 64, fid);
         wr64(*reply, base + 72, fid);
@@ -3484,7 +3502,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
                 wr64(dir_buf, rec_start + 32, ft);
                 wr64(dir_buf, rec_start + 40, e.size);
                 wr64(dir_buf, rec_start + 48, (e.size + 4095ULL) & ~4095ULL);
-                wr32(dir_buf, rec_start + 56, e.is_dir ? kAttrDirectory : kAttrNormal);
+                wr32(dir_buf, rec_start + 56, compute_smb3_file_attrs(e.is_dir, opts_.read_only, opts_.remote_cold));
                 wr32(dir_buf, rec_start + 60, static_cast<uint32_t>(name16.size()));
             }
             if (!name16.empty()) {
@@ -3540,7 +3558,7 @@ bool Smb3LoopbackServer::dispatch_single_pdu(const uint8_t *pdu,
             Smb3EntryMeta meta{};
             if (!merged_stat(rel, &meta)) return fail(kStatusObjectNameNotFound);
             uint64_t ft = unix_to_filetime(meta.mtime_unix_sec);
-            uint32_t attrs = meta.is_dir ? kAttrDirectory : (opts_.read_only ? kAttrReadonly : kAttrNormal);
+            uint32_t attrs = compute_smb3_file_attrs(meta.is_dir, opts_.read_only, opts_.remote_cold);
             uint64_t alloc_sz = (meta.size + 4095ULL) & ~4095ULL;
             if (info_class == 4) { // FileBasicInformation
                 out_buf.assign(40, 0);

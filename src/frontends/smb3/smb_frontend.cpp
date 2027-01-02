@@ -313,6 +313,25 @@ public:
                              config_.upper_path.empty() &&
                              !config_.single_layer_writable;
         opts.read_only = want_ro;
+        opts.remote_cold = false;
+        for (const auto &lp : lower_paths) {
+            auto has_prefix_ci = [](const std::wstring &str, const wchar_t *pfx) {
+                const size_t n = std::wcslen(pfx);
+                return str.size() >= n && _wcsnicmp(str.c_str(), pfx, n) == 0;
+            };
+            const bool is_torrent_ext =
+                lp.size() > 8 && _wcsicmp(lp.c_str() + (lp.size() - 8), L".torrent") == 0;
+            if (is_torrent_ext ||
+                has_prefix_ci(lp, L"rclone://") || has_prefix_ci(lp, L"torrent://") ||
+                has_prefix_ci(lp, L"magnet:") || has_prefix_ci(lp, L"http://") ||
+                has_prefix_ci(lp, L"https://") || has_prefix_ci(lp, L"s3://") ||
+                has_prefix_ci(lp, L"dav://") || has_prefix_ci(lp, L"davs://") ||
+                has_prefix_ci(lp, L"webdav://") || has_prefix_ci(lp, L"webdavs://") ||
+                has_prefix_ci(lp, L"ftp://")) {
+                opts.remote_cold = true;
+                break;
+            }
+        }
         opts.enable_zero_copy_wire = false;
         opts.enable_shm_portal = false;
         opts.max_dialect = 0x0300u; // SMB 3.0.0: Multichannel + Large MTU + Lease V2 for Windows mrxsmb20
